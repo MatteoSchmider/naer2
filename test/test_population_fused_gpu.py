@@ -158,15 +158,18 @@ def test_a_ring_arena_shrinks_back_and_keeps_what_it_holds():
     assert torch.equal(rt.n_received.cpu().long(), count)
 
 
-def test_a_shrink_below_the_blocks_in_use_loses_links_and_runs_on():
-    """The lost path on the slotted ring (never asked for by the runtime: only a shrink below the blocks in use
-    takes it): a burst taken in (per-link delays 0.3 / 0.4 ms: in the ring for three runs and more), then the
-    arena shrunk to its floor -- the blocks that don't fit marked missing, the lost flag up. Delivery skips the
-    missing ones and frees the rest compacted (fused.py _free_blocks: the free stacks never hold a -1; the arena
-    check silent), part of the burst arrives, none twice; a later burst arrives exactly; check() reports the
-    loss. (Queues: a shrink below their blocks in use faults the device -- TODO.md.)"""
+@pytest.mark.parametrize("queues", [False, True], ids=["slotted", "queues"])
+def test_a_shrink_below_the_blocks_in_use_loses_links_and_runs_on(queues):
+    """The lost path (never asked for by the runtime: only a shrink below the blocks in use takes it): a burst
+    taken in (in the ring for three runs and more), then the arena shrunk to its floor -- the blocks that don't
+    fit marked missing, the lost flag up. Delivery skips the missing ones and frees the rest compacted (fused.py
+    _free_blocks: the free stacks never hold a -1; the arena check silent), part of the burst arrives, none
+    twice; a later burst arrives exactly; check() reports the loss. The slotted ring (per-link delays 0.3 /
+    0.4 ms), and a queue (one delay, 0.3 ms: the shrink drops its lost blocks from its table, its head and tail
+    moved down past them -- Ring.resize: a queue is consumed in order, as a prefix, and never holds a hole)."""
     src, dst, conn = _pair()
-    conn.delay = 0.3 + 0.1 * (torch.rand(conn.shape, generator=torch.Generator().manual_seed(7)) < 0.5).float()
+    conn.delay = 0.3 if queues else \
+        0.3 + 0.1 * (torch.rand(conn.shape, generator=torch.Generator().manual_seed(7)) < 0.5).float()
     dst.ring_block, dst.ring_in_flight = 4, 1.0
     burst = torch.rand(300, generator=torch.Generator().manual_seed(5)) < 0.3
     later = torch.rand(300, generator=torch.Generator().manual_seed(6)) < 0.05
@@ -177,7 +180,7 @@ def test_a_shrink_below_the_blocks_in_use_loses_links_and_runs_on():
         dst.run(t, t + 0.1, round_id=r)
         rt = dst.runtime
         if r == 0:
-            assert not rt.queues
+            assert rt.queues == queues
             rt.arena_check = True
             rt.sizer.shrink_window = 1 << 30
         if r == 1:  # the burst in the ring (round 1's pull), arriving at 1.3

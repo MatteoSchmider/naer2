@@ -33,11 +33,6 @@ Open points by priority. Sizes: **S** hours, **M** a day or two, **L** a project
   per-group segment table: one more lookup per record address, issued with the block id's load; limitations.md,
   the dependent loads), the reserve and the tables staying where they are; a shrink still compacts (rare). Also
   fewer drains (every batch of resizes waits for an idle device, before and after).
-- **[S-M] The queues' lost path faults the device**: a queue population's arena shrunk below its blocks in use
-  (forced: the sizer never shrinks below what the groups hold) -- an illegal address in the next runs; the
-  slotted ring's holds (`test_a_shrink_below_the_blocks_in_use_loses_links_and_runs_on`). Make it hold, or make
-  the lost state impossible: Ring.resize refusing a shrink below the blocks in use, the kernels' lost handling
-  (missing blocks, compacted freeing) removed.
 - **[M] Ring memory**: the per-cell overflow log (at least one block, 256 records, per cell -- most of the
   quiet-activity memory beyond the arenas; per group: a claim per record past the held blocks); the reserve
   (`ring.RESERVE` = 2 blocks per slot's run; PD14's quiet slots end with ~220-360 records) following the need; a

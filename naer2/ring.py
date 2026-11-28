@@ -123,13 +123,14 @@ class Ring:
     (for inspection and tests)."""
 
     def __init__(self, n_groups: int, n_slots: int, slot_width: float, device, arena: tuple[int, int],
-                 log_cap: int | None = None):
+                 log_cap: int | None = None, queues: bool = False):
         """arena: (block, n_blocks) -- every group's runs in one arena of n_blocks blocks of `block` records, a
         run taking blocks as it fills (through its block table) and giving them back once delivered; a run can
         grow to the whole arena. Every run keeps RESERVE blocks (it starts with them, and keeps them when
         delivered), so an arena needs more than n_slots x RESERVE blocks. log_cap: records a cell's overflow log
-        takes per run (default: default_log_cap)."""
-        self.n_groups, self.n_slots, self.slot_width = n_groups, n_slots, slot_width
+        takes per run (default: default_log_cap). queues: the cells are queues (one a connection, consumed from
+        their heads: fused.py _pull_queues) -- a shrink keeps them without holes (resize)."""
+        self.n_groups, self.n_slots, self.slot_width, self.queues = n_groups, n_slots, slot_width, queues
         self.block, self.n_blocks = arena
         if self.block <= 0 or self.block % 4 or self.n_blocks <= n_slots * RESERVE:
             raise ValueError("a block is a positive multiple of 4 records, and an arena more blocks than its "
@@ -207,9 +208,11 @@ class Ring:
         too, the new ids join the free stacks. Shrinking: the blocks in use -- every run's first nblk -- are
         renumbered: the reserve keeps its fixed ids, the rest follow it in order; their records copy over, the
         tables are remapped, the free stacks hold every other id. All on the device, in stream order (no host
-        sync). A shrink below the blocks in use loses the ones that don't fit: marked missing, the lost flag
-        and flag 0 set (the runtime never asks for one). buf is a new buffer: whoever holds its address (a
-        launch's arguments, a captured graph) takes it again."""
+        sync). A shrink below the blocks in use loses the ones that don't fit, the lost flag and flag 0 set (the
+        runtime never asks for one): a slot's run keeps them marked missing (-1: delivery skips their records,
+        frees the rest compacted); a queue drops them -- its table without holes, its head and tail moved down
+        past them (a queue is consumed in order, as a prefix: fused.py _merge_segments). buf is a new buffer:
+        whoever holds its address (a launch's arguments, a captured graph) takes it again."""
         n_blocks, log_cap = n_blocks or self.n_blocks, log_cap or self.log_cap
         g, S, B, R = self.n_groups, self.n_slots, self.block, RESERVE
         if n_blocks <= S * R:
@@ -242,14 +245,20 @@ class Ring:
         moved.index_copy_(0, dst.flatten(), rec)
         self._records.view(g * n_blocks, B, 4).copy_(moved[:g * n_blocks])
         del moved
-        # the tables through the new ids (entries past what a run holds: none)
+        # the tables through the new ids (-1: a block that doesn't fit)
         remap = torch.where(fits, new_id, -1)  # [g, nb]
         n = min(nb, n_blocks)
-        ids = torch.gather(remap[group], 1, table.clamp(min=0))
-        self.table[:, :n] = torch.where(in_table, ids, -1)[:, :n].to(torch.int32)
-        # the free stacks: every id not in use, in order
+        ids = torch.where(in_table, torch.gather(remap[group], 1, table.clamp(min=0)), -1)
+        if self.queues:  # a queue without holes: its kept blocks in order, its positions past the dropped ones
+            ids = self._compact_queues(ids, keep)
+        else:  # (a slot's run past the new table's width: its records lost, and flagged)
+            dropped = dropped | (in_table & (col[None, :] >= n_blocks)).any()
+        self.table[:, :n] = ids[:, :n].to(torch.int32)
+        # the free stacks: every id the tables don't hold, in order
         in_use = torch.zeros(g, n_blocks + 1, dtype=torch.bool, device=dev)
-        in_use.scatter_(1, torch.where(used & fits, new_id, n_blocks), True)
+        held = (col[None, :n] < keep["nblk"].long()[:, None]) & (ids[:, :n] >= 0)
+        in_use.view(-1).index_fill_(0, torch.where(held, group[:, None] * (n_blocks + 1) + ids[:, :n].clamp(min=0),
+                                                    group[:, None] * (n_blocks + 1) + n_blocks).flatten(), True)
         in_use = in_use[:, :n_blocks]
         self.stack.copy_(torch.argsort(in_use.to(torch.int8), dim=1, stable=True).to(torch.int32))
         self.top.copy_((n_blocks - in_use.sum(1)).to(torch.int32))
@@ -262,6 +271,29 @@ class Ring:
         self.lost.copy_(torch.maximum(self.lost, dropped.to(torch.int32)))
         self.flags[0] = torch.maximum(self.flags[0], dropped.to(torch.int32))
         _hold_until_done(old_buf)
+
+    def _compact_queues(self, ids, keep):
+        """(resize, a shrink) Every queue's table [cells, old width] of new ids (-1: dropped) without holes --
+        its kept blocks in order -- and its head and tail (keep) moved down past the dropped blocks (a position
+        inside one: to where it was), its block count the blocks kept. Returns the table."""
+        B = self.block
+        col = torch.arange(ids.shape[1], device=ids.device)
+        nblk = keep["nblk"].long()
+        inb = col[None, :] < nblk[:, None]
+        valid, missing = inb & (ids >= 0), inb & (ids < 0)
+        order = torch.argsort(torch.where(valid, col, ids.shape[1] + col), dim=1, stable=True)
+        n_valid = valid.sum(1)
+        out = torch.where(col[None, :] < n_valid[:, None], torch.gather(ids, 1, order), -1)
+        before = torch.cumsum(missing.long(), 1) - missing.long()  # dropped blocks before each block
+        total = missing.sum(1)
+        for k in ("head", "run_count"):
+            p = keep[k].long()
+            blk = (p // B).clamp(max=ids.shape[1] - 1)
+            mb, ms = before.gather(1, blk[:, None])[:, 0], missing.gather(1, blk[:, None])[:, 0]
+            inside = p // B < nblk
+            keep[k].copy_(torch.where(inside, torch.where(ms, (p // B - mb) * B, p - B * mb), p - B * total))
+        keep["nblk"].copy_(n_valid)
+        return out
 
     def _grow_arena(self, n_blocks: int, log_cap: int) -> None:
         """resize() to at least as many blocks: every block keeps its id (see resize)."""

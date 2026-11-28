@@ -45,8 +45,8 @@ and slots, replacing the general pull: SPIKES.md.)
   planned and captured windows), `PopulationRuntime` (buffers, launching), `Ledger` (`RunParams`, status slots,
   judging), `RingSizer`, `Recovery`; `Network` a facade. PD14 and Brunel at the baseline's speed throughout.
 - **The ring project**: segmented arena growth, ring memory (a per-group overflow log, the reserve, the 2047-block
-  limit), a history that grows for a slow consumer, the untested `lost` path (blocks missing: only a shrink
-  below what's in use could, since the general pull's removal, 2026-11-28).
+  limit), a history that grows for a slow consumer. (The `lost` path -- only a shrink below what's in use takes
+  it -- tested and fixed for queues, 2026-11-28.)
 - **The step path's schedule entries** in device memory (if stepping still matters next to captured windows).
 - **Scheduling**: implicit scheduling (no 0.1 ms default), `n_slots` revisited -- against Brunel.
 

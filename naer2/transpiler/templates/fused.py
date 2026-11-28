@@ -995,7 +995,8 @@ def _merge_segments(rec_time, rec0, cell0, cur, nmv, dcls, cv, s_arr, m_t, m_src
     in its queue + a binary search into each other queue's (their arrivals in LDS, s_arr: sorted, padded with inf;
     ties: the lower queue first); the records placed whole at their rank -- m_t (arrival), m_src, m_lo (first
     link), m_n (links); past STREAM the untaken's dump. Returns (the records taken, each queue's taken count in
-    cv's layout). (A record whose block is missing -- an arena that lost blocks -- counts as arriving last.)"""
+    cv's layout). (A queue never holds a missing block: a shrink below its blocks in use drops them from its table,
+    its head and tail moved down past them -- Ring.resize.)"""
     LR: gl.constexpr = gl.BlockedLayout([1, 4], [32, 1], [NUM_WARPS, 1], [1, 0])
     LRQ: gl.constexpr = gl.SliceLayout(1, LR)
     i = gl.arange(0, STREAM, layout=LRQ)

@@ -102,3 +102,33 @@ def test_the_header_holds_every_region_s_offset():
     assert h[11] == (at(ring.log_rec) - h[0]) // 4 and at(ring.log_rec) % 4 == 0
     assert h[12] == default_log_cap(4, 40, 8) and len(ring.log_rec) == 24 * h[12]
     assert (h[13], h[14]) == (ring.run_cap, 40)
+
+
+def test_a_queue_shrunk_below_its_blocks_in_use_keeps_no_holes():
+    """A queue ring (one cell a connection, consumed from its head): a shrink that drops a block in use takes it
+    out of its queue's table -- no -1 left among the blocks it holds, here a hole in the middle --, the head and
+    tail moved down past it, the records kept in queue order; the free stacks exactly the ids no table holds;
+    lost flagged."""
+    torch.manual_seed(2)
+    ring = Ring(2, 3, 0.1, "cpu", arena=(4, 8), queues=True)  # (reserve: ids 0..5 per group)
+    ring._records.copy_(torch.randint(0, 1000, ring._records.shape, dtype=torch.int32))
+    tables = {0: [0, 7, 1, 6], 1: [2, 3], 2: [4, 5], 3: [0, 1], 4: [2, 3], 5: [4, 5]}
+    counts = {0: (2, 14), 1: (0, 5), 2: (0, 8), 3: (1, 6), 4: (0, 0), 5: (0, 3)}  # (head, tail)
+    for c, t in tables.items():
+        ring.table[c] = -1
+        ring.table[c, :len(t)] = torch.tensor(t, dtype=torch.int32)
+        ring.nblk[c] = len(t)
+        ring.head[c], ring.run_count[c] = counts[c]
+    ring.top[0] = 0  # group 0: every block in use
+    ring.stack[1, :2], ring.top[1] = torch.tensor([6, 7], dtype=torch.int32), 2
+    queue = lambda pos: [f.view(6, -1)[0, pos].tolist() for f in ring.runs]
+    before = queue(list(range(2, 4)) + list(range(8, 14)))  # cell 0's records outside its block 7 (4..7)
+    ring.resize(n_blocks=7)  # group 0's block 7 (cell 0's second: positions 4..7) doesn't fit
+    assert int(ring.lost[0]) == 1 and int(ring.flags[0]) == 1
+    assert ring.nblk.tolist() == [3, 2, 2, 2, 2, 2]
+    assert ring.table[0, :3].tolist() == [0, 1, 6]
+    assert (int(ring.head[0]), int(ring.run_count[0])) == (2, 10)
+    assert queue(list(range(2, 10))) == before
+    for c in range(6):
+        assert bool((ring.table[c, :int(ring.nblk[c])] >= 0).all())
+    _free_stacks_are_the_unused_ids(ring)

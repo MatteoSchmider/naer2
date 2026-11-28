@@ -150,7 +150,7 @@ class PopulationRuntime:
         self.ledger.judge_pending(wait=True)  # (the old ring's)
         self.queues = queues
         self.ring = Ring(self.n_groups, n_slots, slot_width, self.device,
-                         arena or (256, n_slots * (RESERVE + 1) + 1))
+                         arena or (256, n_slots * (RESERVE + 1) + 1), queues=queues)
         self.wmark = torch.full((self.n_groups,), -math.inf, device=self.device)
         self.plan = FusedPlan([s.history for s in sources], topologies, self.n_groups, self.device,
                               min_delays=min_delays)
