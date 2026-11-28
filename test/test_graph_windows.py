@@ -36,17 +36,19 @@ def _run(small: bool, fuse: bool):
         pop.check()
     state = {(n, a): t.detach().cpu().clone() for n, p in pops.items() for a, t in p.runtime.state.items()}
     received = {n: p.runtime.n_received.detach().cpu().clone() for n, p in pops.items()}
-    return state, received, pops["E"].runtime
+    return state, received, pops["E"].runtime, network.executor.captures
 
 
 @pytest.mark.parametrize("fuse", [False, True], ids=["unfused", "fused"])
 def test_a_stop_inside_a_captured_window_is_rerun(fuse):
     """(Before every replay the window two turns back is judged, Ledger.judge_windows: its capture
     turn's buffers are the next window's -- rerun from a later window's entries, a stopped run made a
-    consumer fall behind its source's history.)"""
-    state, received, _ = _run(small=False, fuse=fuse)
-    state_s, received_s, rt = _run(small=True, fuse=fuse)
+    consumer fall behind its source's history.) The resizes capture nothing again: the kernels reach a ring
+    through its header (Ring.header), which never moves."""
+    state, received, _, captures = _run(small=False, fuse=fuse)
+    state_s, received_s, rt, captures_s = _run(small=True, fuse=fuse)
     assert rt.sizer.stops and rt.sizer.growths, "E's ring stopped a run and grew"
+    assert captures_s == captures
     assert sum(int(r.sum()) for r in received.values()) > 0
     for n in received:
         assert torch.equal(received[n], received_s[n]), f"{n}: received counts differ"

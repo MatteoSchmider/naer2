@@ -178,7 +178,7 @@ torch.cuda.synchronize()
 torch.cuda.empty_cache()
 dev_held = torch.cuda.memory_allocated()
 rts = [p.runtime for p in net.populations]
-rings = sum(rt.ring.buf.numel() * 4 for rt in rts)
+rings = sum(rt.ring.nbytes for rt in rts)
 hists = sum(rt.history.buf.numel() * 4 for rt in rts)
 topos = sum(t.buf.numel() * 4 + t.directory()[0].numel() * t.directory()[0].element_size()
             for rt in rts for t in rt.plan.topologies)  # (the per-link attrs: views into the buffer)

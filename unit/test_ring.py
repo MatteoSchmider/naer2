@@ -82,6 +82,22 @@ def test_resizing_keeps_every_run(n_blocks):
     assert len(ring.log_rec) == 6 * 6
 
 
+def test_the_kernels_header_follows_the_buffer_through_resizes():
+    """What the kernels take (Ring.header) is one tensor for the ring's life -- a captured window holds its
+    address -- holding the current buffer's region addresses and sizes: the offsets at the buffer's start, as
+    addresses, through a growth and a shrink."""
+    ring = _ring_in_use()
+    header = ring.header
+    for n_blocks in (16, 9):
+        version = ring.version
+        ring.resize(n_blocks=n_blocks, log_cap=6)
+        assert ring.header is header and ring.version == version + 1
+        offsets, base = ring.buf[:15].tolist(), ring.buf.data_ptr()
+        assert header[:11].tolist() == [base + 4 * o for o in offsets[:11]]
+        assert header[11:15].tolist() == offsets[11:15] == [offsets[11], 6, ring.run_cap, n_blocks]
+        assert int(header[0]) == ring._records.data_ptr() and int(header[10]) == ring.nblk.data_ptr()
+
+
 def test_shrinking_below_the_blocks_in_use_is_flagged():
     ring = _ring_in_use()
     ring.resize(n_blocks=7)  # group 0 uses 8 blocks

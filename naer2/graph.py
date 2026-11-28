@@ -19,8 +19,8 @@ with host-bound stores outstanding stalls the kernels still running for ~15-20 u
 round's GPU time 65 -> 33 us; tools/pd14_graph_gpu.py --slowest, --status-device).
 
 A run too large for its ring stops (and every run after it), and is rerun once its window is judged -- through
-its population's own kernel, from the window's entries, the ring grown; a resized ring's new buffer means a
-new capture. A window is judged before the window after next replays (Ledger.judge_windows): the
+its population's own kernel, from the window's entries, the ring grown; the captured window stays valid (its kernels
+reach the ring through its header, which never moves: Ring.header). A window is judged before the window after next replays (Ledger.judge_windows): the
 two captures' buffers alternate, a window's are its own until then.
 """
 
@@ -101,9 +101,11 @@ class WindowGraph:
 
     @staticmethod
     def _addresses(rt) -> tuple:
-        """What the graph holds of a runtime by address: its ring's buffer and its state tensors (a resize, or
-        a state tensor replaced between windows, means a new capture)."""
-        return (rt.ring.buf.data_ptr(),) + tuple(t.data_ptr() for t in rt.state.values())
+        """What the graph holds of a runtime by address: its ring's header (Ring.header: the ring's for its life,
+        whatever its resizes), its state tensors and its arena check's counts (a state tensor replaced between
+        windows, the counts rebuilt after a resize: a new capture)."""
+        chk = (rt._arena_check_buf().data_ptr(),) if rt.arena_check else ()
+        return (rt.ring.header.data_ptr(),) + tuple(t.data_ptr() for t in rt.state.values()) + chk
 
     @staticmethod
     def _runtimes(schedule) -> dict:

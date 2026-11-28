@@ -69,7 +69,7 @@ from triton.experimental.gluon import language as gl
 
 from naer2.history import EmissionHistory, history_ptrs, history_tag
 from naer2.ring import CNT_BITS as _CNT_BITS, MAX_BLOCKS as _MAX_BLOCKS
-from naer2.ring import FLAG_STOPPED as _FLAG_STOPPED, RESERVE as _RESERVE, _ring
+from naer2.ring import FLAG_STOPPED as _FLAG_STOPPED, RESERVE as _RESERVE, _ring, _ring_at
 from naer2.topology import SimulationTopology, directory_ptrs, topology_ptrs
 from naer2.trace import mark, pin, pin_s, trace_end
 
@@ -741,14 +741,14 @@ def _run_gate(ring, ctl, pid, run_id):
     """Whether program pid takes part in run run_id: not once a run stopped (ctl, the launches' stop word:
     every run that starts after a stop waits for the host to rerun it), not if its group finished this run
     already (a rerun: the groups that finished before the stop skip). Read before anything is written."""
-    done = ring + gl.load(ring + 6)
+    done = _ring_at(ring, 6)
     return (gl.load(ctl) == 0) & (gl.load(done + pid) < run_id)
 
 
 @gluon.jit
 def _run_done(ring, pid, run_id):
     """Program pid's group finished run run_id (in the ring: what a rerun skips)."""
-    gl.store(ring + gl.load(ring + 6) + pid, run_id)
+    gl.store(_ring_at(ring, 6) + pid, run_id)
 
 
 @gluon.jit
@@ -761,8 +761,8 @@ def _run_status(status, ring, pid, run_id, finished, chk, ARENA_CHECK: gl.conste
     landed once the least done word is >= 2 run_id (a slot's earlier runs
     wrote less), stopped if the largest is odd. Plain stores, done last: the host decides from the done
     words alone whether to rerun (and then reads the ring itself); the rest only sizes."""
-    st = ring + gl.load(ring + 5) + 2 * pid
-    fl = ring + gl.load(ring + 3)
+    st = _ring_at(ring, 5) + 2 * pid
+    fl = _ring_at(ring, 3)
     at = status + 4 * pid
     gl.store(at, gl.load(st))
     gl.store(at + 1, gl.load(st + 1))

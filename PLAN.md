@@ -29,15 +29,14 @@ and slots, replacing the general pull: SPIKES.md.)
   | first step (device topologies, runtimes, compile) | 12.5 s; host 20 B, device peak 12.4 B a link | 3.8 s; 56 B, 18.6 B | 5.8 s; 25 B, 12.7 B |
   | first captured window (capture, fused compile) | 10.3 s | 0.07 s | 0.09 s |
   | steady, windows without a resize: wall / GPU a round | 28.4 / 19.9 us | 480 / 284 us | 568 / 371 us |
-  | steady overall | 69.6 us a round (25 resizes 0.14 s, max 105 ms: a recovery; 5 recaptures 0.26 s -- 2026-11-28, the reruns in chunks; before: 97 us, 0.43 s, max 388 ms) | 0.66 ms wall a simulated ms | 0.77 ms |
+  | steady overall | 42-45 us a round (25 resizes ~0.15 s, max ~100 ms: a recovery; no recapture -- 2026-11-28: the reruns in chunks, the rings reached through a header that never moves; before: 97 us, resizes 0.43 s, max 388 ms, 5 recaptures 0.25 s) | 0.66 ms wall a simulated ms | 0.77 ms |
   | device held, steady (topologies + rings) | 12.2 B a link (10.6 + 1.5), 47 KB a node | 6.6 B (5.5 + 0.8) | 5.7 B (5.5 + 0.2) |
   | device peak, steady | 23.4 B a link (a resize: old + new arena) | 12.6 B | 11.7 B |
   | host, steady | 19 B a link, 73 KB a node | 53 B, 52 KB | 23 B, 112 KB |
 
   To cut: the host keeps ~20 B a link through the simulation (the canonical topologies, once on the device); PD14's
-  first window ~10 s (the fused compile); a resize's recapture of the window, ~51 ms (no recapture after a
-  resize; a recovery's reruns were most of the 0.4 s a volley's resize took, in chunks now); Brunel's start
-  arenas (`ring_in_flight` 0.25: ~4 B a link at the device's peak, shrunk away later).
+  first window ~10 s (the fused compile); a recovery's reruns, ~100 ms in the volley (fewer passes; unfused
+  reruns); Brunel's start arenas (`ring_in_flight` 0.25: ~4 B a link at the device's peak, shrunk away later).
 
 ## 2. Refactor A, then what builds on it
 
@@ -45,10 +44,10 @@ and slots, replacing the general pull: SPIKES.md.)
   round function for step() and plan(), plan() on a copy), `Executor` (one round dispatch for stepped rounds,
   planned and captured windows), `PopulationRuntime` (buffers, launching), `Ledger` (`RunParams`, status slots,
   judging), `RingSizer`, `Recovery`; `Network` a facade. PD14 and Brunel at the baseline's speed throughout.
-- **The ring project**: no recapture after a resize, fewer recovery passes, segmented arena growth (the peak
-  memory of a growth's two arenas; the copy itself takes ~1 ms), ring memory (a per-group overflow log, the reserve, the 2047-block
-  limit), a history that grows for a slow consumer. (The `lost` path -- only a shrink below what's in use takes
-  it -- tested and fixed for queues, 2026-11-28.)
+- **The ring project**: fewer recovery passes, segmented arena growth (the peak memory of a growth's two
+  arenas; the copy itself takes ~1 ms), ring memory (a per-group overflow log, the reserve, the 2047-block limit),
+  a history that grows for a slow consumer. (The `lost` path -- only a shrink below what's in use takes it --
+  tested and fixed for queues; a resize recaptures no window, 2026-11-28.)
 - **The step path's schedule entries** in device memory (if stepping still matters next to captured windows).
 - **Scheduling**: implicit scheduling (no 0.1 ms default), `n_slots` revisited -- against Brunel.
 

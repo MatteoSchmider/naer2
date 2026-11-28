@@ -239,7 +239,7 @@ class PopulationRuntime:
         if status is None:
             status = self.ledger.status_host if self.device.type == "cuda" else self.overrun
         args = list(params.state) + [
-            self.n, self.plan.plan, self.plan.n_conns, self.ring.buf, self.wmark, self.overrun, self.recovery.ctl,
+            self.n, self.plan.plan, self.plan.n_conns, self.ring.header, self.wmark, self.overrun, self.recovery.ctl,
             status, self.ledger.slots, params.sched, params.index,
             self.ev, self.ring.slot_width, self.received, self.n_received, self.log, self.log_cap,
             self.history.buf, self.history.R, self.trace.buf if self.trace is not None else self.log, self.seed,
@@ -338,14 +338,15 @@ class PopulationRuntime:
 
     def _arena_check_buf(self) -> torch.Tensor:
         """The arena check's buffer (fused.py: ARENA_CHECK): 16 words of the first violation, then a held count
-        per (group, block) -- rebuilt from the ring's tables whenever the ring's buffer or arena size changed
-        (an allocation, a resize: the device is idle then), the violation kept. Unchecked: a dummy word."""
+        per (group, block) -- rebuilt from the ring's tables whenever the ring is new or resized (the device
+        idle then; a new buffer: a captured window holding the old one is captured again -- naer2/graph.py), the
+        violation kept. Unchecked: a dummy word."""
         if not (self.arena_check and self.ring is not None):
             if self._chk is None or self._chk.numel() != 16:
                 self._chk = torch.zeros(16, dtype=torch.int32, device=self.device)
             return self._chk
         ring = self.ring
-        key = (ring.buf.data_ptr(), ring.n_blocks)
+        key = (id(ring), ring.version)
         if self._chk_key != key:
             g, S, nb = ring.n_groups, ring.n_slots, ring.n_blocks
             dev = self.device

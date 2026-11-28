@@ -183,7 +183,7 @@ def timed(path, ms, G, rounds, block=None, in_flight=None):
     for p in _runtimes(path, obj).values():
         _runtime(path, p).check()
     print(f"{torch.cuda.get_device_name(0)} {path}: G={G} per round {per * 1e3:.2f} ms over {rounds} rounds from {ms} ms"
-          f" (rings {sum(_runtime(path, p).ring.buf.numel() * 4 for p in _runtimes(path, obj).values()) / 1e9:.2f} GB,"
+          f" (rings {sum(_runtime(path, p).ring.nbytes for p in _runtimes(path, obj).values()) / 1e9:.2f} GB,"
           f" device memory peak {torch.cuda.max_memory_allocated() / 1e9:.2f} GB)")
 
 

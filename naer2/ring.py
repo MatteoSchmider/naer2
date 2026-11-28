@@ -77,11 +77,14 @@ def _f32(p):
     return p.to(tl.pointer_type(tl.float32))
 
 
-# The buffer's layout lives in one place, Ring._allocate: the header (its first _HEADER words) holds every
-# region's word offset, which _ring reads -- the regions, in this order (the queue heads: a queue population's):
+# The buffer's layout lives in one place, Ring._layout: the buffer's first _HEADER words hold every region's word
+# offset; the kernels read the ring through Ring.header instead -- a small int64 tensor that never moves, every
+# region's address (and the sizes), rewritten whenever the buffer moves (a resize): a launch's arguments and a
+# captured window (naer2/graph.py) hold the header's address alone, valid through every resize. The regions, in
+# this order (the queue heads: a queue population's):
 _REGIONS = ("records", "run counts", "queue heads", "flags", "lost", "group stats", "groups done",
             "block tables", "free stacks", "stack tops", "block counts", "log records")
-# header words: the regions' offsets (but the log records'), then these sizes
+# header words: the regions' offsets (Ring.header: addresses; but the log records'), then these sizes
 _H_FLAGS, _H_STATS, _H_DONE = 3, 5, 6
 _H_SIZES = len(_REGIONS) - 1  # log records (an index from the records), log cap, run cap, blocks per group
 # (flags, lost, the group stats and the groups done are contiguous: the run's status, Ring.status, one copy to the
@@ -90,8 +93,14 @@ _HEADER = 32
 
 
 @triton.jit
+def _ring_at(ring, word):
+    """Region `word`'s address, from a ring's header (Ring.header): an int32 pointer."""
+    return tl.load(ring + word).to(tl.pointer_type(tl.int32))
+
+
+@triton.jit
 def _ring(ring, BLOCK: tl.constexpr):
-    """Typed pointers into a Ring buffer, from its header (Ring._allocate): the four fields of a record -- time,
+    """Typed pointers into a Ring buffer, from its header (Ring.header: the regions' addresses): the four fields of a record -- time,
     source word, link index, target (a segment record: first link, links) -- (field f of record i at field_ptr +
     4 * i, see _run_rec), the per-cell counts, the queue heads, the flags, the cells' block tables, the groups'
     free stacks and their tops, the cells' block counts, the lost flag, the overflow logs' first record (an index
@@ -102,20 +111,21 @@ def _ring(ring, BLOCK: tl.constexpr):
     _run_gate, _run_done.) Returns (rec_time, rec_src,
     rec_lo, rec_n, run_count, head, flags, table, stack, top, nblk, lost, log_rec, ovf_cap, run_cap, nb,
     stats)."""
-    rec_time = ring + tl.load(ring + 0)
+    rec_time = _ring_at(ring, 0)
     return (
-        _f32(rec_time), rec_time + 1, rec_time + 2, rec_time + 3, ring + tl.load(ring + 1),
-        ring + tl.load(ring + 2), ring + tl.load(ring + 3), ring + tl.load(ring + 7), ring + tl.load(ring + 8),
-        ring + tl.load(ring + 9), ring + tl.load(ring + 10), ring + tl.load(ring + 4),
-        tl.load(ring + 11), tl.load(ring + 12), tl.load(ring + 13), tl.load(ring + 14),
-        ring + tl.load(ring + 5),
+        _f32(rec_time), rec_time + 1, rec_time + 2, rec_time + 3, _ring_at(ring, 1),
+        _ring_at(ring, 2), _ring_at(ring, 3), _ring_at(ring, 7), _ring_at(ring, 8),
+        _ring_at(ring, 9), _ring_at(ring, 10), _ring_at(ring, 4),
+        tl.load(ring + 11).to(tl.int32), tl.load(ring + 12).to(tl.int32), tl.load(ring + 13).to(tl.int32),
+        tl.load(ring + 14).to(tl.int32),
+        _ring_at(ring, 5),
     )
 
 
 class Ring:
     """One consumer's rings of arrival slots, one ring per target group
-    (see the module docstring), as one int32 buffer (layout: _allocate,
-    _REGIONS): the groups' arenas of records, each 16 bytes (time, (conn <<
+    (see the module docstring), as one int32 buffer (layout: _layout,
+    _REGIONS; the kernels reach it through header): the groups' arenas of records, each 16 bytes (time, (conn <<
     24) | source, link index, target), the counts, the queue heads, the
     flags, the block tables, free stacks, block counts and overflow logs.
     Cell of (group g, slot k): g * n_slots + k % n_slots. runs: the four
@@ -136,6 +146,9 @@ class Ring:
             raise ValueError("a block is a positive multiple of 4 records, and an arena more blocks than its "
                              "slots' reserves")
         self.log_cap = log_cap if log_cap is not None else default_log_cap(self.block, self.n_blocks, n_slots)
+        self.version = 0  # resizes so far (what was built from the tables -- the arena check's counts -- follows it)
+        # what the kernels take: every region's address and the sizes (_ring), here for the ring's life
+        self.header = torch.zeros(_HEADER, device=device, dtype=torch.int64)
         self._allocate(device)
         self.ring_pos = 0  # first slot not yet delivered
         # the first slot still holding records, where the host knows it (an event-driven population's ring, read
@@ -154,10 +167,14 @@ class Ring:
         """Records per group."""
         return self.block * self.n_blocks
 
-    def _allocate(self, device, zero_records: bool = True) -> None:
-        """The buffer: the header, then the regions (_REGIONS) -- record regions on 16-byte boundaries.
-        zero_records False: the records left as they come (a resize copies its own over them; past the counts,
-        nothing reads a record), every other region zeroed."""
+    @property
+    def nbytes(self) -> int:
+        """The device memory the ring holds: its buffer and its header."""
+        return self.buf.numel() * 4 + self.header.numel() * 8
+
+    def _layout(self) -> tuple[dict, dict, int]:
+        """The buffer's layout at the current sizes: every region's word offset and words, the buffer's
+        words -- the header, then the regions (_REGIONS), record regions on 16-byte boundaries."""
         cells, g, nb = self.n_groups * self.n_slots, self.n_groups, self.n_blocks
         words = {"records": 4 * g * nb * self.block, "run counts": cells, "queue heads": cells,
                  "flags": _N_FLAGS, "block tables": cells * nb, "free stacks": g * nb, "stack tops": g,
@@ -169,15 +186,41 @@ class Ring:
                 o += (-o) % 4
             off[name] = o
             o += words[name]
+        return off, words, o
+
+    def _allocate(self, device, zero_records: bool = True) -> None:
+        """A new buffer, initialized: its offsets, the tables (every run its reserve) -- and the header pointed
+        at it (in stream order: the runs after it read the new buffer). zero_records False: the records and the
+        overflow logs left as they come (a resize copies its own over them; past the counts, nothing reads a
+        record), every other region zeroed."""
+        off, words, o = self._layout()
+        g, nb = self.n_groups, self.n_blocks
         if zero_records:
-            self.buf = torch.zeros(o, device=device, dtype=torch.int32)
+            buf = torch.zeros(o, device=device, dtype=torch.int32)
         else:
-            self.buf = torch.empty(o, device=device, dtype=torch.int32)
-            self.buf[:off["records"]].zero_()
-            self.buf[off["records"] + words["records"]:off["log records"]].zero_()
-        header = [off[n] for n in _REGIONS[:-1]] + [(off["log records"] - off["records"]) // 4, self.log_cap,
-                                                     self.run_cap, nb]
-        self.buf[:len(header)] = torch.tensor(header, dtype=torch.int32)
+            buf = torch.empty(o, device=device, dtype=torch.int32)
+            buf[:off["records"]].zero_()
+            buf[off["records"] + words["records"]:off["log records"]].zero_()
+        self._bind(buf, off, words)
+        sizes = [(off["log records"] - off["records"]) // 4, self.log_cap, self.run_cap, nb]
+        self.buf[:_H_SIZES + 4] = torch.tensor([off[n] for n in _REGIONS[:-1]] + sizes, dtype=torch.int32)
+        base = buf.data_ptr()
+        self.header[:_H_SIZES + 4].copy_(torch.tensor([base + 4 * off[n] for n in _REGIONS[:-1]] + sizes,
+                                                      dtype=torch.int64))
+        self.table.fill_(-1)
+        # every run its reserved blocks (slot s of a group: blocks s * R .. (s + 1) * R), the rest free
+        R = RESERVE
+        self.table[:, :R] = torch.arange(self.n_slots * R, device=device, dtype=torch.int32).view(
+            self.n_slots, R).repeat(g, 1)
+        self.nblk.fill_(R)
+        free = nb - self.n_slots * R
+        self.stack[:, :free] = torch.arange(self.n_slots * R, nb, device=device, dtype=torch.int32)
+        self.top.fill_(free)
+
+    def _bind(self, buf: torch.Tensor, off: dict, words: dict) -> None:
+        """buf the ring's buffer, its regions' views into it."""
+        g, cells = self.n_groups, self.n_groups * self.n_slots
+        self.buf = buf
         view = lambda name, *shape: self.buf[off[name]:off[name] + words[name]].view(*shape)
         self._records = view("records", -1, 4)
         self.run_count, self.head = view("run counts", -1), view("queue heads", -1)
@@ -191,15 +234,6 @@ class Ring:
         self.stack, self.top = view("free stacks", g, -1), view("stack tops", -1)
         self.nblk = view("block counts", -1)
         self.log_rec = view("log records", -1, 4)
-        self.table.fill_(-1)
-        # every run its reserved blocks (slot s of a group: blocks s * R .. (s + 1) * R), the rest free
-        R = RESERVE
-        self.table[:, :R] = torch.arange(self.n_slots * R, device=device, dtype=torch.int32).view(
-            self.n_slots, R).repeat(g, 1)
-        self.nblk.fill_(R)
-        free = nb - self.n_slots * R
-        self.stack[:, :free] = torch.arange(self.n_slots * R, nb, device=device, dtype=torch.int32)
-        self.top.fill_(free)
 
     def resize(self, n_blocks: int | None = None, log_cap: int | None = None) -> None:
         """The arenas to n_blocks blocks per group and the overflow logs to log_cap records per cell
@@ -211,8 +245,8 @@ class Ring:
         sync). A shrink below the blocks in use loses the ones that don't fit, the lost flag and flag 0 set (the
         runtime never asks for one): a slot's run keeps them marked missing (-1: delivery skips their records,
         frees the rest compacted); a queue drops them -- its table without holes, its head and tail moved down
-        past them (a queue is consumed in order, as a prefix: fused.py _merge_segments). buf is a new buffer:
-        whoever holds its address (a launch's arguments, a captured graph) takes it again."""
+        past them (a queue is consumed in order, as a prefix: fused.py _merge_segments). A new buffer,
+        the header pointed at it: the kernels (a launch's arguments, a captured window) hold the header alone."""
         n_blocks, log_cap = n_blocks or self.n_blocks, log_cap or self.log_cap
         g, S, B, R = self.n_groups, self.n_slots, self.block, RESERVE
         if n_blocks <= S * R:
@@ -270,6 +304,7 @@ class Ring:
             getattr(self, name).copy_(v)
         self.lost.copy_(torch.maximum(self.lost, dropped.to(torch.int32)))
         self.flags[0] = torch.maximum(self.flags[0], dropped.to(torch.int32))
+        self.version += 1
         _hold_until_done(old_buf)
 
     def _compact_queues(self, ids, keep):
@@ -315,6 +350,7 @@ class Ring:
         self.top.copy_(old_top + extra)
         for name, v in old.items():
             getattr(self, name).copy_(v)
+        self.version += 1
         _hold_until_done(old_buf)
 
     def cell(self, group: int, slot: int) -> int:
