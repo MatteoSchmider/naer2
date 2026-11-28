@@ -6,7 +6,7 @@ A run whose ring is too small for it sets the stop word ctl the kernels share an
 anything (fused.py: _pull); every run that starts after it stops at once (_run_gate) -- this stream's and every
 other's. recover() brings them all back: once no kernel runs any more, every ring that stopped a run grows to
 what it needs, and every launch not known complete runs again, in launch order (its groups that finished
-skip), the device idle again after. Nothing is lost, and the result is what it would have been with the
+skip; in chunks, a rerun that stops again going on from its chunk), the device idle again after. Nothing is lost, and the result is what it would have been with the
 larger ring from the start.
 
 resize() applies the sizes the runtimes' sizers want (naer2/sim/sizing.py), together, once the device is idle.
@@ -48,7 +48,8 @@ class Recovery:
         self.ctl = torch.zeros(1, device=device, dtype=torch.int32)
         self.journal = collections.OrderedDict()
         self.runtimes = weakref.WeakSet()
-        self.recoveries = 0
+        self.recoveries = 0  # passes: a rerun's stop and its ring's growth each
+        self.rerun_chunk = 64  # launches rerun between two reads of the stop word (_recover)
         self._resizing = False
 
     def launched(self, rt, params) -> None:
@@ -102,6 +103,12 @@ class Recovery:
             self._resizing = resizing
 
     def _recover(self) -> None:
+        """The journal's launches rerun in chunks of rerun_chunk, the stop word read after each: a rerun that
+        stops again (a burst growing over several runs: PD14's volley, ~20 passes in one recovery) grows its ring
+        and goes on from the chunk it stopped in -- the chunks before it are complete -- instead of relaunching
+        every launch not known complete each pass (two replayed windows: 1800 launches, ~17 ms of the host's a
+        pass on the 4090; the GPU skips them, stopped at the gate)."""
+        runs, start = None, 0
         while True:
             torch.cuda.synchronize()  # nothing runs from here on: the rings can be reallocated
             for rt in list(self.runtimes):
@@ -110,12 +117,18 @@ class Recovery:
                 rt.sizer.stopped(rt.ring, rt.run_id)
                 rt.sizer.apply(rt.ring, rt.run_id)
             self.ctl.zero_()
-            for entry in list(self.journal.values()):
-                for rt, params in (entry.runs() if isinstance(entry, Window) else (entry,)):
-                    rt.launch(params, None)
-            torch.cuda.synchronize()
+            if runs is None:
+                runs = [run for entry in self.journal.values()
+                        for run in (entry.runs() if isinstance(entry, Window) else (entry,))]
+            while start < len(runs):
+                for rt, params in runs[start:start + self.rerun_chunk]:
+                    rt.launch(params, None)  # (a chunk's earlier groups that finished skip: _run_gate)
+                torch.cuda.synchronize()
+                if int(self.ctl[0]):
+                    break
+                start += self.rerun_chunk
             self.recoveries += 1
-            if not int(self.ctl[0]):
+            if start >= len(runs):
                 break
         self.journal.clear()
 

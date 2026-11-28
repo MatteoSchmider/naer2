@@ -16,6 +16,7 @@ from test.networks.PD14.connection import PD14_connection
 from test.networks.PD14.neuron import PD14_neuron
 from test.networks.PD14.poisson import PD14_poisson
 from naer2.ring import RESERVE
+from naer2.sim.recovery import recovery
 from test.nodes import commanded
 
 pytestmark = pytest.mark.skipif(
@@ -95,16 +96,27 @@ def test_a_population_without_connections():
     assert torch.all(T.next_spike >= 1.0) and T.next_spike is T.runtime.state["next_spike"]
 
 
-def test_a_run_too_large_for_its_ring_stops_and_reruns():
+@pytest.mark.parametrize("chunk", [1, 64], ids=["chunk1", "chunk64"])
+def test_a_run_too_large_for_its_ring_stops_and_reruns(chunk):
     """Every group's arena at its minimum (4-record blocks: per slot its
     reserved ones and a partly used one). The burst's intake doesn't fit: that run stops with
     nothing committed, so does every run after it (the source's, the
     consumer's), the ring grows to the run's need x grow_to once the device
     is idle, and every stopped run runs again -- every link delivered,
     exactly, nothing lost, no warning; the rounds after it too (each rerun
-    with its own commands)."""
+    with its own commands). The reruns in chunks (Recovery.rerun_chunk; 1: every launch one, a rerun that stops
+    again going on from its own launch)."""
     src, dst, conn = _pair()
     dst.ring_block, dst.ring_in_flight = 4, 0.0
+    rec = recovery("cuda")
+    default, rec.rerun_chunk = rec.rerun_chunk, chunk
+    try:
+        _stop_and_rerun(src, dst, conn)
+    finally:
+        rec.rerun_chunk = default
+
+
+def _stop_and_rerun(src, dst, conn):
     # the burst, then a different pattern every round right after it: the runs stopped behind the burst's
     # intake are rerun with the commands they were launched with, not the later ones
     pattern = {r: torch.rand(300, generator=torch.Generator().manual_seed(2 + r)) < (0.3 if r == 0 else 0.01)
