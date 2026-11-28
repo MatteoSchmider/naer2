@@ -19,8 +19,9 @@ a run taking blocks as it fills (its block table) and giving them back when
 delivered (a free stack per group). A slot's run keeps RESERVE blocks for
 good, fixed by its slot -- in quiet activity a run hardly ever outgrows
 them, so records go where plain arithmetic says. Past them, the pull writes
-into the cell's overflow log and moves the records into new blocks once,
-after its last barrier (fused.py: _append_links, _arena_fixup). The host
+into the group's overflow log (shared by its cells: a run's burst lands in a
+few of them) and moves the records into new blocks once, after its last
+barrier (fused.py: _append_links, _arena_fixup). The host
 sizes the arenas and logs from every run's need (PopulationRuntime: grown
 or shrunk with Ring.resize; a run too large for them stops and reruns).
 
@@ -58,10 +59,10 @@ MAX_BLOCKS = 2047
 
 
 def default_log_cap(block: int, n_blocks: int, n_slots: int) -> int:
-    """Entries of a cell's overflow log -- the records one run can put past the blocks it holds: half its
-    group's arena over its slots (PD14: one cell grows by up to ~1400 records in one run of the thalamic volley,
-    by ~80 in quiet ones; the log is scratch for bursts, its size a candidate for tightening)."""
-    return block * n_blocks // 2 // n_slots
+    """Entries of a group's overflow log -- the records one run can put past the blocks its cells hold: half
+    its arena (the log is scratch for bursts; the sizer follows what the runs log -- PD14's volley: up to ~28k
+    records a group in one run, against ~3k into its fullest cell)."""
+    return block * n_blocks // 2
 
 
 def _hold_until_done(buf: torch.Tensor) -> None:
@@ -105,9 +106,9 @@ def _ring(ring, BLOCK: tl.constexpr):
     4 * i, see _run_rec), the per-cell counts, the queue heads, the flags, the cells' block tables, the groups'
     free stacks and their tops, the cells' block counts, the lost flag, the overflow logs' first record (an index
     from the records, like any record's); then the sizes, all runtime values (a ring grows or shrinks
-    without a recompile): a cell's overflow log capacity, the runs' capacity, the arena's blocks per group; and
+    without a recompile): a group's overflow log capacity, the runs' capacity, the arena's blocks per group; and
     the group stats, two words per group the pull writes every run: the blocks the group holds after the pull (or
-    would need: a stopped run) and the most any of its cells put into its overflow log. (The groups done:
+    would need: a stopped run) and the records its cells put into its overflow log. (The groups done:
     _run_gate, _run_done.) Returns (rec_time, rec_src,
     rec_lo, rec_n, run_count, head, flags, table, stack, top, nblk, lost, log_rec, ovf_cap, run_cap, nb,
     stats)."""
@@ -127,7 +128,8 @@ class Ring:
     (see the module docstring), as one int32 buffer (layout: _layout,
     _REGIONS; the kernels reach it through header): the groups' arenas of records, each 16 bytes (time, (conn <<
     24) | source, link index, target), the counts, the queue heads, the
-    flags, the block tables, free stacks, block counts and overflow logs.
+    flags, the block tables, free stacks, block counts and overflow logs (per group: log_cap records, then
+    after every group's records log_cap tags -- an entry's slot and position: fused.py _link_record).
     Cell of (group g, slot k): g * n_slots + k % n_slots. runs: the four
     fields as copies in run order, record pos of cell c at c * run_cap + pos
     (for inspection and tests)."""
@@ -137,8 +139,8 @@ class Ring:
         """arena: (block, n_blocks) -- every group's runs in one arena of n_blocks blocks of `block` records, a
         run taking blocks as it fills (through its block table) and giving them back once delivered; a run can
         grow to the whole arena. Every run keeps RESERVE blocks (it starts with them, and keeps them when
-        delivered), so an arena needs more than n_slots x RESERVE blocks. log_cap: records a cell's overflow log
-        takes per run (default: default_log_cap). queues: the cells are queues (one a connection, consumed from
+        delivered), so an arena needs more than n_slots x RESERVE blocks. log_cap: records a group's overflow
+        log takes per run (default: default_log_cap). queues: the cells are queues (one a connection, consumed from
         their heads: fused.py _pull_queues) -- a shrink keeps them without holes (resize)."""
         self.n_groups, self.n_slots, self.slot_width, self.queues = n_groups, n_slots, slot_width, queues
         self.block, self.n_blocks = arena
@@ -179,7 +181,7 @@ class Ring:
         words = {"records": 4 * g * nb * self.block, "run counts": cells, "queue heads": cells,
                  "flags": _N_FLAGS, "block tables": cells * nb, "free stacks": g * nb, "stack tops": g,
                  "block counts": cells, "lost": 1, "group stats": 2 * g, "groups done": g,
-                 "log records": 4 * cells * self.log_cap}
+                 "log records": 5 * g * self.log_cap}  # (the records, then a tag each)
         off, o = {}, _HEADER
         for name in _REGIONS:
             if name.endswith("records"):
@@ -233,10 +235,11 @@ class Ring:
         self.table = view("block tables", cells, -1)
         self.stack, self.top = view("free stacks", g, -1), view("stack tops", -1)
         self.nblk = view("block counts", -1)
-        self.log_rec = view("log records", -1, 4)
+        o, n = off["log records"], g * self.log_cap
+        self.log_rec, self.log_tag = self.buf[o:o + 4 * n].view(-1, 4), self.buf[o + 4 * n:o + 5 * n]
 
     def resize(self, n_blocks: int | None = None, log_cap: int | None = None) -> None:
-        """The arenas to n_blocks blocks per group and the overflow logs to log_cap records per cell
+        """The arenas to n_blocks blocks per group and the overflow logs to log_cap records per group
         (between runs: the logs are empty), keeping what the ring holds. Growing (or keeping) the arena:
         every block keeps its id -- the records copy over as they are (one copy of the old arena), the tables
         too, the new ids join the free stacks. Shrinking: the blocks in use -- every run's first nblk -- are

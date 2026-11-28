@@ -32,16 +32,18 @@ passes: the reruns' GPU work ~20 ms, round by round as the window ran them -- on
 all, ~8 ms; 29 resizes ~15 ms). No recapture (a ring's kernels reach it through its header, `Ring.header`). A
 ring's resize itself (allocation and copy, up to 725 MiB) takes 0.4-1.7 ms. What's left to cut is small: the
 resizes (fewer, larger growths), the other ~40 ms of resizes outside the recovery.
-- **[L] Segmented arena growth**: a growth copies the arena -- fast (above), but for its length the old and the
-  new arena both live: PD14's device peak 23.4 B a link against 12.2 held. Instead: an arena of segments, a
-  growth adding one (new block ids past the old ones, onto the free stacks) and copying nothing -- a block
-  addressed through its segment (from the block id's high bits, or a small per-group segment table: one more
-  lookup per record address, issued with the block id's load; limitations.md, the dependent loads), the reserve
-  and the tables staying where they are; a shrink still compacts (rare).
-- **[M] Ring memory**: the per-cell overflow log (at least one block, 256 records, per cell -- most of the
-  quiet-activity memory beyond the arenas; per group: a claim per record past the held blocks); the reserve
-  (`ring.RESERVE` = 2 blocks per slot's run; PD14's quiet slots end with ~220-360 records) following the need; a
-  run's 2047-block limit (`ring.MAX_BLOCKS`, the packed claim counter's field: past it the runtime raises).
+
+- **[M] Ring memory**: PD14's device peak, 18.5 B a link against 12.0 held (2026-11-29; 21.2 with a log per
+  cell), is the rings at the volley's height: the arenas ~1.56 GiB at twice their need (grow_to's headroom), the
+  logs now per group (~6x less than per cell at the need: 78 against 455 MiB; quiet: a block for every fourth
+  slot a group). Not a growth's two arenas (the old one 0.14-0.18 GiB at the growths' peaks: segmented arena
+  growth would save ~0.5 B a link, dropped 2026-11-28). Open: the headroom at a burst's height (less of it: more
+  stops, each a recovery pass, cheap now); the reserve (`ring.RESERVE` = 2 blocks per slot's run, most of a quiet
+  group's arena; PD14's quiet slots end with ~220-360 records) following the need; a run's 2047-block limit
+  (`ring.MAX_BLOCKS`, the packed claim counter's field: past it the runtime raises). (Seen while measuring the
+  log: a captured PD14 round at 21.4 against 19.5 us GPU in some processes, the same code and its kernels' phases
+  unchanged -- with the rings' sizes frozen, never; more often when the rings had resized more: a layout effect,
+  not understood.)
 - **[M] A history that grows** when a consumer falls behind
   (`test_network_step::test_gap_history_grows_with_a_slow_consumer`; today the overrun raises).
 - **[L] Brunel's speed**: latency-bound (as naer1 was) -- its kernels' chain of dependent steps (the pull's loads,

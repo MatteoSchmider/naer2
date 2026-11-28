@@ -79,7 +79,7 @@ def test_resizing_keeps_every_run(n_blocks):
     assert ring.table[:, :2].flatten().tolist() == list(range(6)) * 2  # the reserve keeps its ids
     assert [n_blocks - int(t) for t in ring.top] == top_used
     _free_stacks_are_the_unused_ids(ring)
-    assert len(ring.log_rec) == 6 * 6
+    assert len(ring.log_rec) == len(ring.log_tag) == 2 * 6  # (per group)
 
 
 def test_the_kernels_header_follows_the_buffer_through_resizes():
@@ -116,7 +116,7 @@ def test_the_header_holds_every_region_s_offset():
     assert (h[7], h[8], h[9], h[10]) == (at(ring.table), at(ring.stack), at(ring.top), at(ring.nblk))
     assert at(ring.status) == h[3] and len(ring.status) == 4 + 1 + 2 * 3 + 3  # flags, lost, stats, groups done
     assert h[11] == (at(ring.log_rec) - h[0]) // 4 and at(ring.log_rec) % 4 == 0
-    assert h[12] == default_log_cap(4, 40, 8) and len(ring.log_rec) == 24 * h[12]
+    assert h[12] == default_log_cap(4, 40, 8) and len(ring.log_rec) == 3 * h[12]
     assert (h[13], h[14]) == (ring.run_cap, 40)
 
 

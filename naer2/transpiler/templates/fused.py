@@ -271,7 +271,7 @@ def _target_in(word, l, GROUP_SIZE: gl.constexpr):
 #
 # A record's place: its run's block (_table_blk: fixed for a slot's run's first RESERVE blocks, else the
 # run's block table), then its index in the group's arena (_blk_rec) -- _run_rec, both at once. A run outgrows
-# its blocks only in the pull: there, _append_links writes past them into the cell's overflow log and
+# its blocks only in the pull: there, _append_links writes past them into the group's overflow log and
 # _arena_fixup gives it blocks after the pull's last barrier; delivery frees them (_free_blocks).
 
 
@@ -333,17 +333,17 @@ def _arena_take(chk, v, g, cell, bid, nb, when, kind: gl.constexpr, delta: gl.co
 
 
 @gluon.jit
-def _arena_fixup(s_cnt, cnt0, rec0, table, stack, log_rec, ovf_cap, top0, g, sl, LV: gl.constexpr,
+def _arena_fixup(s_cnt, cnt0, rec0, table, stack, log_rec, log_tag, ovf_cap, top0, g, sl, LV: gl.constexpr,
                 N_SLOTS: gl.constexpr, run_cap, BLOCK: gl.constexpr, nb,
-                NUM_WARPS: gl.constexpr, NSP: gl.constexpr, chk, when, ARENA_CHECK: gl.constexpr):
+                NUM_WARPS: gl.constexpr, chk, when, ARENA_CHECK: gl.constexpr):
     """After the pull's last barrier, only if some slot grew past its blocks (from the counts in LDS: the same
-    answer in every warp). First the check: everything fits -- every slot's log within ovf_cap, the blocks
+    answer in every warp). First the check: everything fits -- the group's log within ovf_cap, the blocks
     the slots lack within the free stack, every run within run_cap. If not, nothing is changed (the pull
     wrote only past the committed counts and into the logs: scratch) and the run stops (fits False: the
     host resizes and runs it again). If it fits, every such slot takes what it needs -- + as much again as
     it grew this run where the stack has room for all of that (in a burst, the next run then mostly fits)
-    -- and its log's records move into the new blocks. Returns (fits, the new top, the blocks the group
-    holds -- would hold, if it didn't fit --, the most any slot put into its log): the run's status, the
+    -- and the log's records move into the new blocks. Returns (fits, the new top, the blocks the group
+    holds -- would hold, if it didn't fit --, the records the group put into its log): the run's status, the
     runtime sizes the arenas and logs from it."""
     MASK: gl.constexpr = (1 << CNT_BITS) - 1
     packed = s_cnt.load(LV)
@@ -359,8 +359,8 @@ def _arena_fixup(s_cnt, cnt0, rec0, table, stack, log_rec, ovf_cap, top0, g, sl,
     total = gl.sum(lack, axis=0)  # (the one reduction a run without growth pays)
     fits = gl.to_tensor(1) > 0
     if total > 0:
-        over = gl.where(live, gl.maximum(cnt - held * BLOCK, 0), 0)  # records in each slot's log
-        most = gl.max(over, axis=0)
+        # records in the group's log: every slot's past its blocks (_link_record)
+        most = gl.sum(gl.where(live, gl.maximum(cnt - held * BLOCK, 0), 0), axis=0)
         fits = fits & (most <= ovf_cap) & (total <= top0)
         if fits:
             grown = (gl.maximum(cnt - cnt0, 0) + BLOCK - 1) // BLOCK
@@ -377,30 +377,18 @@ def _arena_fixup(s_cnt, cnt0, rec0, table, stack, log_rec, ovf_cap, top0, g, sl,
                     _arena_take(chk, live & (i < want), g, cell, bid, nb, when, 1, 1, 0)
             s_cnt.store((packed & MASK) | ((held + want) << CNT_BITS))
             gl.barrier()
-            # every slot's log into its new blocks, all slots' records in one pass over the lanes: record f of
-            # the flat list belongs to the last slot whose first record is <= f (a binary search over the slots'
-            # firsts in LDS; slots logging nothing share their first with the next one), its index in that
-            # slot's log f - first (one scan for all slots, not a pass with two reductions per slot)
-            SM: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [0])
-            first = gl.cumsum(over, axis=0) - over
-            n_all = gl.sum(over, axis=0)
-            t_first = _table(first, SM)
-            t_h = _table(held * BLOCK, SM)
-            gl.barrier()
+            # the group's log into the slots' new blocks, in one pass over the lanes: entry f's tag says whose
+            # it is -- its slot, its position in the slot's run (_link_record)
             pq = gl.arange(0, 32 * NUM_WARPS, layout=LV)
-            for f0 in range(0, n_all, 32 * NUM_WARPS):
+            for f0 in range(0, most, 32 * NUM_WARPS):
                 fl = f0 + pq
-                m = fl < n_all
-                s_f = gl.zeros_like(fl)
-                for st in gl.static_range(10):  # (NSP <= 1024: a probe stride of 0 past log2(NSP) steps)
-                    probe = s_f + (NSP >> (st + 1))
-                    s_f = gl.where(t_first.gather(probe, 0) <= fl, probe, s_f)
-                idx = fl - t_first.gather(s_f, 0)
-                p = t_h.gather(s_f, 0) + idx
-                cs = g * N_SLOTS + s_f
+                m = fl < most
+                tag = gl.load(log_tag + g * ovf_cap + fl, mask=m, other=0)
+                p = tag & MASK
+                cs = g * N_SLOTS + (tag >> CNT_BITS)
                 blk = gl.load(table + cs * nb + gl.minimum(p // BLOCK, nb - 1), mask=m, other=0)
                 dst = 4 * ((g * nb + blk) * BLOCK + p % BLOCK)
-                src = 4 * (log_rec + cs * ovf_cap + idx)
+                src = 4 * (log_rec + g * ovf_cap + fl)
                 for fw in gl.static_range(4):
                     gl.store(rec0 + dst + fw, gl.load(rec0 + src + fw, mask=m), mask=m)
             gl.barrier()
@@ -437,23 +425,25 @@ def _free_blocks(table, stack, tp, g, cell, lo, hi, lost, LV: gl.constexpr, nb,
 
 
 @gluon.jit
-def _link_record(rec0, word, blk, j, w, n_l, lo_l, base, lim, cell, e2, srcw2, log_rec, ovf_cap,
+def _link_record(rec0, word, blk, j, w, n_l, lo_l, base, lim, l_at, l_end, tag_hi, cell, e2, srcw2, log_rec, log_tag,
                  T: gl.constexpr, NUM_WARPS: gl.constexpr, GROUP_SIZE: gl.constexpr, N_SLOTS: gl.constexpr,
                  BLOCK: gl.constexpr, nb):
     """Every tile segment's j-th link as its ring record; word: the 32-bit word holding its target; blk: its
-    record's block id (_table_blk). A position past the blocks its cell holds (lim) goes into
-    its cell's overflow log instead (entry position - lim, ovf_cap entries per cell; log_rec: the index of
-    the logs' records; _arena_fixup moves it) -- either way one store of the record, its address arithmetic,
-    nothing loaded."""
+    record's block id (_table_blk). A position past the blocks its cell holds (lim) goes into its group's
+    overflow log instead -- entry l_at + position (the lane's claim there, _append_links; past l_end the log
+    is full; log_rec: the index of the logs' records) -- with a tag, tag_hi | position (its slot, for
+    _arena_fixup to move it) -- either way one store of the record, its address arithmetic, nothing loaded."""
     wj = w & (j < n_l)
     l = lo_l + j
     tgt = _target_in(word, l, GROUP_SIZE)
     pos = base + j
     rec, ok = _blk_rec(cell, pos, blk, N_SLOTS, BLOCK, nb)
     direct = pos < lim
-    in_log = (~direct) & (pos - lim < ovf_cap)  # (the cell's log full: not written, _arena_fixup stops the run)
-    rec = gl.where(direct, rec, log_rec + cell * ovf_cap + (pos - lim))
+    entry = l_at + pos
+    in_log = (~direct) & (pos < l_end)  # (the log full: not written, _arena_fixup stops the run)
+    rec = gl.where(direct, rec, log_rec + entry)
     ok = gl.where(direct, ok, in_log)
+    gl.store(log_tag + entry, tag_hi | pos, mask=wj & ~direct & in_log)
     at = 4 * rec
     _store_records(rec0, gl.reshape(at, [T]), gl.reshape(e2, [T]), gl.reshape(srcw2, [T]), gl.reshape(l, [T]),
                    gl.reshape(tgt, [T]), gl.reshape(wj & ok, [T]), NUM_WARPS)
@@ -478,8 +468,8 @@ def _tile_segments(f0, n_pairs, lane, t_first, t_a, t_gb, t_st, SPK: gl.constexp
 
 
 @gluon.jit
-def _append_links(s, e, take, c, a, b, seg_start, seg_gb, bucket_mean, link_tgt, s_cnt, g, k_lo, slot_width,
-                  rec_time, rec_src, rec_lo, rec_n, flags, trace, n_ev, table, log_rec, ovf_cap,
+def _append_links(s, e, take, c, a, b, seg_start, seg_gb, bucket_mean, link_tgt, s_cnt, log_cnt, g, k_lo, slot_width,
+                  rec_time, rec_src, rec_lo, rec_n, flags, trace, n_ev, table, log_rec, log_tag, ovf_cap,
                   N_SLOTS: gl.constexpr, run_cap, LP2: gl.constexpr, LM: gl.constexpr,
                   SPK: gl.constexpr, MSEG: gl.constexpr,
                   TRACE: gl.constexpr, TRACE_CAP: gl.constexpr, NUM_WARPS: gl.constexpr, GROUP_SIZE: gl.constexpr,
@@ -488,8 +478,10 @@ def _append_links(s, e, take, c, a, b, seg_start, seg_gb, bucket_mean, link_tgt,
     ones taken (take) claims a range of its slot's run in group
     g's ring -- the per-slot link counts live in LDS (s_cnt), the program
     being the run's only writer -- and writes one record per link there, in
-    link order: (e, source word, link index, target). The block's segments
-    packed into tiles of one lane each (32 x NUM_WARPS)."""
+    link order: (e, source word, link index, target); its links past the
+    blocks their cell holds claim a range of the group's overflow log (its
+    count: log_cnt, the group's stats word during the pull). The block's segments packed into tiles of one
+    lane each (32 x NUM_WARPS)."""
     # Packed tiles: the block's (spike, segment) pairs as one dense list, T = one lane each (no replicated
     # lanes) -- a tile's work follows the block's segments in all, not its spike with the most (a spike
     # reaches a group through a segment per delay bucket: up to ~20 in PD14, mostly 1-2 links each). A lane
@@ -542,11 +534,19 @@ def _append_links(s, e, take, c, a, b, seg_start, seg_gb, bucket_mean, link_tgt,
         # -- no lane waits on another, no barrier
         base = old & ((1 << CNT_BITS) - 1)
         lim = (old >> CNT_BITS) * BLOCK
+        # the claim's positions past the cell's blocks: a range of the group's log, claimed from its count --
+        # masked to the lanes that have any (a quiet tile: none, nothing issued); loff: a position's entry is
+        # loff + position
+        start = gl.maximum(base, lim)
+        n_ovf = gl.maximum(base + n_rec - start, 0)
+        loff = gl.atomic_add(log_cnt + gl.zeros_like(n_ovf), n_ovf, mask=n_ovf > 0) - start
+        l_at, l_end = g * ovf_cap + loff, ovf_cap - loff  # (per lane: entry l_at + position, below l_end)
         if TRACE >= 3:
             base = pin(base)
             n_ev = mark(trace, n_ev, 16, 0, TRACE_CAP)
         w = w & ~(base + n_rec > run_cap)  # past the capacity: not written (the pull's end stops the run)
         cell = g * N_SLOTS + slot
+        tag_hi = slot << CNT_BITS  # (a log entry's tag: its slot, its position)
         # link by link over the tile: iteration j writes every segment's j-th link (work ~ the tile's longest
         # segment: in PD14 a few links); four links per iteration (_link_loads: their loads in flight together)
         e2 = e1
@@ -565,14 +565,14 @@ def _append_links(s, e, take, c, a, b, seg_start, seg_gb, bucket_mean, link_tgt,
             if TRACE >= 3:
                 x3 = pin(x3)
                 n_ev = mark(trace, n_ev, 17, 0, TRACE_CAP)
-            _link_record(rec0, x0, k0, j, w, n_l, lo_l, base, lim, cell, e2, srcw2, log_rec,
-                         ovf_cap, T, NUM_WARPS, GROUP_SIZE, N_SLOTS, BLOCK, nb)
-            _link_record(rec0, x1, k1, j + 1, w, n_l, lo_l, base, lim, cell, e2, srcw2, log_rec,
-                         ovf_cap, T, NUM_WARPS, GROUP_SIZE, N_SLOTS, BLOCK, nb)
-            _link_record(rec0, x2, k2, j + 2, w, n_l, lo_l, base, lim, cell, e2, srcw2, log_rec,
-                         ovf_cap, T, NUM_WARPS, GROUP_SIZE, N_SLOTS, BLOCK, nb)
-            _link_record(rec0, x3, k3, j + 3, w, n_l, lo_l, base, lim, cell, e2, srcw2, log_rec,
-                         ovf_cap, T, NUM_WARPS, GROUP_SIZE, N_SLOTS, BLOCK, nb)
+            _link_record(rec0, x0, k0, j, w, n_l, lo_l, base, lim, l_at, l_end, tag_hi, cell, e2, srcw2,
+                         log_rec, log_tag, T, NUM_WARPS, GROUP_SIZE, N_SLOTS, BLOCK, nb)
+            _link_record(rec0, x1, k1, j + 1, w, n_l, lo_l, base, lim, l_at, l_end, tag_hi, cell, e2, srcw2,
+                         log_rec, log_tag, T, NUM_WARPS, GROUP_SIZE, N_SLOTS, BLOCK, nb)
+            _link_record(rec0, x2, k2, j + 2, w, n_l, lo_l, base, lim, l_at, l_end, tag_hi, cell, e2, srcw2,
+                         log_rec, log_tag, T, NUM_WARPS, GROUP_SIZE, N_SLOTS, BLOCK, nb)
+            _link_record(rec0, x3, k3, j + 3, w, n_l, lo_l, base, lim, l_at, l_end, tag_hi, cell, e2, srcw2,
+                         log_rec, log_tag, T, NUM_WARPS, GROUP_SIZE, N_SLOTS, BLOCK, nb)
             if TRACE >= 3:
                 n_ev = mark(trace, n_ev, 18, 0, TRACE_CAP)
     return n_ev
@@ -1362,6 +1362,11 @@ def _pull(pid, n_groups, plan, n_conns, ring, wmark_ptr, oflags, ctl, k_lo, slot
     # this group's per-slot link counts, in LDS for the pull's appends (it is their only writer)
     sl = gl.arange(0, NSP, layout=LV)
     s_cnt = gl.allocate_shared_memory(gl.int32, [NSP], SM)
+    # the records in the group's overflow log, claimed by the appends (_append_links): its stats word, until the
+    # pull's end writes the run's status there
+    gl.store(stats + 2 * pid + 1, 0)
+    # the log's tags (one word an entry, after every group's records: Ring._layout)
+    log_tag = rec_src - 1 + 4 * log_rec + 4 * n_groups * ovf_cap
     cnt0 = gl.load(run_count + pid * N_SLOTS + sl, mask=sl < N_SLOTS, other=0)
     # count | blocks held << CNT_BITS, so every claim learns both (_append_links); the free stack top (the
     # counts at the start, cnt0: _arena_fixup's headroom, this run's growth)
@@ -1415,9 +1420,9 @@ def _pull(pid, n_groups, plan, n_conns, ring, wmark_ptr, oflags, ctl, k_lo, slot
             violated = gl.maximum(violated, gl.max((tv & has & ~take).to(gl.int32), axis=0))
             e_max = gl.maximum(e_max, gl.max(gl.where(take & has, e, float("-inf")), axis=0))
             n_ev = _append_links(s, e, take, c_t, a, b, seg_start, seg_gb, bucket_mean,
-                                 ltp_t, s_cnt, pid, k_lo, slot_width,
+                                 ltp_t, s_cnt, stats + 2 * pid + 1, pid, k_lo, slot_width,
                                  rec_time, rec_src, rec_lo, rec_n,
-                                 flags, trace, n_ev, table, log_rec, ovf_cap, N_SLOTS, run_cap,
+                                 flags, trace, n_ev, table, log_rec, log_tag, ovf_cap, N_SLOTS, run_cap,
                                  LP2, LM, SPK, MSEG, TRACE, TRACE_CAP, NUM_WARPS, GROUP_SIZE, BLOCK, nb)
             if TRACE >= 2:
                 n_ev = mark(trace, n_ev, 13, gl.sum(gl.where(take, b - a, 0), axis=0), TRACE_CAP)
@@ -1429,12 +1434,12 @@ def _pull(pid, n_groups, plan, n_conns, ring, wmark_ptr, oflags, ctl, k_lo, slot
     gl.barrier()
     if TRACE >= 3:
         n_ev = mark(trace, n_ev, 19, 0, TRACE_CAP)
-    ok, top0, used, most = _arena_fixup(s_cnt, cnt0, rec_src - 1, table, stack, log_rec, ovf_cap, top0,
-                                       pid, sl, LV, N_SLOTS, run_cap, BLOCK, nb, NUM_WARPS, NSP, chk,
+    ok, top0, used, most = _arena_fixup(s_cnt, cnt0, rec_src - 1, table, stack, log_rec, log_tag, ovf_cap, top0,
+                                       pid, sl, LV, N_SLOTS, run_cap, BLOCK, nb, NUM_WARPS, chk,
                                        round_id, ARENA_CHECK)
     if TRACE >= 3:
         n_ev = mark(trace, n_ev, 20, pin_s(most), TRACE_CAP)
-    gl.store(stats + 2 * pid, used)  # the run's status: the blocks the group holds, the most logged
+    gl.store(stats + 2 * pid, used)  # the run's status: the blocks the group holds, the records it logged
     gl.store(stats + 2 * pid + 1, most)
     if ok:
         packed = s_cnt.load(LV)  # the counts and block counts back to the ring

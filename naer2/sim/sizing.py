@@ -1,6 +1,6 @@
 """
 A ring's sizing: its arenas (blocks per group) and overflow logs (records per cell) follow the runs' need --
-the most blocks any group held, the most records any cell logged (Little's law at work: the arrival rate x
+the most blocks any group held, the most records any group logged (Little's law at work: the arrival rate x
 how long a record stays) -- with headroom and hysteresis: grow when need x grow_at exceeds the size, shrink
 when need x grow_at stays below half of it for shrink_window runs, either to need x grow_to (Ring.resize); a
 run that doesn't fit stops and reruns (naer2/sim/recovery.py). The policy only: what to resize to is noted
@@ -28,7 +28,7 @@ class RingSizer:
 
     def follow(self, ring, blocks: int, most: int, run_id: int, n_runs: int) -> bool:
         """The ring following what complete runs needed -- n_runs of them, run_id the last (the most blocks any
-        group held, the most records any cell logged). Whether a resize is wanted now."""
+        group held, the most records any group logged). Whether a resize is wanted now."""
         w = self._window
         w[0], w[1], w[2] = max(w[0], blocks), max(w[1], most), w[2] + n_runs
         nb, log_cap = self._sizes(ring, blocks, most)
@@ -87,9 +87,10 @@ class RingSizer:
 
     @staticmethod
     def _floors(ring) -> tuple[int, int]:
-        """The smallest arena (every slot its reserve, a partly used block, one more) and log (one
-        block: a run hardly ever logs more in quiet activity, and a burst stops a run at worst)."""
-        return ring.n_slots * (RESERVE + 1) + 1, ring.block
+        """The smallest arena (every slot its reserve, a partly used block, one more) and log (a group's:
+        a block for every fourth slot -- PD14's quiet groups log up to ~200 records a run, yet a log at one
+        block followed their swings with twice the resizes; a burst stops a run at worst)."""
+        return ring.n_slots * (RESERVE + 1) + 1, ring.block * max(ring.n_slots // 4, 1)
 
     def _sizes(self, ring, blocks: int, most: int) -> tuple[int, int]:
         """The arena and log sizes for a run's need -- grown to need x grow_to where need x grow_at

@@ -31,7 +31,7 @@ and slots, replacing the general pull: SPIKES.md.)
   | steady, windows without a resize: wall / GPU a round | 28.4 / 19.9 us | 480 / 284 us | 568 / 371 us |
   | steady overall | 35-37 us a round (25 resizes ~0.08 s, max ~46 ms: a recovery; no recapture -- 2026-11-28: the reruns in chunks, round by round as the window ran them (fused) and only the incomplete ones, the rings grown a pass wherever near their size, reached through a header that never moves; before: 97 us, resizes 0.43 s, max 388 ms, 5 recaptures 0.25 s) | 0.66 ms wall a simulated ms | 0.77 ms |
   | device held, steady (topologies + rings) | 12.2 B a link (10.6 + 1.5), 47 KB a node | 6.6 B (5.5 + 0.8) | 5.7 B (5.5 + 0.2) |
-  | device peak, steady | 21.0 B a link (a resize: old + new arena) | 12.6 B | 11.7 B |
+  | device peak, steady | 18.5 B a link (the rings at the volley's height; 2026-11-29: the overflow log per group) | 12.6 B | 11.7 B |
   | host, steady | 19 B a link, 73 KB a node | 53 B, 52 KB | 23 B, 112 KB |
 
   To cut: the host keeps ~20 B a link through the simulation (the canonical topologies, once on the device); PD14's
@@ -44,9 +44,9 @@ and slots, replacing the general pull: SPIKES.md.)
   round function for step() and plan(), plan() on a copy), `Executor` (one round dispatch for stepped rounds,
   planned and captured windows), `PopulationRuntime` (buffers, launching), `Ledger` (`RunParams`, status slots,
   judging), `RingSizer`, `Recovery`; `Network` a facade. PD14 and Brunel at the baseline's speed throughout.
-- **The ring project**: segmented arena growth (the peak memory of a growth's two
-  arenas; the copy itself takes ~1 ms), ring memory (a per-group overflow log, the reserve, the 2047-block limit),
-  a history that grows for a slow consumer. (The `lost` path -- only a shrink below what's in use takes it --
+- **The ring project**: ring memory (the rings' size at a burst's height, the reserve,
+  the 2047-block limit), a history that grows for a slow consumer. (Segmented arena growth dropped: a growth's
+  two arenas add ~0.5 B a link to PD14's peak.) (The `lost` path -- only a shrink below what's in use takes it --
   tested and fixed for queues; a resize recaptures no window, 2026-11-28.)
 - **The step path's schedule entries** in device memory (if stepping still matters next to captured windows).
 - **Scheduling**: implicit scheduling (no 0.1 ms default), `n_slots` revisited -- against Brunel.
