@@ -50,14 +50,15 @@ def _runtime(kernel, population, **state):
     return rt
 
 
-def _connect(gen, dst_pop, conns, srcs, topos):
+def _connect(gen, dst_pop, conns, srcs, topos, log_cap=0):
     """gen connected as its Population would be: a queue per connection where every connection has one delay
-    value (SPIKES.md: any sources), else the slotted ring (8 slots of 0.1 ms: uniform sources)."""
+    value (SPIKES.md: any sources), else the slotted ring (8 slots of 0.1 ms: uniform sources). log_cap: the
+    delivery log's records."""
     if dst_pop._queues():
         gen.connect(srcs, topos, len(conns), arena=(256, len(conns) * (RESERVE + 1) + 9),
-                    min_delays=[dst_pop._min_delay(c) for c in conns], queues=True)
+                    min_delays=[dst_pop._min_delay(c) for c in conns], queues=True, log_cap=log_cap)
     else:
-        gen.connect(srcs, topos, n_slots=8)
+        gen.connect(srcs, topos, n_slots=8, log_cap=log_cap)
 
 
 def _same_spikes(a, b):
@@ -563,11 +564,13 @@ class _order_hash:
         self.n += 1.0
 
 
-def _run_queues(dst, conns, delays, uniform, rounds=4, seed=31, weights=True):
-    """conns[i] at the homogeneous delays[i], its weight i + 1 on every link (weights); every source fires in rounds
-    0..rounds-1 (uniform: at the round's start; else at random times in it), the consumer runs until all has
-    arrived. Returns (consumer, [per connection: fire times per source, per round])."""
-    for conn, d, wgt in zip(conns, delays, range(1, len(conns) + 1)):
+def _run_queues(dst, conns, delays, uniform, rounds=4, seed=31, weights=True, log_cap=0):
+    """conns[i] at the homogeneous delays[i], its weight i + 1 on every link (weights; a list: weights[i]); every
+    source fires in rounds 0..rounds-1 (uniform: at the round's start; else at random times in it), the consumer
+    runs until all has arrived (log_cap: its delivery log's records). Returns (consumer, [per connection: fire
+    times per source, per round])."""
+    values = weights if isinstance(weights, (list, tuple)) else range(1, len(conns) + 1)
+    for conn, d, wgt in zip(conns, delays, values):
         conn.delay = d
         if weights:
             conn.weight = torch.full(conn.shape, float(wgt))
@@ -577,7 +580,7 @@ def _run_queues(dst, conns, delays, uniform, rounds=4, seed=31, weights=True):
     sizes = [len(c._source.shape) for c in conns]
     srcs = [commanded_runtime(k, uniform=uniform, group_size=G, device=DEVICE) for k in sizes]
     topos = [c.fabric.simulation(n, G, DEVICE, attrs=["weight"] if weights else []) for c in conns]
-    _connect(gen, dst, conns, srcs, topos)
+    _connect(gen, dst, conns, srcs, topos, log_cap=log_cap)
     g = torch.Generator().manual_seed(seed)
     fired = [[] for _ in conns]
     for r in range(rounds + 4):
@@ -690,6 +693,98 @@ def test_a_burst_past_a_chunk_arrives_in_order(uniform):
     assert torch.equal(gen.state["n"].cpu(), cnt)
     assert torch.allclose(gen.state["acc"].cpu(), acc.float(), rtol=1e-5, atol=1e-5), \
         (gen.state["acc"].cpu()[:6], acc.float()[:6])
+
+
+def _arrivals(conns, delays, fired):
+    """Every delivered link: (arrival -- fp32 e + D, as delivery --, connection, source, target)."""
+    out = []
+    for i, conn in enumerate(conns):
+        offs, tgt = conn.fabric.topology.source_offsets, conn.fabric.topology.target_indices.long()
+        d = torch.tensor(delays[i], dtype=torch.float32)
+        for times in fired[i]:
+            arr = times + d
+            for s in torch.isfinite(times).nonzero().flatten().tolist():
+                out += [(arr[s].item(), i, s, j) for j in tgt[offs[s]:offs[s + 1]].tolist()]
+    return out
+
+
+@pytest.mark.parametrize("uniform", [True, False], ids=["uniform", "timed"])
+def test_queue_deliveries_are_the_delivery_log(uniform):
+    """Every queue delivery in the delivery log (the batch walk's, fused.py _walk_batch): exactly the links of
+    every fired source, each once, at its arrival (the log's time word: fp32 e + D), with its connection, source
+    and target; per target in arrival order, ties by connection (the lower first)."""
+    a, b = PD14_neuron(K_cortical=2000) * 60, PD14_neuron(K_cortical=2000) * 40
+    dst = _order_hash() * 300
+    conns = [x >> PD14_connection(0.1) >> dst for x in (a, b)]
+    delays = [0.2, 0.1] if uniform else [0.2, 0.13]
+    gen, fired = _run_queues(dst, conns, delays, uniform, log_cap=1 << 16)
+    got, want = gen.deliveries(), _arrivals(conns, delays, fired)
+    assert gen.queues and 1000 < len(want) < gen.log_cap
+    assert sorted((e, c, s, j) for _, e, c, s, j in got) == sorted(want)
+    per = {}
+    for _, e, c, _, j in got:
+        per.setdefault(j, []).append((e, c))
+    assert all(v == sorted(v) for v in per.values())
+
+
+@n2.node
+class _fires_at_one:
+    """Fires (at the arrival) once its input sum reaches 1 -- checked in send, which receive's V makes a
+    per-delivery send (D-2): once a neuron's inputs at one time are all in (the batch walk's per-time send,
+    fused.py _walk_batch: SEND1), not after each."""
+
+    def __init__(self):
+        self.V: float = 0.0
+        self.fired: float = 0.0
+
+    def update(self, time: n2.time):
+        pass
+
+    def send(self, time: n2.time):
+        if self.V >= 1.0:
+            n2.spike(time)
+            self.V = 0.0
+            self.fired += 1.0
+
+    def receive(self, time: n2.time, edge: n2.receives.edge, source: n2.receives.source):
+        self.V += edge.weight
+
+
+def _threshold_reference(inputs, n, per_time):
+    """Per target, (fires, final V) of _fires_at_one: its inputs (arrival, connection, weight) in arrival order,
+    ties by connection; the threshold checked once a time's inputs are in (per_time), else after each."""
+    per = [[] for _ in range(n)]
+    for arr, c, w, j in inputs:
+        per[j].append((arr, c, w))
+    fires, V = torch.zeros(n), torch.zeros(n)
+    for j, xs in enumerate(per):
+        v, f = 0.0, 0
+        xs.sort(key=lambda x: (x[0], x[1]))
+        for k, (arr, _, w) in enumerate(xs):
+            v += w
+            if (not per_time or k + 1 == len(xs) or xs[k + 1][0] != arr) and v >= 1.0:
+                v, f = 0.0, f + 1
+        fires[j], V[j] = f, v
+    return fires, V
+
+
+def test_a_queue_neuron_sends_once_its_inputs_at_one_time_are_in():
+    """Excitation (+1.5) and inhibition (-1.0) arriving at one time (two connections, one delay, sources firing
+    at their windows' starts): a neuron's threshold, checked in its per-delivery send, sees both -- +0.5, no
+    spike -- as it would with the inputs summed (exact ties: Brunel's runaway excitation when E won, TODO.md);
+    a per-link send would fire on the excitation first. Every neuron's spikes and V against a host reference."""
+    a, b = PD14_neuron(K_cortical=2000) * 30, PD14_neuron(K_cortical=2000) * 30
+    dst = _fires_at_one() * 300
+    conns = [x >> PD14_connection(0.1) >> dst for x in (a, b)]
+    weights = [1.5, -1.0]
+    gen, fired = _run_queues(dst, conns, [0.2, 0.2], uniform=True, weights=weights)
+    assert gen.queues
+    inputs = [(arr, c, weights[c], j) for arr, c, _, j in _arrivals(conns, [0.2, 0.2], fired)]
+    want, want_v = _threshold_reference(inputs, 300, per_time=True)
+    per_link, _ = _threshold_reference(inputs, 300, per_time=False)
+    assert float(want.sum()) > 50 and not torch.equal(want, per_link)  # (the test tells the two apart)
+    assert torch.equal(gen.state["fired"].cpu(), want)
+    assert torch.equal(gen.state["V"].cpu(), want_v)
 
 
 @n2.edge

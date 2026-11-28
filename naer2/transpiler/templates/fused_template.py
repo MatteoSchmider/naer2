@@ -30,9 +30,11 @@ constexprs T_A, T_C, T_B (Population._delivery_time).
 
 import ast
 import atexit
+import functools
 import importlib.util
 import itertools
 import pathlib
+import re
 import shutil
 import textwrap
 import tempfile
@@ -199,12 +201,6 @@ class FusedKernelTemplate:
                     TargetMaskTransformer(set(pop.dynamic_attrs)).transform(send_d))
             recv_body = GluonTransformer().transform(recv_body)
             stage_e = _uses_time(hook) or bool(delivery_sites.sites)  # (a spike there: at the delivery time)
-        # receive and the per-delivery send as one (the link walks: send after every link), and apart (the batch
-        # walk: receive every input, send once a neuron's inputs at one time are in -- fused.py _walk_batch)
-        recv_src = (self._receive_source("_receive", state_attrs, recv_body + send_body, edge_attr, hook)
-                    + "\n\n" + self._receive_source("_receive1", state_attrs, recv_body, edge_attr, hook)
-                    + "\n\n" + self._receive_source("_send1", state_attrs, send_body, edge_attr,
-                                                     hook if send_body else None))
 
         # ---- update, then send, once per run (time = t = t_end), rooted at the group's mask
         sites = _SpikeSites("final")
@@ -217,9 +213,20 @@ class FusedKernelTemplate:
             final += TargetMaskTransformer(set(pop.dynamic_attrs), mask="mask").transform(stmts)
         final = GluonTransformer().transform(final)
 
+        # the population's own names -- its node attrs and its hooks' locals -- prefixed where the hooks' code
+        # meets the template's (one scope): u_x, its pointer u_x_ptr (_user_names, _prefixed)
+        user = _user_names(pop, attrs, [h for h in (pop.node.update, send, hook) if h is not None])
+        recv_body, send_body, final = (_prefixed(b, user) for b in (recv_body, send_body, final))
+        u = lambda names: [user[a] for a in names]
+        # receive and the per-delivery send as one (the link walks: send after every link), and apart (the batch
+        # walk: receive every input, send once a neuron's inputs at one time are in -- fused.py _walk_batch)
+        recv_src = (self._receive_source("_receive", u(state_attrs), recv_body + send_body, edge_attr, hook)
+                    + "\n\n" + self._receive_source("_receive1", u(state_attrs), recv_body, edge_attr, hook)
+                    + "\n\n" + self._receive_source("_send1", u(state_attrs), send_body, edge_attr,
+                                                     hook if send_body else None))
         # the history: a region per program where the spikes need ordering (any non-bare site: history.py)
         uniform = all(sites.sites) and all(sites.loop_sites) and not delivery_sites.sites
-        source = self._module_source(attrs, state_attrs, later, recv_src, final, sites.sites, stage_e,
+        source = self._module_source(u(attrs), u(state_attrs), u(later), recv_src, final, sites.sites, stage_e,
                                      stage_w=edge_attr is not None, emit_delivered=bool(delivery_sites.sites),
                                      regions=not uniform)
         kernel = _load(source, f"naer2_fused_{type(pop.instance).__name__}_{id(pop)}")
@@ -369,6 +376,86 @@ def fused_kernel(
 ):
     fused_run(gl.program_id(0), gl.num_programs(0), {names})
 '''
+
+
+@functools.cache
+def _template_names() -> frozenset:
+    """Every name the generated module binds or reads besides the population's own: the template's with no
+    node attr and no hook code -- its arguments, constexprs, locals, the functions it calls and imports."""
+    t = FusedKernelTemplate
+    recv = "\n\n".join(t._receive_source(n, [], [], None, None) for n in ("_receive", "_receive1", "_send1"))
+    names = set()
+    for node in ast.walk(ast.parse(t._module_source([], [], [], recv, [], [], False))):
+        if isinstance(node, ast.Name):
+            names.add(node.id)
+        elif isinstance(node, ast.arg):
+            names.add(node.arg)
+        elif isinstance(node, ast.FunctionDef):
+            names.add(node.name)
+        elif isinstance(node, ast.alias):
+            names.add(node.asname or node.name.split(".")[0])
+    return frozenset(names)
+
+
+# the template's names the hooks' lowering inserts into their code (fused_template.py _SpikeSites, the
+# transformers: masks, the lane's index and seed for random.*, the run's times, receive's arguments, the
+# history's for a spike in a loop) -- a population's own name equal to one of them can't be told apart from it
+# once lowered, so it is rejected; every other template name is free to use (the population's are prefixed).
+# Besides these, the lowering's own names: _-prefixed (_m0, _it0, _fire0, _e0, its helpers), edge_ / source_
+# (an edge's or source's attr).
+LOWERING_NAMES = frozenset({
+    "mask", "is_target", "offs", "seed", "time", "t", "t_start", "t_end", "hit", "nodes", "ectx", "w", "srcword",
+    "state", "pid", "n_groups", "history", "hist_cap", "run_id", "K", "SPT", "NUM_WARPS", "GROUP_SIZE", "LN",
+    "gl", "tl", "math"})
+_LOWERED = re.compile(r"_(m|it|fire|e)\d+$|edge_|source_")
+USER_PREFIX = "u_"
+
+
+def _user_names(pop, attrs: list, hooks: list) -> dict:
+    """The population's own names in its generated kernel -- its node attrs (self.x: the local x) and its hooks'
+    locals -- each to its prefixed name (u_x): one scope with the template's names, which stay as they are. A
+    name the lowering inserts itself (LOWERING_NAMES, its own prefixes) is rejected, naming it; so is a hook's
+    time parameter named like one of the template's (it stays unprefixed: the template binds it)."""
+    node = type(pop.instance).__name__
+    local = set()
+    for h in hooks:
+        local |= {n.id for n in ast.walk(h.ast) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
+        name = h.parameter_type_to_name.get(_time_type())
+        if name and name not in ("time", "t") and name in _template_names():
+            raise ValueError(f"{node}.{h.function.__name__}: its time parameter {name!r} is a name the generated "
+                             f"kernel uses itself -- rename it")
+    names = {}
+    for kind, group in (("attr", attrs), ("hook's local", sorted(local - set(attrs)))):
+        for a in group:
+            if a in LOWERING_NAMES or _LOWERED.match(a):
+                raise ValueError(f"{node}: the {kind} {a!r} is a name the hooks' lowering inserts into their code "
+                                 f"itself -- rename it")
+            names[a] = USER_PREFIX + a
+    return names
+
+
+class _Prefix(ast.NodeTransformer):
+    def __init__(self, names: dict):
+        self.names = names
+
+    def visit_Name(self, node):
+        if node.id in self.names:
+            return ast.copy_location(ast.Name(id=self.names[node.id], ctx=node.ctx), node)
+        return node
+
+
+def _prefixed(body: list, names: dict) -> list:
+    """The lowered hook code, the population's own names prefixed (_user_names: identifiers only -- an attribute
+    or a keyword of the same name stays) -- then checked: every template name left in it is one the lowering
+    declares it inserts (LOWERING_NAMES), so a lowering inserting another can't meet a population's name
+    unnoticed."""
+    out = [_Prefix(names).visit(stmt) for stmt in body]
+    stray = {n.id for stmt in out for n in ast.walk(stmt) if isinstance(n, ast.Name)} & _template_names()
+    stray = {n for n in stray if n not in LOWERING_NAMES and not n.startswith("_")}
+    if stray:
+        raise AssertionError(f"the hooks' lowering inserted template names it doesn't declare: {sorted(stray)} "
+                             f"(fused_template.py: LOWERING_NAMES)")
+    return out
 
 
 def _time_type():

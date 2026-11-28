@@ -85,12 +85,12 @@ def test_a_population_without_connections_has_no_receive(pops, src_A):
 
 def test_every_update_and_send_spike_site_is_emitted(src_A):
     # update's (never firing) site, then send's three: two in the far-past-threshold branch, one in the elif
-    assert "_m0 = mask & (potential < -1000000.0)" in src_A, "update's site, rooted at the group mask"
-    assert "_m0 = mask & (potential > 2 * 5)" in src_A
-    assert "_m1 = ~_m0 & mask & (potential > 5)" in src_A, "the elif chains off the first branch's mask"
+    assert "_m0 = mask & (u_potential < -1000000.0)" in src_A, "update's site, rooted at the group mask"
+    assert "_m0 = mask & (u_potential > 2 * 5)" in src_A
+    assert "_m1 = ~_m0 & mask & (u_potential > 5)" in src_A, "the elif chains off the first branch's mask"
     assert [f"_fire{i} = " in src_A for i in range(4)] == [True] * 4
     assert src_A.count("_emit_spikes(") == 4
-    assert src_A.index("_emit_spikes(") > src_A.index("gl.store(potential_ptr"), "emitted after the state"
+    assert src_A.index("_emit_spikes(") > src_A.index("gl.store(u_potential_ptr"), "emitted after the state"
 
 
 def test_spike_times(pops, src_A):

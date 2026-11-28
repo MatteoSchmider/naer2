@@ -66,7 +66,7 @@ def test_I_kernel_also_generates(pops):
 
 def test_signature_attr_pointers_then_fixed_args_then_constexprs(kernel_E, src_E):
     args = [a.arg for a in _function(src_E, "fused_kernel").args.args]
-    attrs = [f"{a}_ptr" for a in kernel_E.attrs]
+    attrs = [f"u_{a}_ptr" for a in kernel_E.attrs]  # (the population's names prefixed: fused_template.py)
     assert sorted(kernel_E.attrs) == ["current", "last_time", "potential", "t_ref_end"]
     assert args == attrs + list(FIXED_ARGS) + list(CONSTEXPRS)
     # PD14_neuron's static attrs are inlined as literals, not constexprs -- the kernel's own are receive's time
@@ -86,8 +86,8 @@ def test_receive_reads_the_staged_weight_on_the_delivered_lanes(src_E):
     assert "edge.weight" not in recv, "AttrPrefixTransformer missed edge.weight"
     assert "is_target = hit" in recv
     assert "edge_weight = w" in recv
-    assert "current = gl.where(is_target, current + edge_weight, current)" in recv
-    assert "return (current,)" in recv
+    assert "u_current = gl.where(is_target, u_current + edge_weight, u_current)" in recv
+    assert "return (u_current,)" in recv
 
 
 def test_node_state_loaded_first_thing_once(src_E):
@@ -95,10 +95,10 @@ def test_node_state_loaded_first_thing_once(src_E):
     # pull), once -- the receive's and the ones only update / send touch alike
     gate = src_E.index("if _run_gate(")
     for attr in ("potential", "current", "t_ref_end", "last_time"):
-        load = f"{attr} = gl.load({attr}_ptr + offs, mask=mask)"
+        load = f"u_{attr} = gl.load(u_{attr}_ptr + offs, mask=mask)"
         assert src_E.index(load) < gate
         assert src_E.count(load) == 1
-        assert f"gl.store({attr}_ptr + offs, {attr}, mask=mask)" in src_E
+        assert f"gl.store(u_{attr}_ptr + offs, u_{attr}, mask=mask)" in src_E
 
 
 def test_no_per_delivery_send_when_receive_writes_nothing_send_reads(src_E):
@@ -108,7 +108,7 @@ def test_no_per_delivery_send_when_receive_writes_nothing_send_reads(src_E):
     recv = ast.unparse(_function(src_E, "_receive"))
     assert "potential" not in recv, "no fire check inside the delivery"
     tail = src_E[src_E.index("# update, then send"):]
-    assert "_m0 = mask & (potential > -50.0)" in tail, "send's fire check after update"
+    assert "_m0 = mask & (u_potential > -50.0)" in tail, "send's fire check after update"
 
 
 def test_bare_spike_emits_at_the_window_start(src_E):

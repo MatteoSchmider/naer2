@@ -72,9 +72,9 @@ def test_a_while_loop_lowers_to_a_masked_loop():
     src = k.source
     assert "_it0 = gl.to_tensor(0)" in src
     assert "while _any_lane(_m0):" in src
-    assert "_m0 = _m0 & (left > 0.5)" in src
+    assert "_m0 = _m0 & (u_left > 0.5)" in src
     # the spike site inside: emitted where it stands (any number of times a run), not flushed after send
-    assert "_emit_spikes(_m0, next_spike + gl.zeros([GROUP_SIZE], gl.float32, layout=LN)" in src
+    assert "_emit_spikes(_m0, u_next_spike + gl.zeros([GROUP_SIZE], gl.float32, layout=LN)" in src
     assert "_fire0" not in src
     assert not k.uniform_emission
     draws = FusedKernelTemplate(_draws() * 10).build().source

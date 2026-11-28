@@ -45,11 +45,18 @@ def test_a_held_block_on_a_free_stack_is_reported():
     rt = pops["E"].runtime
     rt.settle()
     ring = rt.ring
+    # no stop and no resize in the step below: either rebuilds the free stacks from the tables, the planted
+    # block gone (a stop at E's run 3 did, whenever its growth from runs 1-2 hadn't been judged in time)
+    ring.resize(n_blocks=4 * ring.n_blocks, log_cap=4 * ring.log_cap)
+    rt.sizer.shrink_window = 1 << 30
+    resizes, stops = len(rt.sizer.resizes), len(rt.sizer.stops)
     held = {}
     for g in range(ring.n_groups):  # every block a group could pop: one it holds (its first cell's first)
         held[g] = int(ring.table[g * ring.n_slots, 0])
         ring.stack[g, :int(ring.top[g])] = held[g]
-    with pytest.raises(RuntimeError, match="arena check found a violation"):  # (raised when the run is judged)
-        network.step(1.0)
+    with pytest.raises(RuntimeError, match="arena check found a violation"):  # (raised when the run is judged:
+        network.step(1.0)  # during the step, or -- its last runs still pending when it returns -- at the settle)
+        rt.settle()
+    assert (len(rt.sizer.resizes), len(rt.sizer.stops)) == (resizes, stops)
     err = rt.arena_errors()
     assert err is not None and err["kind"] == "pop" and err["block"] == held[err["group"]], err

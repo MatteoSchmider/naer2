@@ -22,19 +22,17 @@ Open points by priority. Sizes: **S** hours, **M** a day or two, **L** a project
 
 ## 1. Now -- correctness and hygiene
 
-- **[S] A flaky test**: `test_arena_check.py::test_a_held_block_on_a_free_stack_is_reported` fails ~1 in 6 on the
-  780M iGPU (never on the 4090): the arena check never reports the planted block ("DID NOT RAISE") -- E's runs
-  in the 1 ms step don't pop it, or the check misses it; the failures came with the kernels cached (~3 s runs).
-  Make the test deterministic (or find what the check misses).
-- **[S] Node attrs named like the kernel's own arguments** break the generated kernel: `showcases/
-  hybrid_scheduling.py`'s `n_received` meets the template's `n_received_ptr` (a duplicate argument, a
-  SyntaxError at load). Prefix the template's fixed arguments, or reject the names with a clear error.
-- **[S] Coverage**: the batch walk's per-time send (`SEND1`) and Brunel's neuron path run in one test only
-  (`test_brunel_A_asynchronous_irregular`); queue deliveries are checked by order hashes and sums, not the delivery
-  log; the ring's `lost` path (blocks missing: only a shrink below the blocks in use) is untested;
-  test/fused_reference.py (the hand-written PD14 kernels) follows every `_pull` / `_deliver` signature.
-- **[S-M] The showcases** (`showcases/`) predate the fused path in places (`hybrid_scheduling.py` mentions
-  `carry_cap`): run each, fix or drop.
+(2026-11-28 closed: the flaky arena check test -- a stop's resize rebuilt the free stacks, the planted block
+gone, and the offending run could still be pending when the step returned; a population's names in its generated
+kernel -- its node attrs and hooks' locals prefixed (u_x) where the hooks' code meets the template's, only the
+names the lowering inserts itself rejected (fused_template.py `_user_names`, `LOWERING_NAMES`); coverage of the
+batch walk's per-time send, the queues' delivery log and the slotted ring's lost path; the showcases.
+test/fused_reference.py stays: the hand-written PD14 kernels, kept in step with the template by hand -- an extra
+regression check, worth its upkeep.)
+
+- **[S] Watch**: `test_brunel_gpu::test_brunel_A_asynchronous_irregular` failed once in ~12 full-suite runs on
+  the 780M iGPU (2026-11-28, no message kept; alone 6 of 6 passed, the 4090 never failed) -- if it recurs, keep
+  its message.
 
 ## 2. Next -- the ring project and scheduling (PLAN.md, phase 2)
 
@@ -45,6 +43,11 @@ Open points by priority. Sizes: **S** hours, **M** a day or two, **L** a project
   per-group segment table: one more lookup per record address, issued with the block id's load; limitations.md,
   the dependent loads), the reserve and the tables staying where they are; a shrink still compacts (rare). Also
   fewer drains (every batch of resizes waits for an idle device, before and after).
+- **[S-M] The queues' lost path faults the device**: a queue population's arena shrunk below its blocks in use
+  (forced: the sizer never shrinks below what the groups hold) -- an illegal address in the next runs; the
+  slotted ring's holds (`test_a_shrink_below_the_blocks_in_use_loses_links_and_runs_on`). Make it hold, or make
+  the lost state impossible: Ring.resize refusing a shrink below the blocks in use, the kernels' lost handling
+  (missing blocks, compacted freeing) removed.
 - **[M] Ring memory**: the per-cell overflow log (at least one block, 256 records, per cell -- most of the
   quiet-activity memory beyond the arenas; per group: a claim per record past the held blocks); the reserve
   (`ring.RESERVE` = 2 blocks per slot's run; PD14's quiet slots end with ~220-360 records) following the need; a
