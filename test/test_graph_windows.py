@@ -10,6 +10,8 @@ rounding: test_fusion._same_state).
 import pytest
 import torch
 
+import naer2.sim.recovery as RC
+from naer2.sim.runtime import PopulationRuntime
 from test.networks.mini_ei import build
 from test.test_fusion import _same_state
 
@@ -40,13 +42,28 @@ def _run(small: bool, fuse: bool):
 
 
 @pytest.mark.parametrize("fuse", [False, True], ids=["unfused", "fused"])
-def test_a_stop_inside_a_captured_window_is_rerun(fuse):
+def test_a_stop_inside_a_captured_window_is_rerun(fuse, monkeypatch):
     """(Before every replay the window two turns back is judged, Ledger.judge_windows: its capture
     turn's buffers are the next window's -- rerun from a later window's entries, a stopped run made a
     consumer fall behind its source's history.) The resizes capture nothing again: the kernels reach a ring
     through its header (Ring.header), which never moves."""
     state, received, _, captures = _run(small=False, fuse=fuse)
+    # the reruns as the window ran its rounds: fused, no population's own kernel (Window.launch_round)
+    own, recovering, recover = [], [False], RC.Recovery._recover
+    launch = PopulationRuntime.launch
+    monkeypatch.setattr(PopulationRuntime, "launch",
+                        lambda self, p, s: (own.append(p.run_id) if recovering[0] else None, launch(self, p, s))[1])
+
+    def _recover(self):
+        recovering[0] = True
+        try:
+            recover(self)
+        finally:
+            recovering[0] = False
+
+    monkeypatch.setattr(RC.Recovery, "_recover", _recover)
     state_s, received_s, rt, captures_s = _run(small=True, fuse=fuse)
+    assert rt.recovery.recoveries and bool(own) != fuse, own
     assert rt.sizer.stops and rt.sizer.growths, "E's ring stopped a run and grew"
     assert captures_s == captures
     assert sum(int(r.sum()) for r in received.values()) > 0

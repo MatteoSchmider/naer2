@@ -213,9 +213,7 @@ class PopulationRuntime:
         Recovery.recover)."""
         args, aligned = self.launch_args(params)
         num_warps = params.num_warps
-        # what selects the compiled variant, besides the plan, ring and history (fixed between connect()s)
-        key = (num_warps, self.waves_per_eu, self.maxnreg, self.arena_check, self.count_received, self.stream_block,
-               self.unroll, self.log_cap > 0)
+        key = self._variant(num_warps)
         launch = self._launchers.get(key)
         if launch is not None and aligned:
             launch(args, stream.cuda_stream if stream is not None else None)
@@ -245,6 +243,21 @@ class PopulationRuntime:
             self.history.buf, self.history.R, self.trace.buf if self.trace is not None else self.log, self.seed,
             self._arena_check_buf()]
         return args, all(not (t.data_ptr() & 15) for t in params.state)
+
+    def _variant(self, num_warps) -> tuple:
+        """What selects the compiled variant, besides the plan, ring and history (fixed between connect()s)."""
+        return (num_warps, self.waves_per_eu, self.maxnreg, self.arena_check, self.count_received, self.stream_block,
+                self.unroll, self.log_cap > 0)
+
+    def constexpr_values(self, num_warps) -> tuple:
+        """constexprs() as values, in the kernel's order -- kept with the compiled launchers (cleared with them:
+        a connect, a trace), not rebuilt every launch (a fused round's: naer2/fusion.py)."""
+        key = ("constexprs",) + self._variant(num_warps)
+        values = self._launchers.get(key)
+        if values is None:
+            c = self.constexprs(num_warps)
+            values = self._launchers[key] = tuple(c[n] for n in self._constexpr_names)
+        return values
 
     def constexprs(self, num_warps) -> dict:
         p2, lanes = triton.next_power_of_2, 32 * num_warps

@@ -46,12 +46,21 @@ class RingSizer:
         return True
 
     def stopped(self, ring, run_id: int) -> None:
-        """(Recovery, the device idle) A ring that stopped a run grows to what that run needs, its flag cleared."""
-        if not int(ring.flags[FLAG_STOPPED]):
-            return
-        self.stops.append(run_id)
+        """(Recovery, the device idle: a pass of its reruns) A ring that stopped a run grows to what that run
+        needs x grow_to, its flag cleared. One that didn't grows as a judged run's need would grow it (follow),
+        from what its pull last needed (the group stats): the reruns' completed chunks are never judged -- a
+        burst growing over several runs (PD14's volley) grows every ring it nears in one pass, not a ring a
+        pass when it stops (21 passes -> 8). (Growing a ring that stops again by more as well cut no time, and
+        raised the device's peak: 2026-11-28.)"""
         stats = ring.stats.cpu()
         blocks, most = int(stats[:, 0].max()), int(stats[:, 1].max())
+        if not int(ring.flags[FLAG_STOPPED]):
+            if self.wanted is None:
+                nb, log_cap = self._sizes(ring, blocks, most)
+                if (nb, log_cap) != (ring.n_blocks, ring.log_cap):
+                    self.wanted = (nb, log_cap, run_id)
+            return
+        self.stops.append(run_id)
         if blocks >= 1 << 24:
             raise RuntimeError(f"a ring run needs more than {MAX_BLOCKS} blocks of {ring.block} records "
                                f"in one slot (Population.ring_block: larger blocks)")

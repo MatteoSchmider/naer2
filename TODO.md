@@ -26,17 +26,12 @@ Open points by priority. Sizes: **S** hours, **M** a day or two, **L** a project
 
 ## 2. Next -- the ring project and scheduling (PLAN.md, phase 2)
 
-What PD14's thalamic volley costs now (1000 ms, captured windows of 100 rounds, the 4090, 2026-11-28): 42-45 us
-a round overall against ~28 in quiet activity -- the resizes ~0.15 s, most of it one recovery, ~100 ms (21
-passes: the reruns' own GPU work ~60 ms, unfused, per population; 3080 launches ~25 ms; the passes' resizes
-~17 ms); no recapture (a ring's kernels reach it through its header, `Ring.header`, which never moves). A ring's
-resize itself (allocation and copy, up to 725 MiB) takes 0.4-1.7 ms.
-
-- **[S] Fewer recovery passes**: a burst growing over several runs stops the reruns again and again -- each pass
-  one ring grown to grow_to x its stopped run's need (the volley: 21 passes, one ring 806 -> 1290 -> 2410 blocks).
-  A ring that stops again within one recovery could grow by more (x4, x8): fewer passes, resizes and relaunched
-  chunks (`Recovery.rerun_chunk`). What stays is the reruns' own work -- unfused, per population (fused reruns,
-  or a stopped window rerun by replaying its graph, now that a resize keeps it valid, would cut it further).
+What PD14's thalamic volley costs now (1000 ms, captured windows of 100 rounds, the 4090, 2026-11-28): 35-37 us
+a round overall against ~27 in quiet activity -- the resizes ~0.08 s, about half of it one recovery, ~47 ms (5
+passes: the reruns' GPU work ~20 ms, round by round as the window ran them -- one fused launch a round, 119 in
+all, ~8 ms; 29 resizes ~15 ms). No recapture (a ring's kernels reach it through its header, `Ring.header`). A
+ring's resize itself (allocation and copy, up to 725 MiB) takes 0.4-1.7 ms. What's left to cut is small: the
+resizes (fewer, larger growths), the other ~40 ms of resizes outside the recovery.
 - **[L] Segmented arena growth**: a growth copies the arena -- fast (above), but for its length the old and the
   new arena both live: PD14's device peak 23.4 B a link against 12.2 held. Instead: an arena of segments, a
   growth adding one (new block ids past the old ones, onto the free stacks) and copying nothing -- a block

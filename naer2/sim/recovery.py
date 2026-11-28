@@ -13,6 +13,7 @@ resize() applies the sizes the runtimes' sizers want (naer2/sim/sizing.py), toge
 """
 
 import collections
+import gc
 import weakref
 
 import torch
@@ -20,19 +21,25 @@ import torch
 
 class Window:
     """A replayed window's runs as one journal entry: per runtime its part (naer2/sim/ledger.py: WindowPart),
-    and the order its runs were launched in (round by round) -- a recovery reruns the parts not yet judged
-    complete, in that order."""
+    its rounds (the runs launched in each), and how the window launched a round (Executor.launch_round: one
+    fused kernel, or each population's on its stream) -- a recovery reruns the parts not yet judged complete,
+    round by round, the way the window ran them."""
 
-    def __init__(self, order):
-        self._order = order  # () -> [(runtime, entry index, run id)], round by round (asked for on a rerun only)
+    def __init__(self, rounds, launch_round):
+        self._rounds = rounds  # () -> [[(runtime, entry index, run id)]] (asked for on a rerun only)
+        self.launch_round = launch_round  # ([(runtime, RunParams)]) -> None: the launches alone
         self.parts: dict = {}  # runtime id -> WindowPart, until judged complete
 
-    def runs(self):
-        """(runtime, RunParams) of every run of a part still pending, in launch order."""
-        for rt, i, run_id in self._order():
-            part = self.parts.get(id(rt))
-            if part is not None:
-                yield rt, rt.entry_params(part.sched, i, run_id, status=part.status)
+    def rounds(self):
+        """Per round, (runtime, RunParams) of every run of a part still pending (a round without one: none)."""
+        for runs in self._rounds():
+            out = []
+            for rt, i, run_id in runs:
+                part = self.parts.get(id(rt))
+                if part is not None:
+                    out.append((rt, rt.entry_params(part.sched, i, run_id, status=part.status)))
+            if out:
+                yield out
 
     def done(self, rt) -> bool:
         """rt's part judged complete; whether the whole window is."""
@@ -49,7 +56,7 @@ class Recovery:
         self.journal = collections.OrderedDict()
         self.runtimes = weakref.WeakSet()
         self.recoveries = 0  # passes: a rerun's stop and its ring's growth each
-        self.rerun_chunk = 64  # launches rerun between two reads of the stop word (_recover)
+        self.rerun_chunk = 16  # rounds (or runs) rerun between two reads of the stop word (_recover)
         self._resizing = False
 
     def launched(self, rt, params) -> None:
@@ -97,18 +104,26 @@ class Recovery:
 
     def recover(self) -> None:
         resizing, self._resizing = self._resizing, True
+        collecting = gc.isenabled()
+        gc.disable()  # (no garbage collection mid-recovery: a full one, over a large network's host heap, took
+        # ~30 ms of PD14's volley recovery of ~50; as a capture, naer2/graph.py)
         try:
             self._recover()
         finally:
             self._resizing = resizing
+            if collecting:
+                gc.enable()
 
     def _recover(self) -> None:
-        """The journal's launches rerun in chunks of rerun_chunk, the stop word read after each: a rerun that
-        stops again (a burst growing over several runs: PD14's volley, ~20 passes in one recovery) grows its ring
-        and goes on from the chunk it stopped in -- the chunks before it are complete -- instead of relaunching
-        every launch not known complete each pass (two replayed windows: 1800 launches, ~17 ms of the host's a
-        pass on the 4090; the GPU skips them, stopped at the gate)."""
-        runs, start = None, 0
+        """The journal's launches rerun -- a replayed window's round by round, the way the window ran them
+        (one fused kernel a round: Window.launch_round), a direct or planned run on its own -- in chunks of
+        rerun_chunk, the stop word read after each: a rerun that stops again (a burst growing over several runs:
+        PD14's volley) grows its ring and goes on from the chunk it stopped in -- the chunks before it are
+        complete -- and a round (a run) every group of its runs finished isn't relaunched (the rings' groups
+        done). Each pass, every ring grows that a rerun stopped or the reruns so far brought near its size
+        (RingSizer.stopped). (PD14's volley on the 4090: 21 passes of 1800 launches each, one at a time, ~500
+        ms -> 8 passes, ~125 fused launches; 2026-11-28.)"""
+        units, start = None, 0
         while True:
             torch.cuda.synchronize()  # nothing runs from here on: the rings can be reallocated
             for rt in list(self.runtimes):
@@ -117,18 +132,28 @@ class Recovery:
                 rt.sizer.stopped(rt.ring, rt.run_id)
                 rt.sizer.apply(rt.ring, rt.run_id)
             self.ctl.zero_()
-            if runs is None:
-                runs = [run for entry in self.journal.values()
-                        for run in (entry.runs() if isinstance(entry, Window) else (entry,))]
-            while start < len(runs):
-                for rt, params in runs[start:start + self.rerun_chunk]:
-                    rt.launch(params, None)  # (a chunk's earlier groups that finished skip: _run_gate)
+            if units is None:  # (launch, [(runtime, RunParams)]): a window's round, or one run
+                units = []
+                for entry in self.journal.values():
+                    if isinstance(entry, Window):
+                        units += [(entry.launch_round, runs) for runs in entry.rounds()]
+                    else:
+                        units.append((None, [entry]))
+            # every group's last run finished (in the ring: _run_done) -- a run they all finished is complete
+            done = {id(rt): int(rt.ring.done.min()) for rt in self.runtimes}
+            while start < len(units):
+                for launch, runs in units[start:start + self.rerun_chunk]:
+                    if any(p.run_id > done[id(rt)] for rt, p in runs):  # (groups that finished skip: _run_gate)
+                        if launch is None:
+                            runs[0][0].launch(runs[0][1], None)
+                        else:
+                            launch(runs)
                 torch.cuda.synchronize()
                 if int(self.ctl[0]):
                     break
                 start += self.rerun_chunk
             self.recoveries += 1
-            if start >= len(runs):
+            if start >= len(units):
                 break
         self.journal.clear()
 

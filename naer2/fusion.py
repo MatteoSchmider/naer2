@@ -112,15 +112,17 @@ def fused_round(
                 raise ValueError("FusedRound.launch: a run's warps differ from the fused kernel's")
             args += a
             aligned &= al
-            c = rt.constexprs(p.num_warps)
-            consts += [c[n] for n in CONSTEXPRS]
+            consts += rt.constexpr_values(p.num_warps)  # (in CONSTEXPRS' order: __init__ checks)
         return args, tuple(consts), aligned
 
     def ensure_compiled(self, params: list):
         """The compiled variant for this round's runs, compiled now if it isn't yet -- without launching
         anything (Triton's warmup): before a graph capture, not inside it (a compile under capture allocates,
         and a garbage collection then may free CUDA objects mid-capture). Returns its launcher."""
-        args, key, aligned = self._args(params)
+        return self._launcher(*self._args(params))
+
+    def _launcher(self, args, key, aligned):
+        """ensure_compiled, from the round's _args."""
         launch = self._launchers.get(key)
         if launch is not None:
             return launch
@@ -138,5 +140,5 @@ def fused_round(
     def launch(self, params: list, stream=None) -> None:
         """One launch of the round: params[i] runtime i's run (RunParams)."""
         self.launches += 1
-        args, _, _ = self._args(params)
-        self.ensure_compiled(params)(args, stream.cuda_stream if stream is not None else None)
+        args, key, aligned = self._args(params)
+        self._launcher(args, key, aligned)(args, stream.cuda_stream if stream is not None else None)

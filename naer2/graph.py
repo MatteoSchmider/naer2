@@ -18,8 +18,8 @@ slot: its index), and the window's last node copies them into pinned host memory
 with host-bound stores outstanding stalls the kernels still running for ~15-20 us (PD14 on the 4090, a
 round's GPU time 65 -> 33 us; tools/pd14_graph_gpu.py --slowest, --status-device).
 
-A run too large for its ring stops (and every run after it), and is rerun once its window is judged -- through
-its population's own kernel, from the window's entries, the ring grown; the captured window stays valid (its kernels
+A run too large for its ring stops (and every run after it), and is rerun once its window is judged -- round
+by round as the window launched them (a fused round's kernel), from the window's entries, the ring grown; the captured window stays valid (its kernels
 reach the ring through its header, which never moves: Ring.header). A window is judged before the window after next replays (Ledger.judge_windows): the
 two captures' buffers alternate, a window's are its own until then.
 """
@@ -44,6 +44,8 @@ class WindowGraph:
         from, its edges -- torch has no empty node to stand in). fused: a FusedRound (naer2/fusion.py) --
         every round it covers one kernel on the capture stream (no fork, no join, no barrier needed)."""
         device = executor.device
+        # (a stopped run's rerun: round by round, as the capture launched them -- Recovery._recover)
+        self._launch_round = lambda runs: executor.launch_round(runs, fused, bookkeeping=False)
         self._bar = torch.zeros(1, dtype=torch.int32, device=device) if barrier else None
         self.addresses = {key: self._addresses(rt) for key, rt in self._runtimes(schedule).items()}
         runtimes = self._rts = self._runtimes(schedule)
@@ -126,7 +128,8 @@ class WindowGraph:
         self.graphs[turn].replay()
         # the window's runs pending as one per runtime (judged together), one journal entry for a rerun
         status, status_host = self.status[turn], self.status_host[turn]
-        window = Window(lambda: [(pop._runtime, i, run_id) for runs in schedule.launches for pop, i, run_id in runs])
+        window = Window(lambda: [[(pop._runtime, i, run_id) for pop, i, run_id in runs] for runs in schedule.launches],
+                        self._launch_round)
         for key, rows in schedule.rows.items():
             rt = self._rts[key]
             rt.ledger.launched_window(WindowPart(window, rows[:, 0].astype(np.int64), self._slots[key], buffers[key],

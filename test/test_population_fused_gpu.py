@@ -96,7 +96,7 @@ def test_a_population_without_connections():
     assert torch.all(T.next_spike >= 1.0) and T.next_spike is T.runtime.state["next_spike"]
 
 
-@pytest.mark.parametrize("chunk", [1, 64], ids=["chunk1", "chunk64"])
+@pytest.mark.parametrize("chunk", [1, 16], ids=["chunk1", "chunk16"])
 def test_a_run_too_large_for_its_ring_stops_and_reruns(chunk):
     """Every group's arena at its minimum (4-record blocks: per slot its
     reserved ones and a partly used one). The burst's intake doesn't fit: that run stops with
@@ -104,8 +104,8 @@ def test_a_run_too_large_for_its_ring_stops_and_reruns(chunk):
     consumer's), the ring grows to the run's need x grow_to once the device
     is idle, and every stopped run runs again -- every link delivered,
     exactly, nothing lost, no warning; the rounds after it too (each rerun
-    with its own commands). The reruns in chunks (Recovery.rerun_chunk; 1: every launch one, a rerun that stops
-    again going on from its own launch)."""
+    with its own commands). The reruns in chunks (Recovery.rerun_chunk; 1: every run one, a rerun that stops
+    again going on from its own run)."""
     src, dst, conn = _pair()
     dst.ring_block, dst.ring_in_flight = 4, 0.0
     rec = recovery("cuda")
