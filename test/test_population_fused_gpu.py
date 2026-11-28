@@ -173,7 +173,7 @@ def test_a_burst_over_several_slots_shares_its_group_s_log():
 
 def test_a_ring_arena_shrinks_back_and_keeps_what_it_holds():
     """An arena larger than the runs need (here: started at every incoming
-    link) shrinks once their need stays below a third of it (need x grow_at
+    link) shrinks once their need stays below 0.4 of it (need x grow_at
     < half the size) for shrink_window runs -- to grow_to x the need -- and
     keeps what it holds: a burst taken in before the shrink (2 ms delay) and
     delivered after it arrives exactly."""

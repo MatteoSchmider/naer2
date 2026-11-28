@@ -14,7 +14,9 @@ from ..ring import FLAG_STOPPED, MAX_BLOCKS, RESERVE
 
 class RingSizer:
     def __init__(self):
-        self.grow_at, self.grow_to, self.shrink_window = 1.5, 2.0, 200
+        # (1.25 / 1.5, 2026-11-29: PD14's device peak 18.6 -> 16.7 B a link, the rings at the volley's height --
+        # at the same speed, fewer resizes; 1.5 / 2.0 before. 1.1 / 1.25: more recovery passes, no lower peak)
+        self.grow_at, self.grow_to, self.shrink_window = 1.25, 1.5, 200
         self.growths: list[tuple[int, str, int]] = []  # (run id, "arena" / "log", new size)
         self.resizes: list[tuple[int, int, int]] = []  # (run id, blocks per arena, log records per cell)
         self.stops: list[int] = []  # run ids that stopped (the ring too small) and were rerun
