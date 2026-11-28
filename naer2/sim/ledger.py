@@ -154,20 +154,27 @@ class Ledger:
         """One run's status (waited for); `run`: a run id, or a replayed window's part (its runs judged
         together -- the most of each column over all of them). Not every group finished -- this run stopped
         (its ring too small), or another one before it did: a recovery. Finished: the run's launch is
-        complete, and its need goes to the owner (PopulationRuntime.ran)."""
-        self._wait_landed(run)
+        complete, and its need goes to the owner (PopulationRuntime.ran). A run that can't be judged (its
+        kernels wrote no status, the arena check found a violation) raises -- once: the runtime's other runs
+        are dropped with it (abandon), not left for whoever settles the device next (another network's runs:
+        the recovery is the device's)."""
+        try:
+            self._wait_landed(run)
+            if isinstance(run, WindowPart):
+                rows = run.status_host
+                run_id, n_runs = int(run.run_ids[-1]), len(run)
+            else:
+                rows = self._status_np[run % self.slots]
+                run_id, n_runs = run, 1
+            # per column, the most any group (of any run) wrote: blocks held, records logged, done (odd:
+            # stopped); the lost bits of any
+            blocks, most, _, _ = (int(v) for v in rows.reshape(-1, 4).max(0))
+            lost = int(np.bitwise_or.reduce(rows[..., 2], axis=None))
+            self.owner.raise_on_arena_check(lost)
+        except RuntimeError:
+            self.abandon()
+            raise
         owner = self.owner
-        if isinstance(run, WindowPart):
-            rows = run.status_host
-            run_id, n_runs = int(run.run_ids[-1]), len(run)
-        else:
-            rows = self._status_np[run % self.slots]
-            run_id, n_runs = run, 1
-        # per column, the most any group (of any run) wrote: blocks held, records logged, done (odd: stopped);
-        # the lost bits of any
-        blocks, most, _, _ = (int(v) for v in rows.reshape(-1, 4).max(0))
-        lost = int(np.bitwise_or.reduce(rows[..., 2], axis=None))
-        owner.raise_on_arena_check(lost)
         if (rows[..., 3] & 1).any():
             owner.recovery.recover()
             return
@@ -176,3 +183,9 @@ class Ledger:
         else:
             owner.recovery.complete(owner, run)
         owner.ran(blocks, most, lost, run_id, n_runs)
+
+    def abandon(self) -> None:
+        """Every run of this runtime still pending dropped, and its journal entries (nothing to rerun: its
+        results are broken)."""
+        self.pending.clear()
+        self.owner.recovery.forget(self.owner)

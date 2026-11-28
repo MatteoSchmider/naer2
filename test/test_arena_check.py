@@ -60,3 +60,11 @@ def test_a_held_block_on_a_free_stack_is_reported():
     assert (len(rt.sizer.resizes), len(rt.sizer.stops)) == (resizes, stops)
     err = rt.arena_errors()
     assert err is not None and err["kind"] == "pop" and err["block"] == held[err["group"]], err
+    # raised once: E's other runs dropped with it (Ledger.abandon), not left for whoever settles the device next
+    # -- another network's step (the recovery is the device's: it judges every runtime's runs)
+    assert not rt.ledger.pending
+    assert not [k for k, e in rt.recovery.journal.items() if not isinstance(k[0], str) and e[0] is rt]
+    other, other_pops = _net()
+    other.step(0.5)
+    for pop in other_pops.values():
+        pop.check()

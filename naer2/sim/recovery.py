@@ -64,6 +64,15 @@ class Recovery:
         if window.done(rt):
             self.journal.pop(("window", id(window)), None)
 
+    def forget(self, rt) -> None:
+        """Every journal entry of rt dropped (its runs abandoned: Ledger.abandon) -- its own, and its parts of
+        replayed windows."""
+        for key, entry in list(self.journal.items()):
+            if isinstance(entry, Window):
+                self.window_complete(entry, rt)
+            elif entry[0] is rt:
+                del self.journal[key]
+
     def resize(self) -> None:
         """Every resize a runtime's sizer wants, together: once no kernel runs on the device any more (a
         precaution: reallocating while other streams' kernels ran faulted the GPU, see TODO.md) -- one drain

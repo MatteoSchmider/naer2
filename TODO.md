@@ -22,17 +22,7 @@ Open points by priority. Sizes: **S** hours, **M** a day or two, **L** a project
 
 ## 1. Now -- correctness and hygiene
 
-(2026-11-28 closed: the flaky arena check test -- a stop's resize rebuilt the free stacks, the planted block
-gone, and the offending run could still be pending when the step returned; a population's names in its generated
-kernel -- its node attrs and hooks' locals prefixed (u_x) where the hooks' code meets the template's, only the
-names the lowering inserts itself rejected (fused_template.py `_user_names`, `LOWERING_NAMES`); coverage of the
-batch walk's per-time send, the queues' delivery log and the slotted ring's lost path; the showcases.
-test/fused_reference.py stays: the hand-written PD14 kernels, kept in step with the template by hand -- an extra
-regression check, worth its upkeep.)
-
-- **[S] Watch**: `test_brunel_gpu::test_brunel_A_asynchronous_irregular` failed once in ~12 full-suite runs on
-  the 780M iGPU (2026-11-28, no message kept; alone 6 of 6 passed, the 4090 never failed) -- if it recurs, keep
-  its message.
+(none open)
 
 ## 2. Next -- the ring project and scheduling (PLAN.md, phase 2)
 
@@ -89,6 +79,13 @@ regression check, worth its upkeep.)
   tensors (regions and positions lighter -- doubtful there); edges, nodes, patterns, updates, receives, kernel,
   fabric each a file -- packaged more tightly. (The runtime keeps its buffers and its running in one class: a
   buffer structure apart would move ~90 outside reads -- revisit with it.)
+- **[M] A population's names prefixed before lowering**: today they are prefixed where the lowered hook code meets
+  the template (fused_template.py `_user_names`, `_prefixed`), and a name the lowering inserts itself (27 of the
+  template's: `mask`, `offs`, `seed`, `time`, `t_end`, `hit`, `pid`, `history`, ... -- `LOWERING_NAMES`) is
+  rejected -- by then a user's `mask` can't be told from the lowering's (MaskAliasTransformer has rewritten it to
+  `is_target`). Prefixed at the start instead (SelfAttrTransformer's prefix for node attrs, the hooks' locals
+  renamed on their own AST, TargetMaskTransformer / MaskAliasTransformer / the member finders on the prefixed
+  names), every name is free; `LOWERING_NAMES` and its guard go.
 - **[M] Group-local link targets as `uint8` / `int16`** (group sizes up to 256 / 65536): 2-4x less target memory at
   billions of synapses -- with `Topology` as tensors.
 - **[L] Non-uniform sources on the slotted ring** (per-link delays and precise spike times: a model with
