@@ -101,15 +101,16 @@ def _expected_deliveries(topo: SimulationTopology, c: int, spikes, ring_pos: int
     ring_pos: every link it delivers, as (slot, e, connection, source,
     target, weight)."""
     w = torch.tensor(slot_width, dtype=torch.float32)
-    offsets, start, gb = topo.seg_offsets.tolist(), topo.seg_start.tolist(), topo.seg_gb.tolist()
+    by_source = {}
+    for src, group, j, lo, hi in topo.segments():
+        by_source.setdefault(src, []).append((group, j, lo, hi))
     mean, target, weight = topo.bucket_mean.tolist(), topo.link_target.tolist(), topo.attrs["weight"].tolist()
     out = []
     for e, s in spikes:
-        for seg in range(offsets[s], offsets[s + 1]):
-            group, j = (gb[seg] >> 16) & 0xFFFF, gb[seg] & 0xFFFF
+        for group, j, lo, hi in by_source.get(s, []):
             arrival = torch.tensor(e, dtype=torch.float32) + torch.tensor(mean[j], dtype=torch.float32)
             k = max(int(torch.floor(arrival / w)), ring_pos)
-            for link in range(start[seg], start[seg + 1]):
+            for link in range(lo, hi):
                 out.append((k, e, c, s, group * topo.group_size + (target[link] & 0xFFFF), weight[link]))
     return out
 

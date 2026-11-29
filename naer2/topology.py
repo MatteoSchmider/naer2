@@ -268,16 +268,16 @@ def delay_buckets(
 
 
 @triton.jit
-def topology_ptrs(buf, n_sources, n_segments):
+def topology_ptrs(buf, n_sources, n_segments, n_buckets):
     """Typed pointers into a SimulationTopology buffer: seg_offsets, seg_start,
-    seg_gb, bucket_mean (link_target and attrs: through the plan's addresses,
+    seg_bucket (its words: a byte a segment up to 256 buckets, else two),
+    bucket_mean (link_target and attrs: through the plan's addresses,
     SimulationTopology.link_addresses -- the targets' width depends on the
     group size)."""
     seg_offsets = buf
     seg_start = seg_offsets + n_sources + 1
-    seg_gb = seg_start + n_segments + 1
-    mean = seg_gb + n_segments
-    return seg_offsets, seg_start, seg_gb, mean.to(tl.pointer_type(tl.float32))
+    mean = seg_start + n_segments + 1
+    return seg_offsets, seg_start, mean + n_buckets, mean.to(tl.pointer_type(tl.float32))
 
 
 @triton.jit
@@ -305,9 +305,12 @@ class SimulationTopology:
     One int32 buffer, layout reached through `topology_ptrs`:
       seg_offsets [n_sources + 1]   segments of source s: seg_offsets[s] : seg_offsets[s + 1]
       seg_start   [n_segments + 1]  links of segment i: seg_start[i] : seg_start[i + 1]
-      seg_gb      [n_segments]      (group << 16) | bucket -- read the group as
-                                    (gb >> 16) & 0xFFFF (bit 31 may be set)
       bucket_mean [n_buckets]       mean delay of each bucket's links (float32)
+      seg_bucket  [n_segments]      each segment's delay bucket: uint8, four per word, up to 256
+                                    buckets, else uint16, two per word (bucket_bits)
+    (A segment's group isn't kept: the pull reaches a segment through its (source, group)
+    pair -- directory(), built with the topology -- and only the host asks otherwise:
+    links_per_group, segments.)
       link_target [n_links]         target within its group: uint8, four per word, for a
                                     group size up to 256 (target_bits 8), else uint16, two per word
       attrs       [n_attrs, n_links] per-link attributes in simulation order (float32)
@@ -379,12 +382,14 @@ class SimulationTopology:
             self.d_min, self.resolution = d, 0.0
             bucket_of = lambda l0, l1: torch.zeros(l1 - l0, device=device, dtype=torch.int64)
         self.n_buckets = len(mean)
-        if self.n_buckets >= 65536:
-            raise ValueError("more than 65535 delay buckets don't fit the (group << 16 | bucket) packing")
+        if self.n_buckets > 65536:
+            raise ValueError("more than 65536 delay buckets don't fit a segment's 16-bit bucket")
+        self.bucket_bits = 8 if self.n_buckets <= 256 else 16  # (the kernel's choice too: from n_buckets)
+        bucket_dtype = torch.uint8 if self.bucket_bits == 8 else torch.int16
 
         # pass 2, per chunk: (source, group, bucket); canonical order is (source, target), so a stable sort
         # keeps target order within every segment
-        seg_counts, seg_starts, seg_gbs, link_targets, perms = [], [], [], [], []
+        seg_counts, seg_starts, seg_groups, seg_buckets, link_targets, perms = [], [], [], [], [], []
         for s0, s1 in self._chunks:
             l0, l1 = int(offsets[s0]), int(offsets[s1])
             target = topology.target_indices[l0:l1].to(device=device, dtype=torch.int64)
@@ -402,8 +407,8 @@ class SimulationTopology:
             # each chunk's results wait on the host until the buffer (sized by the segment count) exists
             seg_counts.append(torch.bincount(seg_key // (self.n_groups * self.n_buckets), minlength=s1 - s0).cpu())
             seg_starts.append((seg_first + l0).to(torch.int32).cpu())
-            seg_gbs.append(((((seg_key // self.n_buckets) % self.n_groups) << 16) | (seg_key % self.n_buckets))
-                           .to(torch.int32).cpu())
+            seg_groups.append(((seg_key // self.n_buckets) % self.n_groups).to(torch.int32).cpu())
+            seg_buckets.append((seg_key % self.n_buckets).to(bucket_dtype).cpu())
             link_targets.append((target[perm] % group_size).to(self._target_dtype).cpu())
             perms.append((perm + l0).to(torch.int32).cpu())
             del target, perm, seg_first, seg_key
@@ -412,13 +417,15 @@ class SimulationTopology:
         n_attr_words = len(attrs) * self.n_links
         per_word = 32 // self.target_bits
         link_words = (self.n_links + per_word - 1) // per_word
-        size = (self.n_sources + 1) + (self.n_segments + 1) + self.n_segments + self.n_buckets + link_words + n_attr_words
+        bucket_words = (self.n_segments * self.bucket_bits + 31) // 32
+        size = ((self.n_sources + 1) + (self.n_segments + 1) + self.n_buckets + bucket_words + link_words
+                + n_attr_words)
         self.buf = torch.zeros(size, device=device, dtype=torch.int32)
         o = 0
         self.seg_offsets = self.buf[o:o + self.n_sources + 1]; o += self.n_sources + 1
         self.seg_start = self.buf[o:o + self.n_segments + 1]; o += self.n_segments + 1
-        self.seg_gb = self.buf[o:o + self.n_segments]; o += self.n_segments
         self.bucket_mean = self.buf[o:o + self.n_buckets].view(torch.float32); o += self.n_buckets
+        self.seg_bucket = self.buf[o:o + bucket_words].view(bucket_dtype)[: self.n_segments]; o += bucket_words
         self.link_target = self.buf[o:o + link_words].view(self._target_dtype)[: self.n_links]; o += link_words
         self._attr_offset = o
         attr_block = self.buf[o:o + n_attr_words].view(torch.float32).view(len(attrs), self.n_links)
@@ -426,12 +433,18 @@ class SimulationTopology:
         if self._chunks:
             self.seg_offsets[1:].copy_(torch.cumsum(torch.cat(seg_counts), 0))
             self.seg_start[: self.n_segments].copy_(torch.cat(seg_starts))
-            self.seg_gb.copy_(torch.cat(seg_gbs))
+            self.seg_bucket.copy_(torch.cat(seg_buckets))
             self.link_target.copy_(torch.cat(link_targets))
         self.seg_start[self.n_segments] = self.n_links
         self.bucket_mean.copy_(mean)
         self.perm = torch.cat(perms) if perms else torch.zeros(0, dtype=torch.int32)  # host side
-        del seg_counts, seg_starts, seg_gbs, link_targets, perms
+        # every segment's group, for what needs it -- the pull's directory, the links per group -- then dropped
+        seg_group = (torch.cat(seg_groups) if seg_groups else torch.zeros(0, dtype=torch.int32)).to(device)
+        del seg_counts, seg_starts, seg_groups, seg_buckets, link_targets, perms
+        self._directory = self._build_directory(seg_group)
+        self._links_per_group = torch.bincount(seg_group.long(), weights=self.seg_start.diff().double(),
+                                               minlength=self.n_groups).long().cpu()
+        del seg_group
         self.attrs = {}
         for i, (name, values) in enumerate(attrs.items()):
             self.attrs[name] = attr_block[i]
@@ -440,7 +453,7 @@ class SimulationTopology:
     def directory(self) -> tuple[torch.Tensor, int, int]:
         """Per source, which groups it reaches and where their segments
         start -- for pull intake, which needs a source's segments into ONE
-        group (see naer2/transpiler/templates/fused.py). Built once on request, as one
+        group (see naer2/transpiler/templates/fused.py). Built with the topology (_build_directory), as one
         int32 buffer (directory_ptrs):
           dir_offsets [n_sources + 1]  pairs of source s: dir_offsets[s] : dir_offsets[s + 1]
           dir_first   [n_pairs + 1]    first segment of each (source, group) pair, in segment
@@ -453,40 +466,41 @@ class SimulationTopology:
         the segments; a clear bit means no segments in g. Memory: one word
         per (source, reached group) pair plus 2 * ceil(n_groups / 32) per
         source. Returns (buffer, n_pairs, W)."""
-        if getattr(self, "_directory", None) is None:
-            dev = self.buf.device
-            counts = self.seg_offsets.diff().to(torch.int64)
-            seg_source = torch.repeat_interleave(torch.arange(self.n_sources, device=dev), counts)
-            seg_group = ((self.seg_gb >> 16) & 0xFFFF).to(torch.int64)
-            key = seg_source * self.n_groups + seg_group
-            first = torch.ones(self.n_segments, device=dev, dtype=torch.bool)
-            first[1:] = key[1:] != key[:-1]
-            pair_seg = first.nonzero().flatten()
-            n_pairs = len(pair_seg)
-            pair_source, pair_group = seg_source[pair_seg], seg_group[pair_seg]
-            W = -(-self.n_groups // 32)
-            bits = torch.zeros(self.n_sources * W, device=dev, dtype=torch.int64)
-            word = pair_source * W + pair_group // 32
-            bits.index_add_(0, word, torch.ones_like(word) << (pair_group % 32))  # distinct bits: sum = or
-            per_word = torch.bincount(word, minlength=self.n_sources * W).view(self.n_sources, W)
-            prefix = per_word.cumsum(1) - per_word
-            buf = torch.zeros((self.n_sources + 1) + (n_pairs + 1) + 2 * self.n_sources * W, device=dev,
-                              dtype=torch.int32)
-            buf[: self.n_sources + 1] = torch.searchsorted(pair_source, torch.arange(self.n_sources + 1, device=dev))
-            o = self.n_sources + 1
-            buf[o:o + n_pairs] = pair_seg.to(torch.int32)
-            buf[o + n_pairs] = self.n_segments
-            o += n_pairs + 1
-            words = buf[o:].view(self.n_sources, W, 2)
-            words[:, :, 0] = (((bits + 2**31) % 2**32) - 2**31).to(torch.int32).view(self.n_sources, W)
-            words[:, :, 1] = prefix.to(torch.int32)
-            self._directory = (buf, n_pairs, W)
         return self._directory
 
+    def _build_directory(self, seg_group: torch.Tensor) -> tuple[torch.Tensor, int, int]:
+        """directory(), from every segment's group (the build's: the topology doesn't keep it)."""
+        dev = self.buf.device
+        counts = self.seg_offsets.diff().to(torch.int64)
+        seg_source = torch.repeat_interleave(torch.arange(self.n_sources, device=dev), counts)
+        seg_group = seg_group.to(torch.int64)
+        key = seg_source * self.n_groups + seg_group
+        first = torch.ones(self.n_segments, device=dev, dtype=torch.bool)
+        first[1:] = key[1:] != key[:-1]
+        pair_seg = first.nonzero().flatten()
+        n_pairs = len(pair_seg)
+        pair_source, pair_group = seg_source[pair_seg], seg_group[pair_seg]
+        W = -(-self.n_groups // 32)
+        bits = torch.zeros(self.n_sources * W, device=dev, dtype=torch.int64)
+        word = pair_source * W + pair_group // 32
+        bits.index_add_(0, word, torch.ones_like(word) << (pair_group % 32))  # distinct bits: sum = or
+        per_word = torch.bincount(word, minlength=self.n_sources * W).view(self.n_sources, W)
+        prefix = per_word.cumsum(1) - per_word
+        buf = torch.zeros((self.n_sources + 1) + (n_pairs + 1) + 2 * self.n_sources * W, device=dev,
+                          dtype=torch.int32)
+        buf[: self.n_sources + 1] = torch.searchsorted(pair_source, torch.arange(self.n_sources + 1, device=dev))
+        o = self.n_sources + 1
+        buf[o:o + n_pairs] = pair_seg.to(torch.int32)
+        buf[o + n_pairs] = self.n_segments
+        o += n_pairs + 1
+        words = buf[o:].view(self.n_sources, W, 2)
+        words[:, :, 0] = (((bits + 2**31) % 2**32) - 2**31).to(torch.int32).view(self.n_sources, W)
+        words[:, :, 1] = prefix.to(torch.int32)
+        return buf, n_pairs, W
+
     def links_per_group(self) -> torch.Tensor:
-        """[n_groups] int64 (host): the links into every target group."""
-        group = ((self.seg_gb >> 16) & 0xFFFF).long()
-        return torch.bincount(group, weights=self.seg_start.diff().double(), minlength=self.n_groups).long().cpu()
+        """[n_groups] int64 (host): the links into every target group (counted at the build)."""
+        return self._links_per_group
 
     def link_addresses(self) -> tuple[int, int, int]:
         """Device addresses of seg_start, link_target and the attribute block
@@ -529,11 +543,19 @@ class SimulationTopology:
     def segments(self) -> list[tuple[int, int, int, int, int]]:
         """(source, group, bucket, link start, link end) of every segment,
         in order -- for inspection and tests, not the simulation."""
-        offsets, start, gb = self.seg_offsets.tolist(), self.seg_start.tolist(), self.seg_gb.tolist()
+        start, bucket = self.seg_start.tolist(), self.seg_bucket.long().tolist()
+        if self.bucket_bits == 16:
+            bucket = [b & 0xFFFF for b in bucket]
+        buf, n_pairs, W = self._directory
+        d = buf.tolist()
+        dir_offsets, dir_first = d[:self.n_sources + 1], d[self.n_sources + 1:self.n_sources + 2 + n_pairs]
+        words = d[self.n_sources + 2 + n_pairs:]
         out = []
-        for s in range(self.n_sources):
-            for i in range(offsets[s], offsets[s + 1]):
-                out.append((s, (gb[i] >> 16) & 0xFFFF, gb[i] & 0xFFFF, start[i], start[i + 1]))
+        for s in range(self.n_sources):  # its pairs: the groups its bitmap words name, in order
+            groups = [w * 32 + b for w in range(W) for b in range(32) if (words[2 * (s * W + w)] >> b) & 1]
+            for p, g in zip(range(dir_offsets[s], dir_offsets[s + 1]), groups):
+                for i in range(dir_first[p], dir_first[p + 1]):
+                    out.append((s, g, bucket[i], start[i], start[i + 1]))
         return out
 
     def locality(self) -> float:

@@ -58,6 +58,19 @@ def test_bucket_means_and_minimum_delay():
     assert [s[2] for s in t.segments()] == [0, 1, 2]
 
 
+@pytest.mark.parametrize("n_links", [200, 600], ids=["byte", "two bytes"])
+def test_a_segment_s_bucket_takes_a_byte_up_to_256_buckets_else_two(n_links):
+    """seg_bucket: a byte a segment up to 256 delay buckets, two past them (the kernel reads the width off
+    n_buckets) -- every segment's bucket as built, its group from the directory (the topology keeps none)."""
+    topo = Topology(torch.tensor([0, n_links]), torch.arange(n_links))
+    t = SimulationTopology(topo, n_links, 8, "cpu", delay=1.0 + torch.arange(n_links).float(),
+                           resolution=1.0)
+    assert t.n_buckets == n_links and t.bucket_bits == (8 if n_links <= 256 else 16)
+    assert t.seg_bucket.element_size() * 8 == t.bucket_bits
+    assert [s[1:3] for s in t.segments()] == [(i // 8, i) for i in range(n_links)]
+    assert t.links_per_group().tolist() == [8] * (n_links // 8)
+
+
 @pytest.mark.parametrize("delay", [None, 1.5])
 def test_no_or_homogeneous_delay_is_one_segment_per_source_and_group(delay):
     topo = _random_topology(20, 64, 30, seed=2)
@@ -82,7 +95,7 @@ def test_attributes_round_trip_through_simulation_order():
 
 
 def test_large_groups_and_targets_survive_the_packing():
-    """group ids >= 32768 set bit 31 of seg_gb; targets >= 32768 wrap in int16."""
+    """group ids >= 32768 (past a signed 16-bit field) survive the directory; targets >= 32768 wrap in int16."""
     n_tgt = 40000 * 2
     topo = Topology(torch.tensor([0, 3]), torch.tensor([1, 39999, 79999]))
     t = SimulationTopology(topo, n_tgt, 2, "cpu")  # 40000 groups

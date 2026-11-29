@@ -171,6 +171,40 @@ def test_a_burst_over_several_slots_shares_its_group_s_log():
     assert torch.equal(rt.n_received.cpu().long(), count)
 
 
+def test_delays_over_256_buckets_arrive_exactly():
+    """Per-link delays over 40 ms at the 0.1 ms resolution: past 256 delay buckets, a segment's bucket two bytes
+    (SimulationTopology.seg_bucket; the pull reads the width off the plan's n_buckets) -- every link of a
+    burst arrives, exactly."""
+    src, dst, conn = _pair()
+    delay = 0.2 + 0.1 * torch.randint(0, 400, conn.shape, generator=torch.Generator().manual_seed(10)).float()
+    conn.delay = delay
+    burst = torch.rand(300, generator=torch.Generator().manual_seed(11)) < 0.1
+    offs, tgt = conn.fabric.topology.source_offsets, conn.fabric.topology.target_indices.long()
+    delay = delay.reshape(-1)
+
+    def arrived_by(d_max):  # per target, the burst's links with a delay below d_max
+        n = torch.zeros(500, dtype=torch.int64)
+        for s_ in burst.nonzero().flatten().tolist():
+            sel = delay[offs[s_]:offs[s_ + 1]] < d_max
+            n.index_add_(0, tgt[offs[s_]:offs[s_ + 1]][sel], torch.ones(int(sel.sum()), dtype=torch.int64))
+        return n
+
+    for r in range(410):
+        t = round(1.0 + 0.1 * r, 6)
+        src.fire_now = (burst if r == 0 else torch.zeros(300, dtype=torch.bool)).float()
+        src.run(t, t + 0.1, round_id=r)
+        dst.run(t, t + 0.1, round_id=r)
+        if r == 200:  # (20 ms in: each link on time -- its bucket read right -- give or take the slot at hand)
+            dst.runtime.settle()
+            mid = dst.runtime.n_received.cpu().long()
+            assert bool((arrived_by(19.95) <= mid).all()) and bool((mid <= arrived_by(20.25)).all())
+    dst.check()
+    topo = dst.runtime.plan.topologies[0]
+    assert topo.n_buckets > 256 and topo.bucket_bits == 16
+    count, _ = _expected(conn, burst, 500)
+    assert torch.equal(dst.runtime.n_received.cpu().long(), count)
+
+
 def test_a_ring_arena_shrinks_back_and_keeps_what_it_holds():
     """An arena larger than the runs need (here: started at every incoming
     link) shrinks once their need stays below 0.4 of it (need x grow_at

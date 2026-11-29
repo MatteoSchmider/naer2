@@ -30,8 +30,8 @@ and slots, replacing the general pull: SPIKES.md.)
   | first captured window (capture, fused compile) | 10.3 s | 0.07 s | 0.09 s |
   | steady, windows without a resize: wall / GPU a round | 28.4 / 19.9 us | 480 / 284 us | 568 / 371 us |
   | steady overall | 35-37 us a round (25 resizes ~0.08 s, max ~46 ms: a recovery; no recapture -- 2026-11-28: the reruns in chunks, round by round as the window ran them (fused) and only the incomplete ones, the rings grown a pass wherever near their size, reached through a header that never moves; before: 97 us, resizes 0.43 s, max 388 ms, 5 recaptures 0.25 s) | 0.66 ms wall a simulated ms | 0.77 ms |
-  | device held, steady (topologies + rings) | 12.2 B a link (10.6 + 1.5), 47 KB a node | 6.6 B (5.5 + 0.8) | 5.7 B (5.5 + 0.2) |
-  | device peak, steady | 16.7 B a link (the rings at the volley's height; 2026-11-29: the overflow log per group, headroom 1.5x) | 12.6 B | 11.7 B |
+  | device held, steady (topologies + rings) | 9.7 B a link (8.6 + 1.0; 2026-11-29), 38 KB a node | 6.6 B (5.5 + 0.8) | 5.7 B (5.5 + 0.2) |
+  | device peak, steady | 14.7 B a link (the rings at the volley's height; 2026-11-29: the overflow log per group, headroom 1.5x, a segment's bucket a byte) | 12.6 B | 11.7 B |
   | host, steady | 19 B a link, 73 KB a node | 53 B, 52 KB | 23 B, 112 KB |
 
   To cut: the host keeps ~20 B a link through the simulation (the canonical topologies, once on the device); PD14's

@@ -33,8 +33,8 @@ all, ~8 ms; 29 resizes ~15 ms). No recapture (a ring's kernels reach it through 
 ring's resize itself (allocation and copy, up to 725 MiB) takes 0.4-1.7 ms. What's left to cut is small: the
 resizes (fewer, larger growths), the other ~40 ms of resizes outside the recovery.
 
-- **[S] Ring memory, what's left**: PD14's device peak is 16.7 B a link against ~11.7 held (2026-11-29; 21.2
-  with a log per cell and grow_to 2.0) -- the rings at the volley's height, the arenas at 1.5x their need, the logs
+- **[S] Ring memory, what's left**: PD14's device peak is 14.7 B a link against ~9.7 held (2026-11-29, a
+  segment's bucket a byte; 21.2 with a log per cell and grow_to 2.0) -- the rings at the volley's height, the arenas at 1.5x their need, the logs
   per group. Done: the log per group (~6x less than per cell at the need), the headroom 1.25 / 1.5 (grow_at /
   grow_to: 18.6 -> 16.7 at the same speed; 1.1 / 1.25 no lower). Measured and kept: the reserve
   (`ring.RESERVE` = 2 blocks a slot's run) -- at 1, the rings held 289 -> 206 MiB (0.3 B a link) but quiet rounds
