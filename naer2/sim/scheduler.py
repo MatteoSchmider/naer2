@@ -97,7 +97,9 @@ class PopSchedule:
           - a clock (explicit timestep, or a source's derived one): its horizon (last run + timestep)
           - update() dynamics, no timestep: as soon as its input bound is past its horizon, i.e. it can
             integrate further
-          - event-driven: its earliest pending arrival, once the input bound has reached it"""
+          - event-driven: its earliest pending arrival, once the input bound has reached it -- or now, where
+            it was due while the bound held it back (a slot-end run of a source with coarse slots: its spikes
+            reach back to the slot's start, so its consumers wait for that run, past their own due times)"""
         if self.last_update == -math.inf:
             return 0.0
         if self.clock is not None:
@@ -108,7 +110,7 @@ class PopSchedule:
             return math.inf
         arrival = self.run_times[0] if self.run_times else math.inf  # (sorted)
         if arrival <= self.bound or same_time(arrival, self.bound):
-            return arrival
+            return max(arrival, t_now)
         return math.inf
 
     def note_run_time(self, r: float, floor: float) -> None:
@@ -185,11 +187,14 @@ class Scheduler:
             self.intake(states, planning=planning)
 
     @staticmethod
-    def history_depth(pops: list, resolution: float, wanted: int | None = None) -> int:
+    def history_depth(pops: list, wanted: int | None = None) -> int:
         """The emission histories' depth K: a source's history must keep every run a clocked consumer hasn't
         read yet -- the most runs it makes between two of its reads, + 2 (naer2/history.py). From the
-        timesteps: 2 + ceil(consumer timestep / source timestep), an unset one taken as the network's
-        resolution (the finest a population runs at); at least `wanted` (Network.history_depth), else 3 (every
+        timesteps: 2 + ceil(consumer's longest read interval / source's run interval) -- a clocked
+        population's timestep; an update() consumer's longest window (Population._max_window: it reads at
+        every run), a source without a clock its slot width (the finest clock reaching it,
+        Population._slot_width_from); an event-driven consumer left out (its intake runs keep it up,
+        Scheduler.take); at least `wanted` (Network.history_depth), else 3 (every
         population running every round) -- EVENT_DRIVEN_DEPTH with an event-driven consumer anywhere (it reads
         whenever an arrival is due, no cadence to derive from: where it would fall behind it gets intake
         runs, Scheduler.take). One K for the whole network (a consumer's sources must share theirs); a
@@ -200,8 +205,15 @@ class Scheduler:
         if depth < 3:
             raise ValueError(f"a history depth of {depth}: an emission history needs at least 3 run slots")
         for pop in pops:
+            if pop._event_driven:
+                continue
+            reads = pop._own_timestep()
+            if reads is None:
+                reads = pop._max_window()
+                reads = reads if math.isfinite(reads) else pop._slot_width()
             for conn in pop.incoming:
-                reads, runs = pop._own_timestep() or resolution, conn._source._own_timestep() or resolution
+                src = conn._source
+                runs = src._own_timestep() or src._slot_width()
                 depth = max(depth, 2 + math.ceil(reads / runs - 1e-9))
         return depth
 

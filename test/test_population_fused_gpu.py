@@ -30,7 +30,7 @@ def _pair(n_src=300, n_dst=500, seed=0):
     conn = src >> PD14_connection(0.1) >> dst
     conn.weight = torch.rand(conn.shape)
     conn.delay = 0.2
-    dst.delay_resolution = 0.1
+    dst.resolution = 0.1
     dst.count_received = True
     return src, dst, conn
 
@@ -216,7 +216,7 @@ def test_pairs_past_256_links_take_two_byte_offsets():
     conn.weight = torch.rand(conn.shape)
     delay = 0.25 + 0.1 * torch.randint(0, 4, conn.shape, generator=torch.Generator().manual_seed(12)).float()
     conn.delay = delay
-    dst.delay_resolution = 0.1
+    dst.resolution = 0.1
     dst.count_received = True
     burst = torch.rand(300, generator=torch.Generator().manual_seed(13)) < 0.1
     for r in range(8):

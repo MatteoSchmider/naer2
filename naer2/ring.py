@@ -56,6 +56,8 @@ RESERVE = 2
 # holds at most MAX_BLOCKS blocks and 2**CNT_BITS - 1 records
 CNT_BITS = 20
 MAX_BLOCKS = 2047
+# a ring's slots at most: a log entry's tag holds its slot above its position's 20 bits, in 31 (fused.py _link_record)
+MAX_SLOTS = 2047
 
 
 def default_log_cap(block: int, n_blocks: int, n_slots: int) -> int:

@@ -1,5 +1,6 @@
 import itertools
 import math
+import warnings
 
 import torch
 
@@ -18,7 +19,7 @@ class Population:
         shape,
         group_size: int = 32,
         timestep: float | None = None,
-        delay_resolution: float | None = None,
+        resolution: float | None = None,
     ):
         # TODO: actually verify that shape is integer or one of our allowed Regions with the Region constructor call
         self.shape: Region = Region(shape)
@@ -34,9 +35,11 @@ class Population:
         # ones (_own_timestep).
         self.timestep = timestep
 
-        # The ring's slot width; None (default): the finest resolution of the
-        # incoming connections (see _slot_width).
-        self.delay_resolution = delay_resolution
+        # The ring's slot width -- the time resolution its incoming per-link
+        # delays are quantized at, every link of a slot received at one time
+        # (D-1); None (default): the network's (Network.resolution), else
+        # derived from the clocks (_slot_width).
+        self.resolution = resolution
 
         # Check that instance's type was decorated and registered
         if instance.__class__ not in node_types.keys():
@@ -308,8 +311,8 @@ class Population:
         self._runtime.seed = self.seed
 
     def _resolution(self, conn) -> float:
-        """A connection's delay quantization: its own, else the network's."""
-        return conn.resolution if conn.resolution is not None else self.network.resolution
+        """A connection's delay quantization: its consumer's slot width (its delay buckets, its ring's slots)."""
+        return self._slot_width()
 
     def _homogeneous_delay(self, conn) -> float | None:
         """A connection's delay where it has one value for every link (a number, or a tensor of one value), read
@@ -342,12 +345,75 @@ class Population:
         return bool(self.incoming) and all(self._homogeneous_delay(c) is not None for c in self.incoming)
 
     def _slot_width(self) -> float:
-        """The ring's slot width: the finest resolution its incoming
-        connections require (TODO.md, D-12; population.delay_resolution
-        overrides); without incoming connections the network's."""
-        if self.delay_resolution is not None:
-            return float(self.delay_resolution)
-        return min((self._resolution(c) for c in self.incoming), default=self.network.resolution)
+        """The ring's slot width (see _slot_width_from)."""
+        return self._slot_width_from()[0]
+
+    def _slot_width_from(self) -> tuple[float, str]:
+        """(The ring's slot width, where it comes from): the population's resolution, else the network's
+        ("set"); else the finest clock (_own_timestep: an explicit timestep, "timestep", or a derived one --
+        a source's smallest outgoing delay -- "derived clock") of the population itself, else of its sources,
+        else anywhere in the network; with no clock at all, from the delays ("delays": _delay_width). Only a
+        slotted consumer's delays and arrival times depend on it (a queue's arrivals are exact): where it is
+        derived from anything but an explicit timestep, connecting warns (_check_resolution). Cached (the
+        scheduler asks every round)."""
+        net = self.network
+        key = (self.resolution, net.resolution, len(net.populations), len(net.connections), len(self.incoming))
+        hit = getattr(self, "_width_cache", None)
+        if hit is not None and hit[0] == key:
+            return hit[1]
+        if self.resolution is not None:
+            out = float(self.resolution), "set"
+        elif net.resolution is not None:
+            out = float(net.resolution), "set"
+        else:
+            out = None
+            for group in ([self], [c._source for c in self.incoming], list(net.populations)):
+                clocks = [(c, p.timestep is None) for p in group if (c := p._own_timestep()) is not None]
+                if clocks:  # (the finest; an explicit one first at a tie)
+                    c, derived = min(clocks)
+                    out = float(c), "derived clock" if derived else "timestep"
+                    break
+            if out is None:
+                out = self._delay_width(), "delays"
+        self._width_cache = (key, out)
+        return out
+
+    def _delay_width(self) -> float:
+        """(No clock anywhere) The smallest gap between the distinct delays of the incoming connections, 0
+        among them (to 10 ns: float32 delays' last digits): every distinct delay its own bucket -- delays on a grid exact, as fine
+        as the data asks (continuous ones: too fine for the ring, _check_resolution raises). Without incoming
+        delays, the network's (its connections'); without any, 1 ms."""
+        conns = list(self.incoming) or [c for p in self.network.populations for c in p.incoming]
+        values = [torch.zeros(1, dtype=torch.float64)]
+        for c in conns:
+            d = getattr(c.fabric, "delay", None)
+            if d is not None:
+                values.append(torch.as_tensor(d, dtype=torch.float64).reshape(-1).cpu())
+        u = torch.unique(torch.round(torch.cat(values) * 1e5)) / 1e5
+        gaps = u.diff()
+        gaps = gaps[gaps > 0]
+        return float(gaps.min()) if len(gaps) else 1.0
+
+    def _check_resolution(self, n_slots: int) -> None:
+        """(Connecting a slotted consumer: per-link delays) Its slot width not from an explicit timestep or
+        resolution: a warning -- a derived clock may be coarse, delays may be fine (slow); a ring of more
+        slots than it can have (ring.MAX_SLOTS): an error. Either way: set Network.resolution or the
+        population's resolution."""
+        from .ring import MAX_SLOTS
+
+        w, source = self._slot_width_from()
+        name = type(self.instance).__name__
+        advice = "set Network.resolution, or this population's resolution"
+        if n_slots > MAX_SLOTS:
+            raise ValueError(f"{name}: its per-link delays at a {w:g} ms resolution (from {source}) need {n_slots} "
+                             f"ring slots, more than {MAX_SLOTS}: {advice}, coarser")
+        if source == "derived clock":
+            warnings.warn(f"{name}: its per-link delays quantized at {w:g} ms, a derived clock's (a source's "
+                          f"smallest outgoing delay) -- no explicit timestep or resolution anywhere; for a finer "
+                          f"one, {advice}", RuntimeWarning, stacklevel=3)
+        elif source == "delays":
+            warnings.warn(f"{name}: no clock anywhere -- its per-link delays at {w:g} ms, their smallest gap "
+                          f"(every distinct delay exact; maybe slow): {advice}", RuntimeWarning, stacklevel=3)
 
     def _ring_arena(self, topologies, n_slots: int) -> tuple[int, int]:
         """(block, blocks per group) of the ring's arenas (see __init__)."""
@@ -370,6 +436,10 @@ class Population:
         if self._connected:
             return
         kernel, w = self._runtime.kernel, self._slot_width()
+        if self.incoming and not self._queues():  # (a slotted consumer -- before the topologies' delay buckets: a
+            # too-fine width fails there otherwise)
+            longest = max((self._max_delay(c) for c in self.incoming), default=0.0)
+            self._check_resolution(math.ceil(longest / w) + math.ceil(self._ring_window() / w - 1e-9) + 3)
         sources, topologies = [], []
         for conn in self.incoming:
             conn._source._create_runtime(device)

@@ -103,3 +103,16 @@ def test_brunel_A_asynchronous_irregular():
         # every neuron's inputs in time order (D-1) -- ~67 a ms each (C_E 38 Hz + C_I 38 Hz + C_ext 20 Hz)
         assert int(pops[name].back.sum()) == 0
         assert float(pops[name].inputs.sum()) / n / t > 40.0
+
+
+def test_brunel_connects_without_a_resolution_warning():
+    """No timestep and no resolution anywhere: the Poisson source's derived clock (its smallest outgoing delay,
+    1.5 ms) sets the rings' slot widths -- every connection one delay, so the consumers are queues (exact
+    arrivals): nothing warns (Population._check_resolution)."""
+    torch.manual_seed(0)
+    network, pops = build(2000)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        network.step(1.5)
+    assert all(p.runtime.queues for p in pops.values() if p.incoming)
+    assert pops["E"]._slot_width_from() == (pytest.approx(1.5), "derived clock")

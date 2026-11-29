@@ -466,7 +466,7 @@ def test_receive_time_per_link_delays_is_the_slot_s(slot_time):
     ([1.2, 1.3) at a 0.1 slot width): its time 1.25, or 1.3."""
     src, dst = PD14_neuron(K_cortical=2000) * 200, _arrival_recorder() * 300
     conn = src >> PD14_connection(0.1) >> dst
-    dst.delay_resolution = 0.1
+    dst.resolution = 0.1
     if slot_time != "center":
         dst.slot_time = slot_time
     fires = _fires(200, 9)
@@ -536,7 +536,7 @@ def test_receive_times_never_step_back(mode):
     dst = _order_checker() * 300
     ca, cb = a >> PD14_connection(0.1) >> dst, b >> PD14_connection(0.1) >> dst
     if mode == "per_link":
-        dst.delay_resolution = 0.1
+        dst.resolution = 0.1
         delay = lambda c: _per_link_delays(c, 0.1, 0.4, len(c._source.shape))
     else:
         delay = 0.15

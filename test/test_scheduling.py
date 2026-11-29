@@ -147,7 +147,9 @@ def _every_kind(pops=None):
     p["C"] >> all_to_all >> p["Z"]
     (p["E1"] >> all_to_all >> p["E2"]).fabric.delay = 0.3
     (p["E2"] >> all_to_all >> p["E1"]).fabric.delay = 0.3
-    return pops, p["A"].network + p["B"].network + p["E1"].network
+    net = p["A"].network + p["B"].network + p["E1"].network
+    net.resolution = 0.1  # (the schedules below at 0.1 ms slots; derived widths: test_derived_widths_plan_as_they_step)
+    return pops, net
 
 
 def test_a_plan_is_step_s_runs_ahead_of_time(stand_ins):
@@ -176,6 +178,24 @@ def test_a_plan_is_step_s_runs_ahead_of_time(stand_ins):
     for start, pop, end in stand_ins:
         got.setdefault(round(start, 6), []).append(f"{names[pop]}->{round(end, 6)}")
     assert {t: sorted(r) for t, r in got.items()} == EXPECTED
+
+
+def test_derived_widths_plan_as_they_step(stand_ins):
+    """The same network with its slot widths derived (Network.resolution None: each population's from the
+    clocks -- 0.2 / 0.3 ms here, a queue's and a slotted ring's): a consumer due while a coarse-slotted source's
+    slot-end run held its input bound back runs as soon as the bound allows (PopSchedule.next_run_time), not
+    in the past -- and step() makes only runs plan() planned."""
+    pops, network = _every_kind()
+    network.resolution = None
+    assert pops["D"]._slot_width_from() == (0.3, "timestep") and pops["Z"]._slot_width_from() == (0.2, "timestep")
+    names = {pop: name for name, pop in pops.items()}
+    planned = {}
+    for launch in network.plan(max_launches=1000, until=1.3 + 1e-9):
+        for pop, start, end, gated in launch:
+            planned.setdefault(names[pop], set()).add(round(start, 6))
+    network.step(1.3)
+    for start, pop, end in stand_ins:
+        assert round(start, 6) in planned[names[pop]], (names[pop], start)
 
 
 def test_a_source_run_without_spikes_schedules_nothing(monkeypatch):

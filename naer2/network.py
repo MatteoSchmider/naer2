@@ -24,10 +24,11 @@ class Network:
         self.populations: Set[Population] = {population}
         self.connections: Set[Connection] = set()
         self.t: float = 0.0
-        # Default delay quantization of connections without their own
-        # resolution (Connection.resolution); a population's ring slot width
-        # is the finest among its incoming connections' (TODO.md, D-12).
-        self.resolution: float = 0.1
+        # The time resolution of every population's ring (its slots: per-link
+        # delays quantized at it, a slot's links received at one time, D-1); a
+        # population's own resolution overrides it. None (default): derived
+        # from the clocks, else the delays (Population._slot_width_from).
+        self.resolution: float | None = None
         # The round counter: every population run in one round gets its id
         # (a run reads its sources' runs of earlier rounds only).
         self.round_id: int = 0
@@ -117,7 +118,7 @@ class Network:
         pops = list(self.populations)
         states = self.scheduler.prepare(pops)
         if not self._planned:
-            depth = self.scheduler.history_depth(pops, self.resolution, self.history_depth)
+            depth = self.scheduler.history_depth(pops, self.history_depth)
             for pop in pops:
                 pop._derived_depth = depth
             self._planned = True
