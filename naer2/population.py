@@ -184,21 +184,22 @@ class Population:
         return W[self]
 
     def _ring_window(self) -> float:
-        """The window the ring covers ahead of a run's start: its own clock (else the slot width), and every
-        source's run's (an intake can take in a whole run, its spikes spanning its window): a clocked source's
-        clock (exact), an event-driven one's longest window (_max_window). LIMITATION: an update() source
-        without a clock (bounded by its inputs, e.g. PD14's neurons) counts as one slot width -- in lockstep
-        with a clock its runs are (the fixed point's bound would be loose there: 2-3x PD14's 0.1)."""
+        """The window the ring covers ahead of a run's start: the population's own longest run window, and every
+        source's (an intake can take in a whole run, its spikes spanning its window) -- a clock where there is
+        one (exact), else the longest window a run can have (_max_window: a fixed-point bound, loose for update()
+        populations in lockstep with a clock -- PD14's neurons: 0.2-0.3 ms against their real 0.1 -- a slot
+        or two more), else (no clocked path bounds it) the slot width (an arrival past the ring then: far
+        future, check() raises)."""
         w = self._slot_width()
-        own = self._own_timestep()
-        windows = [own if own is not None else w]
-        for c in self.incoming:
-            src = c._source
-            if src._own_timestep() is not None:
-                windows.append(src._own_timestep())
-            elif src._event_driven and math.isfinite(src._max_window()):
-                windows.append(src._max_window())
-        return max(windows)
+
+        def window(p):
+            c = p._own_timestep()
+            if c is not None:
+                return c
+            m = p._max_window()
+            return m if math.isfinite(m) else w
+
+        return max([window(self)] + [window(c._source) for c in self.incoming])
 
     @property
     def last_update(self) -> float:

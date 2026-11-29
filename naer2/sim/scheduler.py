@@ -278,13 +278,20 @@ class Scheduler:
                 continue
             ran.add(i)
             runs.append(Scheduler._run(s, t, int(s.event_driven)))
-        for i, s in enumerate(states):
-            if not (s.event_driven and s.ins) or s.last_update == -math.inf:
-                continue
-            if i not in ran and any(j in ran and states[j].run_id - s.pulled.get(conn, 0) >= states[j].depth - 1
-                                    for conn, j, _ in s.ins):
-                ran.add(i)
-                runs.append(Scheduler._run(s, t, 1 if planning else 2))
+        # (to a fixed point: an intake run of a source -- an event-driven population behind its own sources --
+        # is one more run its consumers must keep up with, whatever the states' order)
+        consumers = [(i, s) for i, s in enumerate(states)
+                     if s.event_driven and s.ins and s.last_update != -math.inf]
+        added = True
+        while added:
+            added = False
+            for i, s in consumers:
+                if i not in ran and any(j in ran and states[j].run_id - s.pulled.get(conn, 0) >= states[j].depth - 1
+                                        for conn, j, _ in s.ins):
+                    ran.add(i)
+                    runs.append(Scheduler._run(s, t, 1 if planning else 2))
+                    added = True
+        for i, s in consumers:
             if i in ran:
                 for conn, j, _ in s.ins:
                     s.pulled[conn] = before[j]

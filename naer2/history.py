@@ -90,7 +90,10 @@ class EmissionHistory:
             self.R = -(-cap // self.G) if cap else min(group_size, max(n_neurons, 1))
             if self.R > 4 * group_size:  # (fused.py _sort_region: a region's order through LDS)
                 raise ValueError(f"a history region holds at most 4 x the group size ({4 * group_size}) spikes a "
-                                 f"run, not {self.R} (history_cap {cap} over {self.G} programs)")
+                                 f"run, not {self.R} (history_cap {cap} over {self.G} programs): a producer emitting "
+                                 f"at precise times sorts its region in shared memory (fused.py _sort_region) -- "
+                                 f"history_cap at most {4 * group_size * self.G}, 4 a neuron; larger regions not "
+                                 f"yet (TODO.md)")
         self.cap = self.G * self.R
         K, G, c = self.K, self.G, self.cap
         o_cnt, o_node = HDR_WORDS * K, HDR_WORDS * K + K * G

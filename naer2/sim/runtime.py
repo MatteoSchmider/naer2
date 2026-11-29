@@ -354,8 +354,14 @@ class PopulationRuntime:
             raise RuntimeError("a consumer fell behind a source's emission history: a run was overwritten "
                                "before it was read (raise the history depth K)")
         if int(self.history.overflow[0]):  # (D-3: a neuron can fire more than once a run, inside delivery)
-            raise RuntimeError(f"a run emitted more than its history's {self.history.cap} spikes: the rest were "
-                               f"lost (raise Population.history_cap; TODO.md, D-3)")
+            h = self.history
+            limit = (f"; a producer emitting at precise times (its history in regions, sorted in shared memory) "
+                     f"holds at most {4 * self.group_size * h.G} -- 4 a neuron -- larger regions not yet (TODO.md)"
+                     if h.regions else "")
+            raise RuntimeError(f"a run emitted more than its history's {h.cap} spikes ({h.cap / max(self.n, 1):.3g} "
+                               f"a neuron): the rest were lost. A neuron can fire more than once a run -- inside "
+                               f"delivery (D-3), or over an event-driven run's long window (up to its input bound). "
+                               f"Set the population's history_cap: the spikes one run can emit{limit}")
 
     # ---- inspection
 
