@@ -33,31 +33,6 @@ all, ~8 ms; 29 resizes ~15 ms). No recapture (a ring's kernels reach it through 
 ring's resize itself (allocation and copy, up to 725 MiB) takes 0.4-1.7 ms. What's left to cut is small: the
 resizes (fewer, larger growths), the other ~40 ms of resizes outside the recovery.
 
-- **[S] Ring memory, what's left**: PD14's device peak is 13.2 B a link against ~8.0 held (2026-11-29, a
-  segment's bucket and link offset a byte each; 21.2 with a log per cell and grow_to 2.0) -- the rings at the
-  volley's height, the arenas at 1.5x their need, the logs per group. Done: the log per group (~6x less than per cell at the need), the headroom 1.25 / 1.5 (grow_at /
-  grow_to: 18.6 -> 16.7 at the same speed; 1.1 / 1.25 no lower). Measured and kept: the reserve
-  (`ring.RESERVE` = 2 blocks a slot's run) -- at 1, the rings held 289 -> 206 MiB (0.3 B a link) but quiet rounds
-  +2.3 us GPU (18.4 -> 20.7: PD14's quiet slots end with 220-360 records, past one block, every run a block off the
-  stack); a reserve per population (a population whose quiet slots fit one block) the only way left, small.
-  Segmented arena growth dropped (a growth's two arenas: ~0.5 B a link of the peak). (The 2047-block limit: a
-  known limitation now, below.) (Seen while measuring
-  the log: a captured PD14 round at 21.4 against 19.5 us GPU in some processes, the same code and its kernels'
-  phases unchanged -- with the rings' sizes frozen, never; more often when the rings had resized more: a layout
-  effect, not understood.)
-- **[S] The history depth K, tuned**: an event-driven consumer that would fall behind its source's history gets
-  intake runs (`Scheduler.take`; 2026-11-29: every run pulls, a gated one skipping only its delivery), so K is a
-  free choice (`Network.history_depth`; default 8 with an event-driven consumer, the clocked cadences' need
-  below it): low, more intake runs; high, fewer, every pull dearer (it reads K slot headers a connection).
-  Measured (`tools/history_depth.py`, the 4090, 2026-11-29: 4 Poisson sources at 2-8 Hz, 20M links, into an
-  event-driven consumer that only takes in): the replays' GPU time 29.5 us a round at K = 3 (an intake every
-  round), 22.8-26.0 for K = 4 to 32 (flat within the noise), the histories' memory linear in K (0.5 -> 4.9 MiB):
-  the default 8 stays. K = 2 (one slot less; every pull reading 2 headers a connection, not KP = 4) would need
-  a run to clear its own slot race-free -- intake every round, as K = 3: not pursued. Captures: an intake every
-  K - 2 rounds gives a window of 100 rounds up to (K - 2) / gcd(100, K - 2) shapes, each captured once. Also: a source's empty runs needn't
-  be read -- the consumer's overrun check counts any gap in run ids; with each run's header naming its source's
-  previous run with spikes, a gap of empty runs could pass and the host (which reads every run's summary when
-  stepping) skip their intake runs.
 - **[L] Brunel's speed**: latency-bound (as naer1 was) -- its kernels' chain of dependent steps (the pull's loads,
   the merge's and the batch walk's barriers), not the links moved. To cut with prefetching and latency hiding:
   the next block's / batch's records and links loaded while the current one is walked, fewer barriers per batch,
@@ -112,6 +87,9 @@ resizes (fewer, larger growths), the other ~40 ms of resizes outside the recover
 
 ## 4. Later -- reproducibility, tuning, comparison (PLAN.md, phase 4)
 
+- **[S] Empty source runs needn't be read**: the consumer's overrun check counts any gap in run ids; a run's
+  header naming its source's previous run with spikes would let a gap of empty runs pass, and spare the intake
+  runs for them (`Scheduler.take`) -- a detail, for event-driven networks with mostly silent sources.
 - **[M] Reproducible order**: PD14's uniform producers keep one flat, atomically placed history list and its pull
   claims through LDS atomics, so a cell's order -- its targets' summation order -- varies between runs
   (per-program regions cost 1.6 us a round on the 4090: a cheaper way, separately); the queue pull's merge path
@@ -135,6 +113,9 @@ resizes (fewer, larger growths), the other ~40 ms of resizes outside the recover
 
 ## Known limitations (not open work)
 
+- Benchmarks on the 4090 vary between processes: the same code runs a captured round up to ~10% slower in some
+  processes than in others (PD14: 21.4 against 19.5 us GPU; Brunel likewise), its kernels' phases unchanged --
+  compare in alternating runs of both trees, several each, never one pair.
 - A slot's run in one group holds at most 2047 blocks (`ring.MAX_BLOCKS`: the pull's claim counter packs a
   slot's records and blocks held into one shared-memory word, both from one atomic) -- ~524k records at 256-record
   blocks, ~2k links a target neuron into one slot in one run; past it the runtime raises (`Population.ring_block`:
