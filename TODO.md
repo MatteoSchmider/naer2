@@ -26,13 +26,6 @@ Open points by priority. Sizes: **S** hours, **M** a day or two, **L** a project
 
 ## 2. Next -- the ring project and scheduling (PLAN.md, phase 2)
 
-What PD14's thalamic volley costs now (1000 ms, captured windows of 100 rounds, the 4090, 2026-11-28): 35-37 us
-a round overall against ~27 in quiet activity -- the resizes ~0.08 s, about half of it one recovery, ~47 ms (5
-passes: the reruns' GPU work ~20 ms, round by round as the window ran them -- one fused launch a round, 119 in
-all, ~8 ms; 29 resizes ~15 ms). No recapture (a ring's kernels reach it through its header, `Ring.header`). A
-ring's resize itself (allocation and copy, up to 725 MiB) takes 0.4-1.7 ms. What's left to cut is small: the
-resizes (fewer, larger growths), the other ~40 ms of resizes outside the recovery.
-
 - **[L] Brunel's speed**: latency-bound (as naer1 was) -- its kernels' chain of dependent steps (the pull's loads,
   the merge's and the batch walk's barriers), not the links moved. To cut with prefetching and latency hiding:
   the next block's / batch's records and links loaded while the current one is walked, fewer barriers per batch,

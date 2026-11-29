@@ -19,6 +19,7 @@ _max_delay, _slot_width).
 
 from __future__ import annotations
 
+import bisect
 import dataclasses
 import math
 
@@ -41,7 +42,7 @@ class PopSchedule:
     horizon: no spike of this population before it is still unknown (clocked / update() populations: where
       their last run computed to; event-driven ones: derived every round from their inputs).
     bound: no input arrival before it is still unknown.
-    run_times: pending run times of an event-driven population -- intake appends a source run's earliest
+    run_times: pending run times of an event-driven population, sorted -- intake adds a source run's earliest
       emission + the connection's minimum delay; later per-link arrivals come from its ring after each run
       (arrived).
     floors: a run time's earliest spike where it is earlier (a slot-end run: its slot's records arrive, and
@@ -105,16 +106,19 @@ class PopSchedule:
             if self.bound > self.horizon and not same_time(self.bound, self.horizon):
                 return max(self.horizon, t_now)
             return math.inf
-        arrival = min(self.run_times, default=math.inf)
+        arrival = self.run_times[0] if self.run_times else math.inf  # (sorted)
         if arrival <= self.bound or same_time(arrival, self.bound):
             return arrival
         return math.inf
 
     def note_run_time(self, r: float, floor: float) -> None:
         """A pending run time (one already there within rounding: that one), its earliest spike floor."""
-        q = next((q for q in self.run_times if same_time(r, q)), None)
+        rt = self.run_times  # (sorted: a time within rounding of r is a neighbour of its place -- planning notes
+        # every slot an arrival could land in, mostly times already pending: no scan of them all)
+        i = bisect.bisect_left(rt, r)
+        q = rt[i] if i < len(rt) and same_time(rt[i], r) else rt[i - 1] if i and same_time(rt[i - 1], r) else None
         if q is None:
-            self.run_times.append(q := r)
+            rt.insert(i, q := r)
         if floor < self.floors.get(q, q):
             self.floors[q] = floor
 
@@ -283,9 +287,14 @@ class Scheduler:
         s.window = (t, end)
         if not s.event_driven:
             s.horizon = end
-        s.run_times = [r for r in s.run_times if r > end and not same_time(r, end)]
-        if s.floors:
-            s.floors = {r: f for r, f in s.floors.items() if r in s.run_times}
+        i = bisect.bisect_right(s.run_times, end)  # (sorted: the ones past the window's end, within rounding)
+        while i < len(s.run_times) and same_time(s.run_times[i], end):
+            i += 1
+        if i:
+            del s.run_times[:i]
+            if s.floors:
+                first = s.run_times[0] if s.run_times else math.inf
+                s.floors = {r: f for r, f in s.floors.items() if r >= first}
         return s.pop, t, end, gated
 
     @staticmethod
@@ -321,7 +330,7 @@ class Scheduler:
                     continue
                 n, earliest = src.pop._emission_summary()  # a host sync (TODO.md, D-13)
                 if n:
-                    s.run_times.append(earliest + min_delay)
+                    bisect.insort(s.run_times, earliest + min_delay)
         # (the spikes themselves: the fused kernel's pull takes them in at the consumer's next run, straight
         # from the sources' histories)
 
