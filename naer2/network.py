@@ -34,6 +34,11 @@ class Network:
         # When each population runs, and how far (naer2/sim/scheduler.py)
         self.scheduler = Scheduler()
         self._planned = False
+        # The emission histories' depth K (naer2/history.py): None, derived (Scheduler.history_depth); set before
+        # the first step. Never below what the clocked consumers' cadences need; an event-driven consumer that
+        # falls behind gets intake runs instead (Scheduler.take) -- low K: more of them, high: fewer, every pull
+        # dearer (it reads K slot headers a connection)
+        self.history_depth: int | None = None
         # Device every population's state lazily moves onto on its first
         # real kernel launch (Population._ensure_on_device).
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -112,10 +117,14 @@ class Network:
         pops = list(self.populations)
         states = self.scheduler.prepare(pops)
         if not self._planned:
-            depth = self.scheduler.history_depth(pops, self.resolution)
+            depth = self.scheduler.history_depth(pops, self.resolution, self.history_depth)
             for pop in pops:
                 pop._derived_depth = depth
             self._planned = True
+        for s in states:  # (what a source's history keeps -- its runtime's, once built: its consumers' intake runs
+            # follow it)
+            rt = s.pop._runtime
+            s.depth = rt.history.K if rt is not None else s.pop.history_depth or s.pop._derived_depth
         return states
 
     def plan(self, max_launches: int = 1000, until: float | None = None, commit: bool = False) -> list[list[tuple]]:

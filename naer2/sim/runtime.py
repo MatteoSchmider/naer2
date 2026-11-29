@@ -122,6 +122,7 @@ class PopulationRuntime:
         self._chk, self._chk_key = None, None
         self.trace = None
         self.overrun = torch.zeros(1, device=self.device, dtype=torch.int32)
+        self.ring_pos_on_device = False  # (the last run an intake run: its delivery position the device's)
         self._launchers = {}
         self.recovery = recovery(self.device)
         self.ledger = Ledger(self, self.n_groups, self.device)
@@ -174,12 +175,18 @@ class PopulationRuntime:
         never more lanes than the group has neurons (see _warps)."""
         self.start(self.direct_params(t_start, t_end, deliver_until, round_id, num_warps), stream)
 
-    def direct_params(self, t_start, t_end, deliver_until=None, round_id=None, num_warps=None) -> RunParams:
+    def direct_params(self, t_start, t_end, deliver_until=None, round_id=None, num_warps=None,
+                      gated: int = 0) -> RunParams:
         """The next run's launch from the direct schedule (run()'s; a stepped round's, naer2/sim/executor.py):
         its entry written into its status slot's row of the ledger's pinned host schedule (the slot judged
-        free first), the run id and the ring's delivery position moved on."""
+        free first), the run id and the ring's delivery position moved on. gated 2: an intake run
+        (naer2/sim/scheduler.py: Scheduler.take) -- its kernel decides whether it delivers, so the delivery
+        position comes back from the device before it is used next (sync_ring_pos)."""
         num_warps = self._warps(num_warps)
         self.ledger.judge_pending(wait=False)
+        if self.ring_pos_on_device:
+            self.settle()
+            self.sync_ring_pos()
         self.ledger.free_slot()  # (the slot this run's kernel writes)
         self.run_id += 1
         k_lo, k_hi = self.ring.ring_pos, self.delivers_until(deliver_until if deliver_until is not None else t_end)
@@ -189,8 +196,9 @@ class PopulationRuntime:
             self.ring.first_pending = None  # (this run's pull adds records)
         slot = self.ledger.slot(self.run_id)
         write_entry(self.ledger.sched_np[slot], self.run_id, round_id if round_id is not None else self.run_id,
-                    k_lo, k_hi, t_start, t_end)
+                    k_lo, k_hi, t_start, t_end, gated)
         self.ring.ring_pos = max(k_lo, k_hi + 1)
+        self.ring_pos_on_device = gated != 0
         return RunParams(self.ledger.sched_host, slot, self.run_id, num_warps, self._state())
 
     def entry_params(self, sched: torch.Tensor, i: int, run_id: int, num_warps=None, status=None) -> RunParams:
@@ -309,9 +317,10 @@ class PopulationRuntime:
         return int(self.ev[(self.run_id + 1) % 2, 1]) if self.run_id else 0
 
     def sync_ring_pos(self) -> None:
-        """The ring's delivery position from the device (after planned gated runs: only their kernels know
-        which ran; a sync)."""
+        """The ring's delivery position from the device (after planned gated runs, a stepped intake run: only
+        their kernels know which ran; a sync)."""
         self.ring.ring_pos = int(self.ev[(self.run_id + 1) % 2, 0])
+        self.ring_pos_on_device = False
 
     def next_arrival(self) -> float:
         """A queue population (queues): its queues' next arrival after its last run -- every group's earliest head's

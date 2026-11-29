@@ -40,14 +40,24 @@ resizes (fewer, larger growths), the other ~40 ms of resizes outside the recover
   (`ring.RESERVE` = 2 blocks a slot's run) -- at 1, the rings held 289 -> 206 MiB (0.3 B a link) but quiet rounds
   +2.3 us GPU (18.4 -> 20.7: PD14's quiet slots end with 220-360 records, past one block, every run a block off the
   stack); a reserve per population (a population whose quiet slots fit one block) the only way left, small.
-  Segmented arena growth dropped (a growth's two arenas: ~0.5 B a link of the peak). Open: a run's 2047-block
-  limit (`ring.MAX_BLOCKS`, the packed claim counter's field: ~524k records a slot's run and group at 256-record
-  blocks; past it the runtime raises) -- a burst of ~2k links a target neuron in one slot. (Seen while measuring
+  Segmented arena growth dropped (a growth's two arenas: ~0.5 B a link of the peak). (The 2047-block limit: a
+  known limitation now, below.) (Seen while measuring
   the log: a captured PD14 round at 21.4 against 19.5 us GPU in some processes, the same code and its kernels'
   phases unchanged -- with the rings' sizes frozen, never; more often when the rings had resized more: a layout
   effect, not understood.)
-- **[M] A history that grows** when a consumer falls behind
-  (`test_network_step::test_gap_history_grows_with_a_slow_consumer`; today the overrun raises).
+- **[S] The history depth K, tuned**: an event-driven consumer that would fall behind its source's history gets
+  intake runs (`Scheduler.take`; 2026-11-29: every run pulls, a gated one skipping only its delivery), so K is a
+  free choice (`Network.history_depth`; default 8 with an event-driven consumer, the clocked cadences' need
+  below it): low, more intake runs; high, fewer, every pull dearer (it reads K slot headers a connection).
+  Measured (`tools/history_depth.py`, the 4090, 2026-11-29: 4 Poisson sources at 2-8 Hz, 20M links, into an
+  event-driven consumer that only takes in): the replays' GPU time 29.5 us a round at K = 3 (an intake every
+  round), 22.8-26.0 for K = 4 to 32 (flat within the noise), the histories' memory linear in K (0.5 -> 4.9 MiB):
+  the default 8 stays. K = 2 (one slot less; every pull reading 2 headers a connection, not KP = 4) would need
+  a run to clear its own slot race-free -- intake every round, as K = 3: not pursued. Captures: an intake every
+  K - 2 rounds gives a window of 100 rounds up to (K - 2) / gcd(100, K - 2) shapes, each captured once. Also: a source's empty runs needn't
+  be read -- the consumer's overrun check counts any gap in run ids; with each run's header naming its source's
+  previous run with spikes, a gap of empty runs could pass and the host (which reads every run's summary when
+  stepping) skip their intake runs.
 - **[L] Brunel's speed**: latency-bound (as naer1 was) -- its kernels' chain of dependent steps (the pull's loads,
   the merge's and the batch walk's barriers), not the links moved. To cut with prefetching and latency hiding:
   the next block's / batch's records and links loaded while the current one is walked, fewer barriers per batch,
@@ -125,6 +135,12 @@ resizes (fewer, larger growths), the other ~40 ms of resizes outside the recover
 
 ## Known limitations (not open work)
 
+- A slot's run in one group holds at most 2047 blocks (`ring.MAX_BLOCKS`: the pull's claim counter packs a
+  slot's records and blocks held into one shared-memory word, both from one atomic) -- ~524k records at 256-record
+  blocks, ~2k links a target neuron into one slot in one run; past it the runtime raises (`Population.ring_block`:
+  larger blocks). PD14's thalamic volley: at most ~2.9k records into a cell in a run, ~180x below. Lifting it: the
+  blocks held apart from the count (one more shared-memory read a tile in the pull) and the log tags' positions
+  past 2^20 (2026-11-29: kept).
 - Host readbacks of device state go through `PopulationRuntime.settle()` (a stopped run rerun first) -- anything
   reading a history or ring directly on the host must call it; a rerun reads the state tensors its launch read
   (the journal keeps them): replacing a state tensor between runs is safe (Population attrs do), writing into one

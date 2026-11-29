@@ -44,9 +44,10 @@ and slots, replacing the general pull: SPIKES.md.)
   round function for step() and plan(), plan() on a copy), `Executor` (one round dispatch for stepped rounds,
   planned and captured windows), `PopulationRuntime` (buffers, launching), `Ledger` (`RunParams`, status slots,
   judging), `RingSizer`, `Recovery`; `Network` a facade. PD14 and Brunel at the baseline's speed throughout.
-- **The ring project**: the 2047-block limit, a history that grows for a slow consumer. (Ring memory: the log per
-  group, the headroom 1.5x, 2026-11-29 -- the reserve measured and kept at 2; segmented arena growth dropped: a
-  growth's two arenas add ~0.5 B a link to PD14's peak.) (The `lost` path -- only a shrink below what's in use takes it --
+- **The ring project**: the history depth K tuned (a slow event-driven consumer gets intake runs instead of a
+  deeper history, 2026-11-29: K a network constant, `Network.history_depth`). (Ring memory: the log per group, the
+  headroom 1.5x, 2026-11-29 -- the reserve measured and kept at 2, the 2047-block limit a known limitation;
+  segmented arena growth dropped: a growth's two arenas add ~0.5 B a link to PD14's peak.) (The `lost` path -- only a shrink below what's in use takes it --
   tested and fixed for queues; a resize recaptures no window, 2026-11-28.)
 - **The step path's schedule entries** in device memory (if stepping still matters next to captured windows).
 - **Scheduling**: implicit scheduling (no 0.1 ms default), `n_slots` revisited -- against Brunel.

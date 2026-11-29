@@ -49,6 +49,11 @@ class PopSchedule:
       own.
     read_run: per incoming connection, the source run intake last read (a source read once per run, even when
       rounds repeat at the same time).
+    depth: this population's emission history's depth K (its runs stay readable for K - 2 further runs:
+      naer2/history.py).
+    pulled: per incoming connection (an event-driven consumer's), the source runs its kernel has taken in --
+      the source's run count before the round of its last run (every run pulls): Scheduler.take gives it an
+      intake run before the source's history clears one it hasn't.
     """
 
     pop: object
@@ -66,10 +71,12 @@ class PopSchedule:
     run_times: list = dataclasses.field(default_factory=list)
     floors: dict = dataclasses.field(default_factory=dict)
     read_run: dict = dataclasses.field(default_factory=dict)
+    depth: int = 3
+    pulled: dict = dataclasses.field(default_factory=dict)
 
     def copy(self) -> PopSchedule:
         return dataclasses.replace(self, run_times=list(self.run_times), floors=dict(self.floors),
-                                   read_run=dict(self.read_run))
+                                   read_run=dict(self.read_run), pulled=dict(self.pulled))
 
     def state(self) -> tuple:
         """What the rounds change, as plain values (naer2/periodic.py compares and shifts them)."""
@@ -167,25 +174,27 @@ class Scheduler:
             if t_next == math.inf or (planning and until is not None and t_next >= until - _EPS):
                 return
             t, n = t_next, n + 1
-            yield t, self.take(states, t)
+            yield t, self.take(states, t, planning=planning)
             # (after the round's join: reads on the current stream see every run)
             if not planning:
                 self.arrived(states, t)
             self.intake(states, planning=planning)
 
     @staticmethod
-    def history_depth(pops: list, resolution: float) -> int:
-        """The emission histories' depth K: a source's history must keep every run its slowest consumer
-        hasn't read yet -- the most runs it makes between two of that consumer's reads, + 2 (naer2/history.py).
-        From the timesteps: 2 + ceil(consumer timestep / source timestep), an unset one taken as the network's
-        resolution (the finest a population runs at); at least 3 (every population running every round) -- at
-        least EVENT_DRIVEN_DEPTH with an event-driven consumer anywhere (it reads whenever an arrival is due:
-        no cadence to derive from). One K for the whole network (a consumer's sources must share theirs); a
-        population's own history_depth overrides, an overrun still raises (check()). TODO: grow a history when
-        a consumer falls behind (test_network_step's gap test)."""
-        depth = 3
-        if any(pop._event_driven and pop.incoming for pop in pops):
+    def history_depth(pops: list, resolution: float, wanted: int | None = None) -> int:
+        """The emission histories' depth K: a source's history must keep every run a clocked consumer hasn't
+        read yet -- the most runs it makes between two of its reads, + 2 (naer2/history.py). From the
+        timesteps: 2 + ceil(consumer timestep / source timestep), an unset one taken as the network's
+        resolution (the finest a population runs at); at least `wanted` (Network.history_depth), else 3 (every
+        population running every round) -- EVENT_DRIVEN_DEPTH with an event-driven consumer anywhere (it reads
+        whenever an arrival is due, no cadence to derive from: where it would fall behind it gets intake
+        runs, Scheduler.take). One K for the whole network (a consumer's sources must share theirs); a
+        population's own history_depth overrides, an overrun still raises (check())."""
+        depth = wanted or 3
+        if wanted is None and any(pop._event_driven and pop.incoming for pop in pops):
             depth = EVENT_DRIVEN_DEPTH
+        if depth < 3:
+            raise ValueError(f"a history depth of {depth}: an emission history needs at least 3 run slots")
         for pop in pops:
             for conn in pop.incoming:
                 reads, runs = pop._own_timestep() or resolution, conn._source._own_timestep() or resolution
@@ -229,25 +238,55 @@ class Scheduler:
         return t_next
 
     @staticmethod
-    def take(states: list[PopSchedule], t: float) -> list[tuple]:
+    def take(states: list[PopSchedule], t: float, planning: bool = False) -> list[tuple]:
         """The round at time t: every population whose next run time it is takes its run -- its window ends at
         t + its clock, else at its input bound. Returns the runs, [(population, t_start, t_end, gated)] (gated:
-        event-driven -- a planned run its kernel skips when nothing is due)."""
-        runs = []
-        for s in states:
+        0 ungated; 1 an event-driven population's planned run, its kernel skips its delivery when nothing is
+        due -- a stepped run is launched ungated; 2 an intake run in a stepped round, launched gated --
+        INTAKE).
+
+        INTAKE: a source's run stays readable for K - 2 further runs of it (naer2/history.py: run m's slot is
+        cleared when run m + K - 1 starts), and an event-driven consumer reads it only when it runs -- every
+        run of it pulls, gated or not, skipped or not (fused_template.py). So where a source makes its run n
+        this round and a consumer it feeds, not running in it, last pulled before its run p + 1
+        (PopSchedule.pulled), n - p >= K - 1 (run p + 1 would be cleared next), the consumer gets an intake
+        run: a gated run at t to its input bound, as planning launches (it delivers whatever is due -- then
+        an ordinary run the host didn't know of -- else only takes in). It reads the source's runs of the
+        earlier rounds, every one up to n - 1 (run n's concurrent clearing well past them). K is the
+        network's (Network.history_depth): low, more intake runs; high, fewer, every pull dearer (it reads K
+        slot headers a connection)."""
+        before = [s.run_id for s in states]  # (the sources' runs a pull in this round can see)
+        runs, ran = [], set()
+        for i, s in enumerate(states):
             if not same_time(s.next_run_time(t), t):
                 continue
-            s.last_update = t
-            s.run_id += 1
-            end = t + s.clock if s.clock is not None else s.bound
-            s.window = (t, end)
-            if not s.event_driven:
-                s.horizon = end
-            s.run_times = [r for r in s.run_times if r > end and not same_time(r, end)]
-            if s.floors:
-                s.floors = {r: f for r, f in s.floors.items() if r in s.run_times}
-            runs.append((s.pop, t, end, s.event_driven))
+            ran.add(i)
+            runs.append(Scheduler._run(s, t, int(s.event_driven)))
+        for i, s in enumerate(states):
+            if not (s.event_driven and s.ins) or s.last_update == -math.inf:
+                continue
+            if i not in ran and any(j in ran and states[j].run_id - s.pulled.get(conn, 0) >= states[j].depth - 1
+                                    for conn, j, _ in s.ins):
+                ran.add(i)
+                runs.append(Scheduler._run(s, t, 1 if planning else 2))
+            if i in ran:
+                for conn, j, _ in s.ins:
+                    s.pulled[conn] = before[j]
         return runs
+
+    @staticmethod
+    def _run(s: PopSchedule, t: float, gated: int) -> tuple:
+        """Population s's run at t (take's): its state moved on, (population, t, its window's end, gated)."""
+        s.last_update = t
+        s.run_id += 1
+        end = t + s.clock if s.clock is not None else s.bound
+        s.window = (t, end)
+        if not s.event_driven:
+            s.horizon = end
+        s.run_times = [r for r in s.run_times if r > end and not same_time(r, end)]
+        if s.floors:
+            s.floors = {r: f for r, f in s.floors.items() if r in s.run_times}
+        return s.pop, t, end, gated
 
     @staticmethod
     def arrived(states: list[PopSchedule], t: float) -> None:

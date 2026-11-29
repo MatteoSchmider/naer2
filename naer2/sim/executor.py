@@ -109,9 +109,10 @@ class Executor:
         direct schedule (its runtime built and connected first), launched per population (the stepped path
         unfused: its first rounds compile every population's own kernel, not the fused one)."""
         launch = []
-        for pop, t_start, t_end, _ in runs:
+        for pop, t_start, t_end, gated in runs:
             rt = pop._prepared_runtime()
-            launch.append((rt, rt.direct_params(t_start, t_end, round_id=round_id)))
+            # (an intake run gated, so it may skip: Scheduler.take; every other stepped run ungated)
+            launch.append((rt, rt.direct_params(t_start, t_end, round_id=round_id, gated=2 if gated == 2 else 0)))
         self.launch_round(launch)
 
     def planned(self, launches: list, round0: int) -> int:

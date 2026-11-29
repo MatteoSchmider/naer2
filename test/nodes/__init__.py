@@ -1,4 +1,5 @@
 from .clock_source import clock_source
+from .clock_source_until import clock_source_until
 from .commanded import commanded, commanded_timed
 from .counter import counter
 from .delay_probe import delay_probe
@@ -11,6 +12,7 @@ from .relay import relay
 
 __all__ = [
     "clock_source",
+    "clock_source_until",
     "commanded",
     "commanded_timed",
     "counter",

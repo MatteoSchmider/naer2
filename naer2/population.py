@@ -228,6 +228,8 @@ class Population:
         if self._runtime is None:
             return None  # no kernel ran: nothing pending
         self._runtime.settle()  # (a stopped run rerun first)
+        if self._runtime.ring_pos_on_device:  # (an intake run: whether it delivered, its kernel knows)
+            self._runtime.sync_ring_pos()
         ring = self._runtime.ring
         if self._runtime.queues:
             nxt = self._runtime.next_arrival()

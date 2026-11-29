@@ -725,28 +725,13 @@ def _gate_skip(gated, plan, n_conns, ev, run_id, round_id, t_start, t_end, slot_
 
 
 @gluon.jit
-def _gate_carry(plan, n_conns, ev, pid, run_id, n_groups, MAX_CONNS: gl.constexpr, NUM_WARPS: gl.constexpr):
-    """A skipped gated run: what the next run reads carried over unchanged -- the last-read run ids (the
-    sources' runs stay unread) and the event state (this program's group's, and the delivery position)."""
-    LV: gl.constexpr = gl.BlockedLayout([1], [32], [NUM_WARPS], [0])
-    (_ha, _ta, _lt, _aa, _da, _hc, _ts, _tg, _tb, _tl, _dp, _dw, last_read) = _fused_plan(plan, n_conns)
-    ci = gl.arange(0, MAX_CONNS, layout=LV)
-    cv = ci < n_conns
-    p = run_id % 2
-    gl.store(last_read + (1 - p) * n_conns + ci, gl.load(last_read + p * n_conns + ci, mask=cv), mask=cv)
-    src = ev + p * (EV_HDR + n_groups)
-    dst = ev + (1 - p) * (EV_HDR + n_groups)
-    gl.store(dst, gl.load(src))
-    gl.store(dst + 1, gl.load(src + 1))
-    gl.store(dst + EV_HDR + pid, gl.load(src + EV_HDR + pid))
-
-
-@gluon.jit
 def _ev_close(ev, ring, pid, run_id, k_lo, k_hi, n_groups, N_SLOTS: gl.constexpr, NSP: gl.constexpr,
-              NUM_WARPS: gl.constexpr, BLOCK: gl.constexpr, QUEUES: gl.constexpr = False, plan=0, n_conns=0):
-    """A run done: the event state for the next run -- the delivery position past this run's slots, and this
-    group's first slot still holding records (after delivery: later per-link arrivals of spikes taken in);
-    QUEUES: instead its next arrival, the earliest queue head's e + D_c (float bits; inf: none)."""
+              NUM_WARPS: gl.constexpr, BLOCK: gl.constexpr, QUEUES: gl.constexpr = False, plan=0, n_conns=0,
+              made=1):
+    """A run done: the event state for the next run -- the delivery position past this run's slots, the runs
+    made (+ made: a skipped gated run, 0), and this group's first slot still holding records (after delivery:
+    later per-link arrivals of spikes taken in); QUEUES: instead its next arrival, the earliest queue head's
+    e + D_c (float bits; inf: none)."""
     LV: gl.constexpr = gl.BlockedLayout([1], [32], [NUM_WARPS], [0])
     (rec_time, _ms, _ml, _mn, run_count, head_p, _fl, table, _sk, _tp, _nbk, _lo, _lr, _oc, _mc, nb,
      _sts) = _ring(ring, BLOCK)
@@ -768,7 +753,7 @@ def _ev_close(ev, ring, pid, run_id, k_lo, k_hi, n_groups, N_SLOTS: gl.constexpr
     src = ev + (run_id % 2) * (EV_HDR + n_groups)
     dst = ev + (1 - run_id % 2) * (EV_HDR + n_groups)
     gl.store(dst, rp)
-    gl.store(dst + 1, gl.load(src + 1) + 1)
+    gl.store(dst + 1, gl.load(src + 1) + made)
     gl.store(dst + EV_HDR + pid, first)
 
 

@@ -16,6 +16,8 @@ consumer's receive adds up its links' weights in `current`.
 import pytest
 import torch
 
+from naer2.sim.scheduler import Scheduler
+
 from test.networks.PD14.connection import PD14_connection
 from test.nodes import commanded
 
@@ -264,34 +266,61 @@ def test_every_run_of_a_round_carries_its_id(monkeypatch):
     assert ids[0] == 1 and ids == sorted(ids) and len(set(ids)) > 1
 
 
-# ------------------------------------------------------------ gaps (fail until closed)
-
-
-def test_gap_history_grows_with_a_slow_consumer():
-    """TODO.md (sizing): an event-driven consumer reads its source only
-    when an arrival is due -- here every 3 ms, while the source runs (and
-    spikes) every 0.1 ms, ~30 runs between reads. A history that grows when
-    a consumer falls behind keeps them all; today the derived depth (8 with
-    an event-driven consumer) overruns and check() raises."""
-    from test.nodes import clock_source
+def _slow_consumer(monkeypatch, per_link: bool, depth: int, mode: str):
+    """A source spiking on every neuron every 0.1 ms until 2 ms into an event-driven consumer it reaches after
+    3 ms (per_link: 3.0-3.2 ms a link, the slotted ring; else one delay, a queue) -- ~30 of its runs before
+    the consumer's first read, at history depth `depth` (Network.history_depth), run to 6 ms: everything
+    arrived. Returns (the consumer's links received per neuron, its intake runs, the source's history
+    depth, the connection's links)."""
+    from test.nodes import clock_source_until
 
     torch.manual_seed(0)
-    A, B = clock_source() * 20, commanded() * 30
+    A, B = clock_source_until(t_stop=2.0) * 20, commanded() * 30
     A.timestep = 0.1
     B.count_received = True
     conn = A >> PD14_connection(0.3) >> B
     conn.weight = torch.rand(conn.shape)
-    conn.delay = 3.0
-    A.network.step(6.0)
+    conn.delay = 3.0 + (0.1 * torch.randint(0, 3, conn.shape, generator=torch.Generator().manual_seed(1)).float()
+                        if per_link else 0.0)
+    network = A.network
+    network.history_depth = depth
+    intake = []
+    take = Scheduler.take
+
+    def spy(states, t, planning=False):  # (an intake run: the consumer's, before any arrival -- 3 ms -- is due)
+        runs = take(states, t, planning)
+        intake.extend(r for r in runs if r[0] is B and 0 < r[1] < 2.95)
+        return runs
+
+    monkeypatch.setattr(Scheduler, "take", staticmethod(spy))
+    if mode == "step":
+        network.step(6.0)
+    else:
+        network.step(0.05)
+        (network.run_planned if mode == "planned" else network.run_graph)(until=6.0)
     A.check()
-    B.check()  # raises today: "fell behind a source's emission history"
-    # every run of A spiked on every neuron (e = its window's start, 0.1 k); B has delivered every slot below its
-    # ring position: all links of the runs arriving there
-    ring = B.runtime.ring
-    arrivals = (torch.arange(A.runtime.run_id, dtype=torch.float32) * 0.1 + 3.0) / ring.slot_width
-    runs_arrived = int((arrivals.floor() < ring.ring_pos).sum())
-    assert runs_arrived > 10
-    assert int(B.runtime.n_received.sum()) == runs_arrived * len(conn.fabric.topology)
+    B.check()
+    assert B.runtime.queues != per_link
+    return B.runtime.n_received.cpu().long(), len(intake), A.runtime.history.K, len(conn.fabric.topology)
+
+
+@pytest.mark.parametrize("mode", ["step", "planned", "graph"])
+@pytest.mark.parametrize("per_link", [False, True], ids=["queues", "slotted"])
+def test_a_slow_event_driven_consumer_takes_in_every_run_at_any_history_depth(monkeypatch, mode, per_link):
+    """An event-driven consumer reads its source only when it runs; where the source's history would clear a
+    run it hasn't taken in, it gets an intake run (Scheduler.take: gated 2 -- its kernel pulls, delivering
+    nothing when nothing is due). Whatever the depth -- 3 (an intake run every round) to 16 -- every link
+    arrives as with a history deep enough to need none (64), and nothing overruns (check())."""
+    want, n_intake, K, n_links = _slow_consumer(monkeypatch, per_link, 64, mode)
+    assert n_intake == 0 and K == 64
+    assert int(want.sum()) == 19 * n_links  # (every link of every run spiking: send at its window's end, < 2 ms)
+    for depth in (3, 4, 8, 16):
+        got, n_intake, K, _ = _slow_consumer(monkeypatch, per_link, depth, mode)
+        assert K == depth and n_intake > 0, depth
+        assert torch.equal(got, want), depth
+
+
+# ------------------------------------------------------------ gaps (fail until closed)
 
 
 def test_a_receive_reading_no_edge_attr_loads_none():

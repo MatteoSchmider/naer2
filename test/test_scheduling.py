@@ -180,9 +180,13 @@ def test_a_plan_is_step_s_runs_ahead_of_time(stand_ins):
 
 def test_a_source_run_without_spikes_schedules_nothing(monkeypatch):
     """Intake reads the source's emission summary: B runs every 0.3 but
-    never emits, so event-driven C only ever runs at t = 0."""
-    runs = []
-    monkeypatch.setattr(Executor, "step", lambda self, rr, round_id: runs.extend((round(a, 6), p) for p, a, _, _ in rr))
+    never emits, so event-driven C has no run due after t = 0 -- only an
+    intake run (gated 2, Scheduler.take) where B's history would clear a run
+    C hasn't taken in: B's 7th (K = 8, its runs readable for 6 more)."""
+    runs, intake = [], []
+    monkeypatch.setattr(Executor, "step", lambda self, rr, round_id: (
+        runs.extend((round(a, 6), p) for p, a, _, g in rr if g != 2),
+        intake.extend((round(a, 6), p) for p, a, _, g in rr if g == 2)))
     monkeypatch.setattr(Population, "_emission_summary", lambda self: (0, math.inf))  # the run emitted nothing
 
     B = counter() * 2
@@ -193,6 +197,7 @@ def test_a_source_run_without_spikes_schedules_nothing(monkeypatch):
 
     assert [t for t, pop in runs if pop is C] == [0.0]
     assert len([t for t, pop in runs if pop is B]) == 7  # 0.0, 0.3, ..., 1.8
+    assert intake == [(1.8, C)] and B.network.history_depth is None and C._derived_depth == 8
 
 
 def test_update_population_without_timestep_or_inputs_is_rejected():
