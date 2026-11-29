@@ -3,6 +3,7 @@ from .clock_source_until import clock_source_until
 from .commanded import commanded, commanded_timed
 from .counter import counter
 from .delay_probe import delay_probe
+from .early_return import early_return
 from .ed_relay import ed_relay
 from .lif_cd import lif_cd
 from .lif_cd_weightless import lif_cd_weightless
@@ -17,6 +18,7 @@ __all__ = [
     "commanded_timed",
     "counter",
     "delay_probe",
+    "early_return",
     "ed_relay",
     "lif_cd",
     "lif_cd_weightless",

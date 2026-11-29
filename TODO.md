@@ -84,8 +84,6 @@ Open points by priority. Sizes: **S** hours, **M** a day or two, **L** a project
   event-driven population's runs can be long (up to its input bound: `test/networks/long_range.py`'s A, ~20 ms,
   up to ~10 spikes a neuron with a 2 ms refractory time): past it the run's spikes are lost (check() raises).
   A sort past shared memory (in rounds, or a global one).
-- **[S] `test/nodes/lif_ed` doesn't compile** in a queue's delivery (the batch walk: "cannot reassign constexpr
-  state in the loop" -- its early return in receive, or its int last_time); no GPU test covers it.
 
 ## 4. Later -- reproducibility, tuning, comparison (PLAN.md, phase 4)
 

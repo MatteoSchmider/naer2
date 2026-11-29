@@ -1,4 +1,5 @@
 import ast
+import copy
 
 _STMTS = lambda src: ast.parse(src).body
 
@@ -44,17 +45,32 @@ class IfTransformer(ast.NodeTransformer):
     any number of times, emitted where it stands. No else, break, continue
     or return in a loop.
 
-    ast.Assign  → tl.where on the branch mask.
+    ast.Assign  → tl.where on the branch mask (a temporary's first assignment -- a name neither a node attr,
+    `attrs`, nor assigned before -- a plain one: computed on every lane, nothing it replaces).
     ast.AugAssign → expanded to BinOp then tl.where.
+
+    An early return -- `if <cond>: return` anywhere in the hook's body, or in a branch -- ends the hook for
+    the lanes it applies to: every statement after the if moves into the if's branches (each a copy),
+    where a branch's own return drops what follows it (_absorb_returns) -- so the rest runs under the
+    branches that don't return, their masks, like any branch:
+
+        x = a                     x = a
+        if <cond>:          →     _m0 = mask & (<cond>)
+            return                <rest, rooted at ~_m0 & mask>
+        <rest>
     A top-level n2.spike() (outside any if) is the same emission rooted at "mask".
     Nested ifs and elif chains are handled recursively via _lower_body/_lower_if.
     """
 
-    def __init__(self, spike_lowering=None, default_spike_time: str = "t"):
+    def __init__(self, spike_lowering=None, default_spike_time: str = "t", attrs=()):
         """spike_lowering: lowers n2.spike(), called as
         spike_lowering(mask, time_expr, bare) -> list[ast.stmt] (None: a
         hook without n2.spike()).
-        default_spike_time: a bare n2.spike()'s time."""
+        default_spike_time: a bare n2.spike()'s time.
+        attrs: the node attrs' names as the hook's code has them (SelfAttrTransformer's): written under a
+        branch's mask always -- any other name a temporary."""
+        self.attrs = set(attrs)
+        self._defined: set = set()
         self._counter = 0
         self._loops = 0  # while loops around the statement being lowered
         self._loop_vars = 0
@@ -108,7 +124,11 @@ class IfTransformer(ast.NodeTransformer):
                 for target in stmt.targets:
                     name = ast.unparse(target)
                     value = ast.unparse(stmt.value)
-                    result += _STMTS(f"{name} = tl.where({mask}, {value}, {name})")
+                    if isinstance(target, ast.Name) and name not in self.attrs and name not in self._defined:
+                        self._defined.add(name)  # (a temporary's first: on every lane)
+                        result += _STMTS(f"{name} = {value}")
+                    else:
+                        result += _STMTS(f"{name} = tl.where({mask}, {value}, {name})")
             elif isinstance(stmt, ast.AugAssign):
                 name = ast.unparse(stmt.target)
                 rhs = ast.unparse(ast.BinOp(
@@ -159,6 +179,51 @@ class IfTransformer(ast.NodeTransformer):
         body += _STMTS(f"{it} = {it} + 1\n{mask} = {mask} & ({cond})")
         loop = ast.While(test=ast.parse(f"_any_lane({mask})", mode="eval").body, body=body, orelse=[])
         return result + [loop]
+
+    @staticmethod
+    def _returns(node: ast.AST) -> bool:
+        return any(isinstance(sub, ast.Return) for sub in ast.walk(node))
+
+    def _absorb_returns(self, stmts: list[ast.stmt]) -> list[ast.stmt]:
+        """stmts without a return: an if whose branches return somewhere gets the statements after it, a copy
+        each, appended to its branches -- recursively, so a return drops what follows it in its own branch
+        (unreachable) and the rest runs where no return was taken. A bare return: the end of its statements."""
+        out = []
+        for i, stmt in enumerate(stmts):
+            if isinstance(stmt, ast.Return):
+                if stmt.value is not None:
+                    raise NotImplementedError("a hook returns nothing: `return <value>` isn't lowered")
+                return out
+            if isinstance(stmt, ast.If) and self._returns(stmt):
+                rest = stmts[i + 1:]
+                stmt.body = self._absorb_returns(stmt.body + copy.deepcopy(rest))
+                stmt.orelse = self._absorb_returns(stmt.orelse + copy.deepcopy(rest))
+                if not stmt.orelse:
+                    stmt.orelse = []
+                out.append(stmt)
+                return out
+            out.append(stmt)
+        return out
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> ast.FunctionDef:
+        """The hook: its early returns absorbed (_absorb_returns), then its statements in order -- every name
+        a statement assigns defined from it on (a temporary's first assignment plain, _lower_body)."""
+        self._defined = {a.arg for a in node.args.args}
+        body = []
+        for stmt in self._absorb_returns(node.body):
+            if isinstance(stmt, ast.If):
+                body += self._lower_if(stmt, "mask")
+            elif isinstance(stmt, ast.While):
+                body += self._lower_while(stmt, "mask")
+            elif self._is_spike(stmt):
+                body += self._lower_spike(stmt, "mask")
+            else:
+                for sub in ast.walk(stmt):
+                    if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store):
+                        self._defined.add(sub.id)
+                body.append(stmt)
+        node.body = body or [ast.Pass()]
+        return node
 
     def visit_If(self, node: ast.If) -> list[ast.stmt]:
         return self._lower_if(node, "mask")

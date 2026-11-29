@@ -11,7 +11,7 @@ class lif_ed:
         self.t_mem = t_mem
         self.t_ref = t_ref
         self.potential: float = v_reset
-        self.last_time: int = 0
+        self.last_time: float = 0.0  # (a time: receive stores the delivery time in it)
 
     def update(self):
         pass

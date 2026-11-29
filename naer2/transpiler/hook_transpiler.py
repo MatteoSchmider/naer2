@@ -61,7 +61,8 @@ class HookTranspiler:
         # already be lowered.
         transformed = MathLoweringTransformer().visit(transformed)
         transformed = RandomLoweringTransformer().visit(transformed)
-        transformed = IfTransformer(self.spike_lowering, self.default_spike_time).visit(transformed)
+        attrs = {f"{self.self_prefix}{a}" for a in self.context.dynamic_attrs}
+        transformed = IfTransformer(self.spike_lowering, self.default_spike_time, attrs).visit(transformed)
         ast.fix_missing_locations(transformed)
         return transformed.body
 
