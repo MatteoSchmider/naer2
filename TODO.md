@@ -30,9 +30,15 @@ Open points by priority. Sizes: **S** hours, **M** a day or two, **L** a project
   the merge's and the batch walk's barriers), not the links moved. To cut with prefetching and latency hiding:
   the next block's / batch's records and links loaded while the current one is walked, fewer barriers per batch,
   more independent work in flight per program.
-- **[S-M] The step path's schedule entries** are read from pinned host memory (the direct schedule): 1-5 us of
-  every program's start, growing with the programs (uncached PCIe reads; limitations.md) -- in device memory, if
-  stepping still matters next to captured windows. Low priority.
+- **[M] The host's cost of a stepped round and a planned window**: both are host-bound (PD14 on the 4090,
+  2026-11-29, on an instance ~2x slower than the first: a stepped round ~390 us wall against ~94 us of kernels,
+  a planned window ~210 us a round against ~19; captured ~50). Stepped: per population and round the run's
+  preparation (`PopulationRuntime.direct_params`, ~24 us: judging what landed, the slot, the entry, the launch
+  arguments) and its own unfused kernel on its stream -- the kernels never overlap, a launch every ~45 us;
+  the scheduler's round (Scheduler.prepare / take) on top. Planned: the planning (Network.plan) and a fused
+  launch per round. To cut: a stepped round as one fused launch (the planned path's), the launch arguments
+  kept between runs (only the entry's index changes), judging batched per round. Matters for `Network.step`
+  (the default API, every test), not for captured windows.
 
 ## 3. Then -- features and refactor B (PLAN.md, phase 3)
 

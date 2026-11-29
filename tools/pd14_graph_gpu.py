@@ -2,7 +2,7 @@
 (events around the graph launch alone) and the wall clock -- for a kernel configuration: group size, warps
 per program, NVIDIA's register cap. One configuration per process.
 
-    python tools/pd14_graph_gpu.py [--G=256] [--Gpop=I_4:128,...] [--Wpop=I_4:8,...] [--stream=256] [--fuse | --unfused] [--warps=N] [--maxnreg=N] [--window=100] [--warmup=1000] [--trace | --slowest [--serial] [--status-device]] [--trace_rounds=40] [--steady] [--rdna2]
+    python tools/pd14_graph_gpu.py [--G=256] [--Gpop=I_4:128,...] [--Wpop=I_4:8,...] [--stream=256] [--fuse | --unfused] [--warps=N] [--maxnreg=N] [--window=100] [--warmup=1000] [--trace | --slowest [--serial]] [--trace_rounds=40] [--steady] [--rdna2]
 
 Also each population's compiled registers per thread and spills (NVIDIA), so a register cap's cost shows.
 """
@@ -17,7 +17,6 @@ if "--rdna2" in sys.argv:
 import torch
 
 import naer2.graph as GR
-import naer2.sim.ledger as LG
 import naer2.sim.runtime as R
 import pd14_network as P
 
@@ -61,26 +60,6 @@ for r in range(1, WARMUP):
     if r % 500 == 0:
         torch.cuda.synchronize()
 
-def status_on_device():
-    """(probe) The runs' status into device memory, not pinned host memory (fused.py: _run_status): the host
-    copies it back before it reads it (waiting for the device)."""
-    orig_landed = LG.Ledger._landed
-
-    def landed(self, run_id):
-        if hasattr(self, "_status_copy"):
-            self._status_copy.copy_(self.status_host)  # (device -> host, waiting for the device)
-        return orig_landed(self, run_id)
-
-    LG.Ledger._landed = landed
-    torch.cuda.synchronize()
-    for p in pops.values():
-        ledger = P._runtime("network", p).ledger
-        ledger.judge_pending(wait=True)
-        ledger._status_copy = ledger.status_host.clone().pin_memory()
-        ledger.status_host = ledger.status_host.to(net.device)
-        ledger._status_np = ledger._status_copy.numpy()
-
-
 events = []
 orig_replay = GR.WindowGraph.replay
 
@@ -114,11 +93,6 @@ if FUSE:
     print(f"  fused: {net.executor.fused.n_programs} programs; first windows (its compile included) "
           f"{time.perf_counter() - t_fuse:.1f} s; registers {getattr(k, 'n_regs', '?')}, spills "
           f"{getattr(k, 'n_spills', '?')}, shared memory {k.metadata.shared} B", flush=True)
-if "--status-device" in sys.argv:  # (after the windows' status slots are allocated; the graphs captured anew)
-    status_on_device()
-    net.executor.graphs = {}
-    net.run_graph(max_launches=WINDOW)
-    torch.cuda.synchronize()
 if "--steady" in sys.argv:  # no shrinking from here on (each resize drains, copies and recaptures: its cost not a round's)
     for p in pops.values():
         p._runtime.sizer.shrink_window = 1 << 40

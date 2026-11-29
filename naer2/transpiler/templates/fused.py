@@ -635,8 +635,8 @@ RUN_WORDS = gl.constexpr(8)
 @gluon.jit
 def _run_entry(sched, sched_i):
     """Entry sched_i of a run schedule: (run_id, round_id, k_lo, k_hi, t_start, t_end, gated) -- read by every
-    program before anything else (the schedule: device memory for a planned window, pinned host memory for a
-    direct run; naer2/schedule.py)."""
+    program before anything else (the schedule, in device memory: a planned window's, or a direct run's --
+    copied in before its kernel, Ledger.stage; naer2/schedule.py)."""
     e = sched + RUN_WORDS * sched_i
     run_id = gl.load(e)
     round_id = gl.load(e + 1)
@@ -652,7 +652,7 @@ def _run_entry(sched, sched_i):
 def _status_slot(status, sched, sched_i, run_id, n_status, n_groups):
     """This run's status slot (4 n_groups words, _run_status): the entry's word 7 -- a captured window's runs
     each their own, in device memory (naer2/graph.py) -- or, -1, slot run_id mod n_status (a direct run's or
-    a planned window's: the runtime's pinned host slots, written straight from the kernel)."""
+    a planned window's: the runtime's device slots, copied to the host after the kernel -- Ledger.land)."""
     slot = gl.load(sched + RUN_WORDS * sched_i + 7)
     slot = gl.where(slot >= 0, slot, run_id % n_status)
     return status + slot * (4 * n_groups)
@@ -783,8 +783,8 @@ def _run_done(ring, pid, run_id):
 
 @gluon.jit
 def _run_status(status, ring, pid, run_id, finished, chk, ARENA_CHECK: gl.constexpr):
-    """Program pid's last stores: its group's part of the run's status, straight into the run's pinned host
-    slot (PopulationRuntime: no copy, no event) -- the blocks it holds and the most it logged (the pull's
+    """Program pid's last stores: its group's part of the run's status, into the run's device slot (copied to
+    the host after the kernel: Ledger.land, a captured window's by its last node) -- the blocks it holds and the most it logged (the pull's
     group stats), its ring's lost bit (1: links lost), and its done word: 2 run_id if it
     finished the run, 2 run_id + 1 if it stopped (or skipped: a run stopped before it) -- the host reads the
     whole run from two reductions (lost bits: + 4 if the arena check found a violation, ARENA_CHECK):

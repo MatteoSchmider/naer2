@@ -159,6 +159,9 @@ what limits a round is the slowest of its ~309 programs running side by side, no
   by every program (zero-copy): a kernel finishing with those stores outstanding froze the programs of the
   kernels still running for ~15-20 us, in nearly every round (alone, on one stream: none). The status in
   device memory, copied to the host once per window (the graph's last node): a round's GPU time 65 -> 40 us.
+  Stepped runs and planned windows the same since 2026-11-29 (device slots, each run's copied to the host
+  after its kernel: `Ledger.land`) -- PD14 on the 4090 (a slower instance, 2026-11-29: ~47 us a captured
+  round): a stepped run's kernel ~41 -> 10 us, a planned window's fused kernel 191 -> 19 us a round.
 - **Occupancy: 4 warps.** At 8 warps registers (~112-128) allow 2 programs an SM, a round's 309 need 155 SMs
   of 128: a second wave. At 4 warps 4 fit (512 slots): one wave, 40 -> ~29 us. Beyond that registers don't
   matter (a cap of 96 or 80: within noise, 80 spills); G=128 everywhere (615 programs) or G=512: no better.
@@ -171,10 +174,13 @@ what limits a round is the slowest of its ~309 programs running side by side, no
   big population isn't late, it has more programs. A program costs ~10-12 us fixed plus ~17 ns per link it
   receives: the populations receiving most per group (I_4 ~520 links, E_5 ~440, against ~300-350) end the
   round. Smaller groups (G=128) or 8 warps for just those: ~1 us at best -- the fixed part stays.
-- **Stepped runs read their entry from host memory** (the direct schedule): 1-5 us of every program's
-  start, growing with the population's programs (uncached PCIe reads, each program its own); in a captured
-  window the entries are in device memory (~1.1 us to the run headers, flat). Same-address loads from many
-  programs at once cost nothing extra (`tools/same_line_loads.py`: 128 programs, one chain or one each).
+- **Kernels don't read their entry from host memory.** A stepped run's entry (the direct schedule) read from
+  pinned host memory cost 1-5 us of every program's start, growing with the programs (uncached PCIe reads,
+  each program its own) -- and ~400 us a kernel with the rounds launched ahead (PD14 stepped, 2026-11-29: the
+  host writing the next entries meanwhile; the kernels ~10 us with it in device memory). Copied in before
+  the kernel since (`Ledger.stage`); in device memory the entries cost ~1.1 us to the run headers, flat.
+  Same-address loads from many programs at once cost nothing extra (`tools/same_line_loads.py`: 128
+  programs, one chain or one each).
 - **The walk split by target warp** (`_stage_records`' stable partition, `_walk`: each warp its own neurons'
   links, U a read): staging +0.5 us a stream block (one scan over a one-hot [STREAM, warps] tile, the
   scatters, a barrier), the walk 2.7 -> 1.3 us; a round 28.8 -> ~27 us. At 8 warps (2026-11-19, launched one

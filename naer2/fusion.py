@@ -21,6 +21,7 @@ block size). Worth it where the populations are alike and all run every round (P
     .launch(params, stream)         one launch: params[i] runtime i's run (RunParams)
 """
 
+import contextlib
 import importlib.util
 
 import torch
@@ -141,4 +142,10 @@ def fused_round(
         """One launch of the round: params[i] runtime i's run (RunParams)."""
         self.launches += 1
         args, key, aligned = self._args(params)
-        self._launcher(args, key, aligned)(args, stream.cuda_stream if stream is not None else None)
+        launch = self._launcher(args, key, aligned)
+        with torch.cuda.stream(stream) if stream is not None else contextlib.nullcontext():
+            for rt, p in zip(self.runtimes, params):  # (entries in, statuses out: PopulationRuntime.launch)
+                rt.ledger.stage(p)
+            launch(args, stream.cuda_stream if stream is not None else None)
+            for rt, p in zip(self.runtimes, params):
+                rt.ledger.land(p)
