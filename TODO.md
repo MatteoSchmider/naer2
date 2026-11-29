@@ -30,15 +30,6 @@ Open points by priority. Sizes: **S** hours, **M** a day or two, **L** a project
   the merge's and the batch walk's barriers), not the links moved. To cut with prefetching and latency hiding:
   the next block's / batch's records and links loaded while the current one is walked, fewer barriers per batch,
   more independent work in flight per program.
-- **[M] Scheduling, what's left**: (implicit resolution done 2026-11-29: Network.resolution None by default, a
-  population's own overriding it, else derived -- the finest clock of the population, its sources, the network,
-  else the delays' smallest gap; a slotted consumer warns where it isn't an explicit timestep, raises past
-  ring.MAX_SLOTS; `Population._slot_width_from`, unit/test_resolution.py.) Open: `n_slots` (longest delay +
-  the longest of its own and its sources' windows + 3: `Population._ring_window`) revisited with a
-  long-time-range event-driven network; an update() population without a clock counts its longest window
-  (`_max_window`, a loose fixed-point bound: 2-3x PD14's real 0.1 ms) for the ring's window and the history
-  depth -- PD14's K 3 -> 5 by it (no measured cost); a gated run's start at its due time costs the PD14 kernel
-  one VGPR (AMD ISA: 105 -> 106; to time on the 4090).
 - **[S-M] The step path's schedule entries** are read from pinned host memory (the direct schedule): 1-5 us of
   every program's start, growing with the programs (uncached PCIe reads; limitations.md) -- in device memory, if
   stepping still matters next to captured windows. Low priority.

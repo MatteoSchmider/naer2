@@ -41,7 +41,7 @@ def test_the_arena_check_is_silent_through_stops_and_resizes():
 
 
 def test_a_held_block_on_a_free_stack_is_reported():
-    network, pops = _net()  # (right after the first round: E's early runs grow past their reserves -- pops)
+    network, pops = _net()
     rt = pops["E"].runtime
     rt.settle()
     ring = rt.ring
@@ -51,9 +51,15 @@ def test_a_held_block_on_a_free_stack_is_reported():
     rt.sizer.shrink_window = 1 << 30
     resizes, stops = len(rt.sizer.resizes), len(rt.sizer.stops)
     held = {}
-    for g in range(ring.n_groups):  # every block a group could pop: one it holds (its first cell's first)
-        held[g] = int(ring.table[g * ring.n_slots, 0])
-        ring.stack[g, :int(ring.top[g])] = held[g]
+    # every block a group could pop: one its first queue holds -- its top free block, moved to the queue's table
+    # (the queue's next block: held until its head passes it). (Not a block a queue holds already: the tables
+    # start empty, and early on a queue holds at most its tail block -- freed before the group pops again.)
+    for g in range(ring.n_groups):
+        c, top, n = g * ring.n_slots, int(ring.top[g]), int(ring.nblk[g * ring.n_slots])
+        held[g] = int(ring.stack[g, top - 1])
+        ring.table[c, n], ring.nblk[c] = held[g], n + 1
+        ring.stack[g, :top - 1] = held[g]
+        ring.top[g] = top - 1
     with pytest.raises(RuntimeError, match="arena check found a violation"):  # (raised when the run is judged:
         network.step(1.0)  # during the step, or -- its last runs still pending when it returns -- at the settle)
         rt.settle()

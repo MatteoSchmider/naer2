@@ -46,11 +46,11 @@ and slots, replacing the general pull: SPIKES.md.)
   judging), `RingSizer`, `Recovery`; `Network` a facade. PD14 and Brunel at the baseline's speed throughout.
 - **The ring project**: the history depth K tuned (a slow event-driven consumer gets intake runs instead of a
   deeper history, 2026-11-29: K a network constant, `Network.history_depth`). (Ring memory: the log per group, the
-  headroom 1.5x, 2026-11-29 -- the reserve measured and kept at 2, the 2047-block limit a known limitation;
+  headroom 1.5x, 2026-11-29 -- no fixed reserve: a delivered slot keeps `Ring.keep` blocks, the median its ring's filled slots filled over a shrink window -- PD14 1-2, the long-range network 1: PD14's peak 16.7 -> ~14 B a link, the long-range ring 306 -> 110 MiB, PD14 at the same speed; the 2047-block limit a known limitation;
   segmented arena growth dropped: a growth's two arenas add ~0.5 B a link to PD14's peak.) (The `lost` path -- only a shrink below what's in use takes it --
   tested and fixed for queues; a resize recaptures no window, 2026-11-28.)
 - **The step path's schedule entries** in device memory (if stepping still matters next to captured windows).
-- **Scheduling**: implicit scheduling (no 0.1 ms default), `n_slots` revisited -- against Brunel.
+- **Scheduling**: done 2026-11-29 -- implicit resolution (`Network.resolution` None by default, derived per population: `Population._slot_width_from`), `n_slots` revisited with a long-range event-driven network (test/networks/long_range.py).
 
 ## 3. Refactor B, and the features around it
 

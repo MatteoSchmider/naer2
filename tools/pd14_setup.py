@@ -19,7 +19,6 @@ import time
 
 import torch
 
-from naer2.ring import RESERVE
 from naer2.sim.runtime import PopulationRuntime
 from naer2.transpiler.templates.fused_template import FusedKernelTemplate
 from test.networks.PD14.commanded import PD14_commanded
@@ -82,7 +81,7 @@ class PD14:
             cap = run_cap.get(name) if isinstance(run_cap, dict) else run_cap
             cap = cap or (PD14_MAIN_CAP[name] if model == "pd14" else 8 * G)
             self.pops[name].connect([self.pops[members[c._source]] for c in conns], topos, n_slots,
-                                    arena=(256, n_slots * (-(-cap // 256) + RESERVE) + 1))
+                                    arena=(256, n_slots * (-(-cap // 256) + 2) + 1))
         torch.cuda.synchronize()
         self.build_s = time.time() - t0
         del net

@@ -102,6 +102,7 @@ def test_pd14_neuron_integrates_this_runs_deliveries():
         t = round(1.0 + 0.1 * r, 6)
         before, received = _state(dst), dst.received.clone()
         dst.run(t, t + 0.1, round_id=r)
+        dst.settle()  # (judged first: a run its ring is too small for stops and reruns -- the arena starts small)
         ref, fires = _neuron_reference(neuron, before, torch.tensor(t + 0.1, dtype=torch.float32).item(),
                                        dst.received - received)
         _check_run(dst, ref, fires, t)

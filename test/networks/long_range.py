@@ -4,7 +4,7 @@ resolution) drives two event-driven LIF populations (Brunel's neuron: exact, its
 P -> A every link its own delay in [d_lo, d_hi] (a slotted ring of ~(d_hi + a window) / 0.1 slots), A -> B two
 connections of one delay each, d_lo and d_hi (queues: an event-driven LIF emits at precise times, inside
 delivery -- the slotted ring takes uniform sources only, TODO.md). What long delays cost a ring: its slots,
-its arena (every slot its reserve; a queue: everything in flight for d_hi), the planning's possible run
+its arena (every slot the blocks it keeps; a queue: everything in flight for d_hi), the planning's possible run
 times.
 """
 

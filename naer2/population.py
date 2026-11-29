@@ -73,11 +73,11 @@ class Population:
         # connections.
         # The ring (naer2/ring.py): every group's runs in one arena of
         # ring_block-record blocks, starting at ring_in_flight of the group's
-        # incoming links (the largest group's) + per slot its reserved blocks
-        # and a partly used one -- by default the reserves alone: the
-        # runtime sizes the arenas from what the runs need (naer2/sim/sizing.py;
-        # PD14: quiet activity needs little more than the reserves, the
-        # thalamic volley ~4x that).
+        # incoming links (the largest group's) + a block per slot and one
+        # more -- by default the latter alone: the runtime sizes the arenas
+        # from what the runs need (naer2/sim/sizing.py; a delivered slot
+        # keeping Ring.keep blocks for its next run -- PD14's quiet activity
+        # 1-2 a slot, the thalamic volley ~4x that).
         self._fused = None
         self._runtime = None
         self._connected = False
@@ -420,11 +420,9 @@ class Population:
         """(block, blocks per group) of the ring's arenas (see __init__)."""
         n_groups = -(-len(self.shape) // self.group_size)
         links = sum((t.links_per_group() for t in topologies), torch.zeros(n_groups, dtype=torch.int64))
-        from .ring import RESERVE
-
         records = math.ceil(self.ring_in_flight * int(links.max())) if len(links) else 0
-        # + per slot its reserved blocks and one partly used one (see naer2/ring.py)
-        return self.ring_block, -(-records // self.ring_block) + n_slots * (RESERVE + 1) + 1
+        # + per slot a partly used block (its kept ones, Ring.keep, start at 0: the sizer settles them)
+        return self.ring_block, -(-records // self.ring_block) + n_slots + 1
 
     def _ensure_runtime(self) -> None:
         """Every runtime of the population and its sources created, then

@@ -15,7 +15,6 @@ import torch
 from test.networks.PD14.connection import PD14_connection
 from test.networks.PD14.neuron import PD14_neuron
 from test.networks.PD14.poisson import PD14_poisson
-from naer2.ring import RESERVE
 from naer2.sim.recovery import recovery
 from test.nodes import commanded
 
@@ -161,7 +160,7 @@ def test_a_burst_over_several_slots_shares_its_group_s_log():
         dst.runtime.settle()
         if r == 1:  # (the burst's intake)
             ring = dst.runtime.ring
-            logged = int(ring.stats[:, 1].max())
+            logged = int((ring.stats[:, 1] & 0xFFFFFF).max())  # (bits 24 on: a need)
             per_cell = ring.nblk.view(ring.n_groups, ring.n_slots)  # (the cells' blocks after the fix-up)
             assert int((per_cell > 2).sum(1).max()) >= 2, "the burst outgrew several cells of a group"
     dst.check()
@@ -278,7 +277,7 @@ def test_a_ring_arena_shrinks_back_and_keeps_what_it_holds():
 @pytest.mark.parametrize("queues", [False, True], ids=["slotted", "queues"])
 def test_a_shrink_below_the_blocks_in_use_loses_links_and_runs_on(queues):
     """The lost path (never asked for by the runtime: only a shrink below the blocks in use takes it): a burst
-    taken in (in the ring for three runs and more), then the arena shrunk to its floor -- the blocks that don't
+    taken in (in the ring for three runs and more), then the arena shrunk to half of them -- the blocks that don't
     fit marked missing, the lost flag up. Delivery skips the missing ones and frees the rest compacted (fused.py
     _free_blocks: the free stacks never hold a -1; the arena check silent), part of the burst arrives, none
     twice; a later burst arrives exactly; check() reports the loss. The slotted ring (per-link delays 0.3 /
@@ -303,9 +302,10 @@ def test_a_shrink_below_the_blocks_in_use_loses_links_and_runs_on(queues):
         if r == 1:  # the burst in the ring (round 1's pull), arriving at 1.3
             rt.settle()
             ring = rt.ring
-            floor = ring.n_slots * (RESERVE + 1) + 1
-            assert int(ring.stats[:, 0].max()) > floor  # (blocks in use past the floor: some to lose)
-            ring.resize(n_blocks=floor)
+            floor = ring.n_slots * (ring.keep + 1) + 1  # (the sizer's floor: RingSizer._floors)
+            in_use = int(ring.stats[:, 0].max())
+            assert in_use // 2 > floor  # (half the blocks in use, past the floor: some kept, some lost)
+            ring.resize(n_blocks=in_use // 2)
             assert int(ring.lost[0]) == 1
         if r == 5:  # the burst delivered (or lost), the later one not fired yet
             rt.settle()

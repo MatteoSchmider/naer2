@@ -19,6 +19,7 @@ import numpy as np
 import torch
 
 from ..schedule import RUN_WORDS
+from .sizing import NEED_BINS
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -173,7 +174,12 @@ class Ledger:
                 run_id, n_runs = run, 1
             # per column, the most any group (of any run) wrote: blocks held, records logged, done (odd:
             # stopped); the lost bits of any
-            blocks, most, _, _ = (int(v) for v in rows.reshape(-1, 4).max(0))
+            blocks = int(rows[..., 0].max())
+            # (the logged word: the records a group logged | the most blocks a slot it delivered filled << 24 --
+            # per group and run a sample for the slots' keep, RingSizer.follow: a slotted ring's)
+            logged = rows[..., 1]
+            most = int((logged & 0xFFFFFF).max())
+            need = None if self.owner.queues else np.bincount((logged >> 24).ravel(), minlength=NEED_BINS)
             lost = int(np.bitwise_or.reduce(rows[..., 2], axis=None))
             self.owner.raise_on_arena_check(lost)
         except RuntimeError:
@@ -187,7 +193,7 @@ class Ledger:
             owner.recovery.window_complete(run.window, owner)
         else:
             owner.recovery.complete(owner, run)
-        owner.ran(blocks, most, lost, run_id, n_runs)
+        owner.ran(blocks, most, lost, run_id, n_runs, need)
 
     def abandon(self) -> None:
         """Every run of this runtime still pending dropped, and its journal entries (nothing to rerun: its

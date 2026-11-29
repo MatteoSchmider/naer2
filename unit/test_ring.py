@@ -3,18 +3,18 @@
 import pytest
 import torch
 
-from naer2.ring import RESERVE, Ring, default_log_cap
+from naer2.ring import H_KEEP, Ring, default_log_cap
 
 
-def test_blocks_are_multiples_of_4_and_an_arena_more_than_its_reserves():
+def test_blocks_are_multiples_of_4_and_an_arena_one_block_at_least():
     with pytest.raises(ValueError, match="multiple of 4"):
         Ring(1, 8, 0.1, "cpu", arena=(6, 40))
-    with pytest.raises(ValueError, match="more blocks than its slots' reserves"):
-        Ring(3, 8, 0.1, "cpu", arena=(4, 8 * RESERVE))
+    with pytest.raises(ValueError, match="at least one block"):
+        Ring(3, 8, 0.1, "cpu", arena=(4, 0))
 
 
 def test_cells_and_flags_start_empty():
-    ring = Ring(3, 8, 0.1, "cpu", arena=(4, 8 * RESERVE + 2))
+    ring = Ring(3, 8, 0.1, "cpu", arena=(4, 18))
     assert ring.cell(2, 9) == 2 * 8 + 1
     assert ring.run_count.numel() == ring.head.numel() == 24
     assert not ring.run_count.any() and not ring.head.any()
@@ -22,24 +22,29 @@ def test_cells_and_flags_start_empty():
     ring.check()
 
 
-def test_every_slot_s_run_starts_with_its_reserve():
-    """Every run holds RESERVE blocks (slot s of a group: blocks s * R .. (s + 1) * R), the rest of every
-    group's arena is free; a run can take the whole arena."""
-    R = RESERVE
-    ring = Ring(3, 8, 0.1, "cpu", arena=(4, 8 * R + 2))
-    assert ring.run_cap == ring.arena == (8 * R + 2) * 4
-    assert ring.table[:, :R].flatten().tolist() == list(range(8 * R)) * 3 and bool((ring.table[:, R:] == -1).all())
-    assert ring.nblk.tolist() == [R] * 24
-    assert ring.top.tolist() == [2, 2, 2] and ring.stack[1, :2].tolist() == [8 * R, 8 * R + 1]
+def test_every_run_starts_without_blocks_and_keep_at_0():
+    """No run holds a block at first (every block on its group's free stack: the sizer settles what a delivered
+    slot keeps, Ring.keep, from 0); a run can take the whole arena. set_keep: the header's word, the kernels'."""
+    ring = Ring(3, 8, 0.1, "cpu", arena=(4, 18))
+    assert ring.run_cap == ring.arena == 18 * 4
+    assert bool((ring.table == -1).all()) and ring.nblk.tolist() == [0] * 24
+    assert ring.top.tolist() == [18] * 3 and ring.stack[1].tolist() == list(range(18))
+    assert ring.keep == 0 and int(ring.header[H_KEEP]) == 0
+    ring.set_keep(2)
+    assert (ring.keep, int(ring.header[H_KEEP]), int(ring.buf[H_KEEP])) == (2, 2, 2)
+    ring.resize(n_blocks=24)
+    assert int(ring.header[H_KEEP]) == 2  # (a new buffer: the header keeps it)
 
 
 def _ring_in_use():
-    """Two groups of 3 slots, 4-record blocks, 8 per group (reserve: 6): cells 0 and 1 hold a block past their
-    reserve (ids 7 and 6: group 0 uses every block), cell 4 one (id 6); records random, counts within what they
-    hold."""
+    """Two groups of 3 slots, 4-record blocks, 8 per group: every cell holds two blocks (slot s: ids 2s, 2s + 1),
+    cells 0 and 1 a third (ids 7 and 6: group 0 uses every block), cell 4 one (id 6); records random, counts
+    within what they hold."""
     torch.manual_seed(1)
     ring = Ring(2, 3, 0.1, "cpu", arena=(4, 8))
     ring._records.copy_(torch.randint(0, 1000, ring._records.shape, dtype=torch.int32))
+    ring.table[:, :2] = torch.arange(6, dtype=torch.int32).view(3, 2).repeat(2, 1)
+    ring.nblk.fill_(2)
     ring.table[0, 2], ring.table[1, 2], ring.table[4, 2] = 7, 6, 6
     ring.nblk[0], ring.nblk[1], ring.nblk[4] = 3, 3, 3
     ring.run_count.copy_(torch.tensor([10, 9, 8, 0, 12, 3], dtype=torch.int32))
@@ -76,7 +81,7 @@ def test_resizing_keeps_every_run(n_blocks):
     assert (ring.n_blocks, ring.log_cap, ring.arena) == (n_blocks, 6, 4 * n_blocks)
     assert _runs(ring) == before
     assert torch.equal(ring.nblk, nblk) and int(ring.lost[0]) == 0 and int(ring.flags[0]) == 0
-    assert ring.table[:, :2].flatten().tolist() == list(range(6)) * 2  # the reserve keeps its ids
+    assert ring.table[:, :2].flatten().tolist() == list(range(6)) * 2  # (renumbered in order: as they were)
     assert [n_blocks - int(t) for t in ring.top] == top_used
     _free_stacks_are_the_unused_ids(ring)
     assert len(ring.log_rec) == len(ring.log_tag) == 2 * 6  # (per group)

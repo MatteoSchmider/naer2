@@ -43,7 +43,7 @@ Per program (group g):
      link received in order by its target lane (the scalar receive: lanes
      compare against the link's target, no cross-lane traffic); a
      delivered slot's blocks go back to the free stack, but for
-     the run's reserve. Queues: merged by arrival, their segments walked in
+     the ones it keeps (Ring.keep). Queues: merged by arrival, their segments walked in
      batches (_walk_batch).
   3. update and send (the entry's), emission into the history (flat list
      per run, no per-group sort: consumers order what they need themselves).
@@ -69,7 +69,7 @@ from triton.experimental.gluon import language as gl
 
 from naer2.history import EmissionHistory, history_ptrs, history_tag
 from naer2.ring import CNT_BITS as _CNT_BITS, MAX_BLOCKS as _MAX_BLOCKS
-from naer2.ring import FLAG_STOPPED as _FLAG_STOPPED, RESERVE as _RESERVE, _ring, _ring_at
+from naer2.ring import FLAG_STOPPED as _FLAG_STOPPED, H_KEEP as _H_KEEP, _ring, _ring_at
 from naer2.topology import SimulationTopology, directory_ptrs, topology_ptrs
 from naer2.trace import mark, pin, pin_s, trace_end
 
@@ -86,7 +86,7 @@ FUSED_TRACE_TAGS = ("start", "state", "pulled", "slot", "headers", "streamed", "
 WALK = dict(stream=256, unroll=8)
 SPK = gl.constexpr(32)   # spikes per pull block (uniform sources)
 MSEG = gl.constexpr(4)   # the pull's spike layout (LP2: MSEG // 4 per thread); the append packs its own tiles
-RESERVE = gl.constexpr(_RESERVE)  # blocks every slot's run keeps (naer2/ring.py)
+H_KEEP = gl.constexpr(_H_KEEP)  # the ring header's word: the blocks a delivered slot keeps (naer2/ring.py)
 MAX_BLOCKS = gl.constexpr(_MAX_BLOCKS)  # blocks one run can hold (the claim counter's field)
 CNT_BITS = gl.constexpr(_CNT_BITS)  # the claim counter: count | blocks held << CNT_BITS
 FLAG_STOPPED = gl.constexpr(_FLAG_STOPPED)  # the ring's flag: a run stopped (too small for it), rerun by the host
@@ -304,29 +304,25 @@ def _target_in(word, l, GROUP_SIZE: gl.constexpr):
 
 # ------------------------------------------------- the ring's arenas (naer2/ring.py)
 #
-# A record's place: its run's block (_table_blk: fixed for a slot's run's first RESERVE blocks, else the
-# run's block table), then its index in the group's arena (_blk_rec) -- _run_rec, both at once. A run outgrows
+# A record's place: its run's block (_table_blk: the run's block table), then its index in the group's arena
+# (_blk_rec) -- _run_rec, both at once. A run outgrows
 # its blocks only in the pull: there, _append_links writes past them into the group's overflow log and
 # _arena_fixup gives it blocks after the pull's last barrier; delivery frees them (_free_blocks).
 
 
 @gluon.jit
-def _run_rec(cell, pos, table, N_SLOTS: gl.constexpr, BLOCK: gl.constexpr, nb, RES: gl.constexpr):
+def _run_rec(cell, pos, table, N_SLOTS: gl.constexpr, BLOCK: gl.constexpr, nb):
     """(record index, valid) of entry pos of a cell's run in its group's arena, not valid where a block is
-    missing (-1: the arena ran out when it was claimed; its links are lost). RES: the run's fixed blocks (a
-    slot's RESERVE, a queue's none)."""
-    return _blk_rec(cell, pos, _table_blk(table, cell, pos, N_SLOTS, BLOCK, nb, RES), N_SLOTS, BLOCK, nb)
+    missing (-1: the arena ran out when it was claimed; its links are lost)."""
+    return _blk_rec(cell, pos, _table_blk(table, cell, pos, N_SLOTS, BLOCK, nb), N_SLOTS, BLOCK, nb)
 
 
 @gluon.jit
-def _table_blk(table, cell, pos, N_SLOTS: gl.constexpr, BLOCK: gl.constexpr, nb,
-               RES: gl.constexpr):
-    """The block id of entry pos of a cell's run: within its first RES blocks fixed (slot s's blocks s * RES
-    ...: no table read), past them from its block table (a masked read: in quiet runs hardly any lane has
-    one)."""
-    fixed = pos < RES * BLOCK
-    blk = gl.load(table + cell * nb + gl.minimum(pos // BLOCK, nb - 1), mask=~fixed, other=0)
-    return gl.where(fixed, (cell % N_SLOTS) * RES + pos // BLOCK, blk)
+def _table_blk(table, cell, pos, N_SLOTS: gl.constexpr, BLOCK: gl.constexpr, nb):
+    """The block id of entry pos of a cell's run, from its block table. (A slot's first blocks at fixed ids
+    instead -- no table read -- were ~1% faster on PD14, but fixed a reserve per slot: a long ring's arena
+    mostly reserves, 2026-11-29; a delivered slot keeps blocks of its own now, _release_cell.)"""
+    return gl.load(table + cell * nb + gl.minimum(pos // BLOCK, nb - 1))
 
 
 @gluon.jit
@@ -607,10 +603,10 @@ def _append_links(s, e, take, c, a, b, lb, le, seg_off, seg_gb, bucket_mean, lin
             x2 = gl.load(lt32 + gl.where(w & (j + 2 < n_l), _target_word(lo_l + j + 2, GROUP_SIZE), 0))
             x3 = gl.load(lt32 + gl.where(w & (j + 3 < n_l), _target_word(lo_l + j + 3, GROUP_SIZE), 0))
             # the records' block ids, in flight with the targets: one round trip per four links
-            k0 = _table_blk(table, cell, base + j, N_SLOTS, BLOCK, nb, RESERVE)
-            k1 = _table_blk(table, cell, base + j + 1, N_SLOTS, BLOCK, nb, RESERVE)
-            k2 = _table_blk(table, cell, base + j + 2, N_SLOTS, BLOCK, nb, RESERVE)
-            k3 = _table_blk(table, cell, base + j + 3, N_SLOTS, BLOCK, nb, RESERVE)
+            k0 = _table_blk(table, cell, base + j, N_SLOTS, BLOCK, nb)
+            k1 = _table_blk(table, cell, base + j + 1, N_SLOTS, BLOCK, nb)
+            k2 = _table_blk(table, cell, base + j + 2, N_SLOTS, BLOCK, nb)
+            k3 = _table_blk(table, cell, base + j + 3, N_SLOTS, BLOCK, nb)
             if TRACE >= 3:
                 x3 = pin(x3)
                 n_ev = mark(trace, n_ev, 17, 0, TRACE_CAP)
@@ -961,7 +957,7 @@ def _stage_records(rec0, cell, b0, nm, s_atp, f_tgt, f_w, f_src, f_e, table, LW:
     LRQ: gl.constexpr = gl.SliceLayout(1, LR)
     q = b0 + gl.arange(0, STREAM, layout=LRQ)
     qv = q < nm
-    rec, ok = _run_rec(cell, q, table, N_SLOTS, BLOCK, nb, RESERVE)
+    rec, ok = _run_rec(cell, q, table, N_SLOTS, BLOCK, nb)
     qv = qv & ok
     at = gl.multiple_of(4 * rec, 4)
     col = gl.arange(0, 4, layout=gl.SliceLayout(0, LR))
@@ -1040,7 +1036,7 @@ def _merge_segments(rec_time, rec0, cell0, cur, nmv, dcls, cv, s_arr, m_t, m_src
         nm_c = gl.sum(gl.where(cv == c, nmv, 0), axis=0)
         d_c = gl.sum(gl.where(cv == c, dcls, 0.0), axis=0)
         q = cur_c + i
-        rec, ok = _run_rec(cell0 + c, q, table, N_SLOTS, BLOCK, nb, 0)
+        rec, ok = _run_rec(cell0 + c, q, table, N_SLOTS, BLOCK, nb)
         a = gl.load(rec_time + 4 * rec, mask=(q < nm_c) & ok, other=float("inf")) + d_c
         s_arr.scatter(gl.where(a < t_cut, a, float("inf")), c * STREAM + i, 0)
     gl.barrier()
@@ -1050,7 +1046,7 @@ def _merge_segments(rec_time, rec0, cell0, cur, nmv, dcls, cv, s_arr, m_t, m_src
         nm_c = gl.sum(gl.where(cv == c, nmv, 0), axis=0)
         d_c = gl.sum(gl.where(cv == c, dcls, 0.0), axis=0)
         q = cur_c + i
-        rec, ok = _run_rec(cell0 + c, q, table, N_SLOTS, BLOCK, nb, 0)
+        rec, ok = _run_rec(cell0 + c, q, table, N_SLOTS, BLOCK, nb)
         qv = (q < nm_c) & ok
         at = gl.multiple_of(4 * rec, 4)
         words = gl.load(rec0 + at[:, None] + col[None, :], mask=qv[:, None] & (col[None, :] < 4), other=0)
@@ -1234,11 +1230,12 @@ def _shift_table(table, cell, nb, freed, held, LV: gl.constexpr, NUM_WARPS: gl.c
 
 
 @gluon.jit
-def _release_cell(table, stack, tp, pid, cell, held, nblk, lost_v, LV: gl.constexpr, nb,
+def _release_cell(table, stack, tp, pid, cell, held, nblk, lost_v, keep_n, LV: gl.constexpr, nb,
                   NUM_WARPS: gl.constexpr, chk, k, ARENA_CHECK: gl.constexpr):
-    """A delivered cell's blocks back on the group's free stack (the run keeps its first RESERVE
-    blocks). Returns the stack's new top."""
-    keep = gl.minimum(held, RESERVE)  # (fixed blocks: never missing, never given away)
+    """A delivered cell's blocks back on the group's free stack but its first keep_n (the ring's: Ring.keep --
+    the slot's next run starts with them, no fix-up for what they hold; none once links were lost: a table
+    may hold missing blocks then, never to be kept). Returns the stack's new top."""
+    keep = gl.where(lost_v != 0, 0, gl.minimum(held, keep_n))
     tp = _free_blocks(table, stack, tp, pid, cell, keep, held, lost_v, LV, nb, NUM_WARPS, chk, k, ARENA_CHECK)
     if held > keep:
         gl.store(nblk + cell, keep)
@@ -1504,8 +1501,8 @@ def _pull(pid, n_groups, plan, n_conns, ring, wmark_ptr, oflags, ctl, k_lo, slot
 # the ring (N_SLOTS: the connections), its records in emission order, so in arrival order (e + D_c). The pull
 # takes a connection's fresh runs in run order (a source's runs follow each other in time), each run's spikes
 # merged into (e, node) order from its source programs' sorted regions (history.py) and appended in that order;
-# delivery merges the queues by arrival (_deliver_queues). A queue's blocks: all through its block table (no
-# fixed reserve); past the committed count, the pull writes scratch -- committed (counts, blocks, the free
+# delivery merges the queues by arrival (_deliver_queues). A queue's blocks: all through its block table (it
+# keeps none); past the committed count, the pull writes scratch -- committed (counts, blocks, the free
 # stack's top) only if the whole pull fits, else the run stops and reruns (naer2/sim/recovery.py).
 
 QNB = gl.constexpr(256)  # time bins a source run's spikes are counted in (their chunks: whole bins)
@@ -1862,7 +1859,8 @@ def _deliver(state, pid, n_groups, plan, n_conns, ring, k_lo, k_hi, offs, lane, 
     (_hist_addr, _topo_addr, _link_target_addr, attr_addr, _dir_addr, _hcap_p, _t_src_p, _t_seg_p, _t_bkt_p,
      _t_lnk_p, _dpairs_p, _dwords_p, _last_read) = _fused_plan(plan, n_conns)
     (rec_time, rec_src, rec_lo, rec_n, run_count, head_p, _flags, table, stack, top, nblk, lost, _log_rec,
-     _ovf_cap, run_cap, nb, _stats) = _ring(ring, BLOCK)
+     _ovf_cap, run_cap, nb, stats) = _ring(ring, BLOCK)
+    keep_n = gl.load(ring + H_KEEP).to(gl.int32)  # (the blocks a delivered slot keeps: Ring.keep)
     if COUNT:  # dev
         received = gl.load(received_ptr + offs, mask=mask, other=0.0)
         n_received = gl.load(n_received_ptr + offs, mask=mask, other=0)
@@ -1979,10 +1977,12 @@ def _deliver(state, pid, n_groups, plan, n_conns, ring, k_lo, k_hi, offs, lane, 
             gl.store(run_count + cell, n - freed * BLOCK)
             gl.store(head_p + cell, h - freed * BLOCK)
     else:  # the slotted ring: its due slots (not compiled for queues)
+        need = gl.to_tensor(0)  # (the most blocks a delivered slot's records fill: the sizer's keep, Ring.keep)
         for k in range(k_lo, k_hi + 1):
             cell = pid * N_SLOTS + k % N_SLOTS
             tk = k.to(gl.float32) * T_C + T_B  # (the delivery time's per-slot term: _deliver_link)
             nm = gl.minimum(gl.load(run_count + cell), run_cap)
+            need = gl.maximum(need, (nm + BLOCK - 1) // BLOCK)
             held = gl.load(nblk + cell)  # (for freeing below: read with the counts, its latency hidden)
             if TRACE:
                 nm = pin_s(nm)
@@ -2005,11 +2005,14 @@ def _deliver(state, pid, n_groups, plan, n_conns, ring, k_lo, k_hi, offs, lane, 
                 if TRACE >= 3:
                     n_ev = mark(trace, n_ev, 22, 0, TRACE_CAP)
             # the delivered cell's blocks back on the group's free stack
-            tp = _release_cell(table, stack, tp, pid, cell, held, nblk, lost_v, LV, nb, NUM_WARPS, chk, k,
-                               ARENA_CHECK)
+            tp = _release_cell(table, stack, tp, pid, cell, held, nblk, lost_v, keep_n, LV, nb, NUM_WARPS, chk,
+                               k, ARENA_CHECK)
             if TRACE >= 3:
                 n_ev = mark(trace, n_ev, 23, pin_s(tp), TRACE_CAP)
             gl.store(run_count + cell, 0)
+        # the group's stats word: the records it logged | that need << 24 (the run's status, the sizer)
+        sw = stats + 2 * pid + 1
+        gl.store(sw, (gl.load(sw) & 0xFFFFFF) | (gl.minimum(need, 127) << 24))
     gl.store(top + pid, tp)
     state = _state_from_rows(state, GROUP_SIZE, LN)
     received = _from_rows(received, GROUP_SIZE, LN)

@@ -9,7 +9,11 @@ run that doesn't fit stops and reruns (naer2/sim/recovery.py). The policy only: 
 
 import math
 
-from ..ring import FLAG_STOPPED, MAX_BLOCKS, RESERVE
+import numpy as np
+
+from ..ring import FLAG_STOPPED, MAX_BLOCKS
+
+NEED_BINS = 128  # (a need: 7 bits of a group's status word, fused.py _deliver)
 
 
 class RingSizer:
@@ -24,18 +28,34 @@ class RingSizer:
         self.reset()
 
     def reset(self) -> None:
-        """(A new ring) the most blocks / log records any run needed, and the runs judged, since the last
-        shrink check."""
+        """(A new ring) the most blocks / log records any run needed, the runs judged, and the blocks the groups'
+        delivered slots filled (a histogram: per group and run the most of its slots'), since the last shrink
+        check."""
         self._window = [0, 0, 0]
+        self._needs = np.zeros(NEED_BINS, np.int64)
 
-    def follow(self, ring, blocks: int, most: int, run_id: int, n_runs: int) -> bool:
+    def follow(self, ring, blocks: int, most: int, run_id: int, n_runs: int, need=None) -> bool:
         """The ring following what complete runs needed -- n_runs of them, run_id the last (the most blocks any
-        group held, the most records any group logged). Whether a resize is wanted now."""
+        group held, the most records any group logged; a slotted ring's `need`: the histogram of the blocks its
+        groups' delivered slots filled, per group and run the most of its slots', Ledger.judge). Whether a
+        resize is wanted now.
+
+        The blocks a delivered slot keeps (Ring.keep: fused.py _release_cell) settle on the median of the
+        shrink window's filled slots (`need` past 0), set at each window's end: a slot that keeps what it
+        filled starts its next run without popping more, one that fills more pops the rest. Not the most a
+        slot filled: a rare slot's peak would raise every slot's keep -- the arena grown for blocks nobody fills
+        (PD14: keep 2 <-> 4, a resize a window, 2026-11-29). From 0: PD14's slots fill ~2 blocks, a long ring's
+        sparse ones 1."""
         w = self._window
         w[0], w[1], w[2] = max(w[0], blocks), max(w[1], most), w[2] + n_runs
+        if need is not None:
+            self._needs += need
         nb, log_cap = self._sizes(ring, blocks, most)
         grew = nb > ring.n_blocks or log_cap > ring.log_cap
         if not grew and w[2] >= self.shrink_window:
+            keep = self._median_need()
+            if not ring.queues and keep != ring.keep:
+                ring.set_keep(keep)
             floor_nb, floor_log = self._floors(ring)
             if w[0] * self.grow_at < ring.n_blocks / 2:
                 nb = max(math.ceil(w[0] * self.grow_to), floor_nb)
@@ -55,7 +75,7 @@ class RingSizer:
         pass when it stops (21 passes -> 8). (Growing a ring that stops again by more as well cut no time, and
         raised the device's peak: 2026-11-28.)"""
         stats = ring.stats.cpu()
-        blocks, most = int(stats[:, 0].max()), int(stats[:, 1].max())
+        blocks, most = int(stats[:, 0].max()), int((stats[:, 1] & 0xFFFFFF).max())  # (bits 24 on: a need)
         if not int(ring.flags[FLAG_STOPPED]):
             if self.wanted is None:
                 nb, log_cap = self._sizes(ring, blocks, most)
@@ -87,12 +107,18 @@ class RingSizer:
         elif grew[1]:
             self.growths.append((at, "log", log_cap))
 
+    def _median_need(self) -> int:
+        """The median of the window's filled slots (the need histogram past 0; none: 0)."""
+        filled = self._needs[1:]
+        n = int(filled.sum())
+        return 0 if n == 0 else int(np.searchsorted(np.cumsum(filled), (n + 1) // 2)) + 1
+
     @staticmethod
     def _floors(ring) -> tuple[int, int]:
-        """The smallest arena (every slot its reserve, a partly used block, one more) and log (a group's:
+        """The smallest arena (every slot its kept blocks, Ring.keep, a partly used block, one more) and log (a group's:
         a block for every fourth slot -- PD14's quiet groups log up to ~200 records a run, yet a log at one
         block followed their swings with twice the resizes; a burst stops a run at worst)."""
-        return ring.n_slots * (RESERVE + 1) + 1, ring.block * max(ring.n_slots // 4, 1)
+        return ring.n_slots * (ring.keep + 1) + 1, ring.block * max(ring.n_slots // 4, 1)
 
     def _sizes(self, ring, blocks: int, most: int) -> tuple[int, int]:
         """The arena and log sizes for a run's need -- grown to need x grow_to where need x grow_at

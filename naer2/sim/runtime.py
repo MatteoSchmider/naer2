@@ -43,7 +43,7 @@ import triton
 from triton import knobs
 
 from ..history import EmissionHistory
-from ..ring import RESERVE, Ring
+from ..ring import Ring
 from ..schedule import write_entry
 from ..trace import Trace
 from ..transpiler.templates.fused import FUSED_TRACE_TAGS, WALK, FusedPlan
@@ -140,7 +140,7 @@ class PopulationRuntime:
     def connect(self, sources: list, topologies: list, n_slots: int, slot_width: float = 0.1, log_cap: int = 0,
                 arena: tuple[int, int] | None = None, min_delays: list[float] | None = None, queues: bool = False):
         """arena: (block, blocks per group) of the ring (Ring; default: 256-record blocks, the smallest arena --
-        every slot's reserve and one more -- grown to the runs' need). min_delays: per connection its minimum
+        a block a slot and one more -- grown to the runs' need). min_delays: per connection its minimum
         delay as the host schedules with it (a gated run's due time; default 0). queues: a queue per connection
         (n_slots: the connections; fused.py _pull_queues); else the slotted ring, its sources' emission uniform
         (fused.py _pull). log_cap: the delivery log's records (a development aid; 0: none)."""
@@ -152,7 +152,7 @@ class PopulationRuntime:
         self.ledger.judge_pending(wait=True)  # (the old ring's)
         self.queues = queues
         self.ring = Ring(self.n_groups, n_slots, slot_width, self.device,
-                         arena or (256, n_slots * (RESERVE + 1) + 1), queues=queues)
+                         arena or (256, n_slots + 1), queues=queues)
         self.wmark = torch.full((self.n_groups,), -math.inf, device=self.device)
         self.plan = FusedPlan([s.history for s in sources], topologies, self.n_groups, self.device,
                               min_delays=min_delays)
@@ -304,11 +304,11 @@ class PopulationRuntime:
                              f"(at most {most}: a replicated layout loses spikes, see PopulationRuntime._warps)")
         return num_warps
 
-    def ran(self, blocks: int, most: int, lost: int, run_id: int, n_runs: int) -> None:
+    def ran(self, blocks: int, most: int, lost: int, run_id: int, n_runs: int, need=None) -> None:
         """(Ledger.judge) n_runs runs complete, run_id the last: the ring follows their need (RingSizer.follow;
         lost: their lost bits -- links lost, raised by check()); a resize wanted is applied now, the device
         drained (Recovery.resize)."""
-        if self.sizer.follow(self.ring, blocks, most, run_id, n_runs):
+        if self.sizer.follow(self.ring, blocks, most, run_id, n_runs, need):
             self.recovery.resize()
 
     # ---- the device's positions (readbacks)

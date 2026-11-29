@@ -16,10 +16,10 @@ consumed from its head (the queue heads).
 
 Where the runs live: every group's runs in one ARENA of fixed-size blocks,
 a run taking blocks as it fills (its block table) and giving them back when
-delivered (a free stack per group). A slot's run keeps RESERVE blocks for
-good, fixed by its slot -- in quiet activity a run hardly ever outgrows
-them, so records go where plain arithmetic says. Past them, the pull writes
-into the group's overflow log (shared by its cells: a run's burst lands in a
+delivered (a free stack per group) -- but its first `keep` (the ring's: a
+delivered slot's next run starts with them; the sizer settles keep on what
+the slots hold, starting from 0: naer2/sim/sizing.py). Past the blocks a
+run holds, the pull writes into the group's overflow log (shared by its cells: a run's burst lands in a
 few of them) and moves the records into new blocks once, after its last
 barrier (fused.py: _append_links, _arena_fixup). The host
 sizes the arenas and logs from every run's need (PopulationRuntime: grown
@@ -48,10 +48,6 @@ import triton.language as tl
 # host resizes and reruns it)
 _N_FLAGS = 4
 FLAG_STOPPED = 3
-# the blocks every slot's run keeps -- it starts with them, and keeps them when delivered. PD14 (256-record blocks):
-# a quiet slot ends its life with ~220-360 records, so 2 blocks cover it and a quiet run hardly ever takes a new one
-# (each a barrier in the pull); could follow the network's arrival rate x delay (Little's law) instead
-RESERVE = 2
 # the pull's LDS counter per slot: count | blocks held << CNT_BITS (both come back with every claim); so a run
 # holds at most MAX_BLOCKS blocks and 2**CNT_BITS - 1 records
 CNT_BITS = 20
@@ -89,7 +85,8 @@ _REGIONS = ("records", "run counts", "queue heads", "flags", "lost", "group stat
             "block tables", "free stacks", "stack tops", "block counts", "log records")
 # header words: the regions' offsets (Ring.header: addresses; but the log records'), then these sizes
 _H_FLAGS, _H_STATS, _H_DONE = 3, 5, 6
-_H_SIZES = len(_REGIONS) - 1  # log records (an index from the records), log cap, run cap, blocks per group
+_H_SIZES = len(_REGIONS) - 1  # log records (an index from the records), log cap, run cap, blocks per group, keep
+H_KEEP = _H_SIZES + 4  # (the blocks a delivered slot keeps: Ring.keep, fused.py _release_cell)
 # (flags, lost, the group stats and the groups done are contiguous: the run's status, Ring.status, one copy to the
 # host per run)
 _HEADER = 32
@@ -140,15 +137,14 @@ class Ring:
                  log_cap: int | None = None, queues: bool = False):
         """arena: (block, n_blocks) -- every group's runs in one arena of n_blocks blocks of `block` records, a
         run taking blocks as it fills (through its block table) and giving them back once delivered; a run can
-        grow to the whole arena. Every run keeps RESERVE blocks (it starts with them, and keeps them when
-        delivered), so an arena needs more than n_slots x RESERVE blocks. log_cap: records a group's overflow
-        log takes per run (default: default_log_cap). queues: the cells are queues (one a connection, consumed from
+        grow to the whole arena; a delivered one keeps its first `keep` (0 at first: set_keep). log_cap: records
+        a group's overflow log takes per run (default: default_log_cap). queues: the cells are queues (one a connection, consumed from
         their heads: fused.py _pull_queues) -- a shrink keeps them without holes (resize)."""
         self.n_groups, self.n_slots, self.slot_width, self.queues = n_groups, n_slots, slot_width, queues
         self.block, self.n_blocks = arena
-        if self.block <= 0 or self.block % 4 or self.n_blocks <= n_slots * RESERVE:
-            raise ValueError("a block is a positive multiple of 4 records, and an arena more blocks than its "
-                             "slots' reserves")
+        self.keep = 0
+        if self.block <= 0 or self.block % 4 or self.n_blocks < 1:
+            raise ValueError("a block is a positive multiple of 4 records, and an arena at least one block")
         self.log_cap = log_cap if log_cap is not None else default_log_cap(self.block, self.n_blocks, n_slots)
         self.version = 0  # resizes so far (what was built from the tables -- the arena check's counts -- follows it)
         # what the kernels take: every region's address and the sizes (_ring), here for the ring's life
@@ -193,7 +189,7 @@ class Ring:
         return off, words, o
 
     def _allocate(self, device, zero_records: bool = True) -> None:
-        """A new buffer, initialized: its offsets, the tables (every run its reserve) -- and the header pointed
+        """A new buffer, initialized: its offsets, the tables (empty: every block free) -- and the header pointed
         at it (in stream order: the runs after it read the new buffer). zero_records False: the records and the
         overflow logs left as they come (a resize copies its own over them; past the counts, nothing reads a
         record), every other region zeroed."""
@@ -206,20 +202,23 @@ class Ring:
             buf[:off["records"]].zero_()
             buf[off["records"] + words["records"]:off["log records"]].zero_()
         self._bind(buf, off, words)
-        sizes = [(off["log records"] - off["records"]) // 4, self.log_cap, self.run_cap, nb]
-        self.buf[:_H_SIZES + 4] = torch.tensor([off[n] for n in _REGIONS[:-1]] + sizes, dtype=torch.int32)
+        sizes = [(off["log records"] - off["records"]) // 4, self.log_cap, self.run_cap, nb, self.keep]
+        self.buf[:_H_SIZES + 5] = torch.tensor([off[n] for n in _REGIONS[:-1]] + sizes, dtype=torch.int32)
         base = buf.data_ptr()
-        self.header[:_H_SIZES + 4].copy_(torch.tensor([base + 4 * off[n] for n in _REGIONS[:-1]] + sizes,
+        self.header[:_H_SIZES + 5].copy_(torch.tensor([base + 4 * off[n] for n in _REGIONS[:-1]] + sizes,
                                                       dtype=torch.int64))
         self.table.fill_(-1)
-        # every run its reserved blocks (slot s of a group: blocks s * R .. (s + 1) * R), the rest free
-        R = RESERVE
-        self.table[:, :R] = torch.arange(self.n_slots * R, device=device, dtype=torch.int32).view(
-            self.n_slots, R).repeat(g, 1)
-        self.nblk.fill_(R)
-        free = nb - self.n_slots * R
-        self.stack[:, :free] = torch.arange(self.n_slots * R, nb, device=device, dtype=torch.int32)
-        self.top.fill_(free)
+        self.nblk.zero_()
+        self.stack.copy_(torch.arange(nb, device=device, dtype=torch.int32).expand(g, -1))
+        self.top.fill_(nb)
+
+    def set_keep(self, keep: int) -> None:
+        """The blocks a delivered slot keeps for its next run, from its next delivery on (fused.py _release_cell:
+        a slot holding more frees the rest then; one holding fewer keeps what it has) -- the header's word, read
+        by every run (captured windows too), no resize."""
+        self.keep = int(keep)
+        self.header[H_KEEP] = self.keep
+        self.buf[H_KEEP] = self.keep
 
     def _bind(self, buf: torch.Tensor, off: dict, words: dict) -> None:
         """buf the ring's buffer, its regions' views into it."""
@@ -245,7 +244,7 @@ class Ring:
         (between runs: the logs are empty), keeping what the ring holds. Growing (or keeping) the arena:
         every block keeps its id -- the records copy over as they are (one copy of the old arena), the tables
         too, the new ids join the free stacks. Shrinking: the blocks in use -- every run's first nblk -- are
-        renumbered: the reserve keeps its fixed ids, the rest follow it in order; their records copy over, the
+        renumbered, in order; their records copy over, the
         tables are remapped, the free stacks hold every other id. All on the device, in stream order (no host
         sync). A shrink below the blocks in use loses the ones that don't fit, the lost flag and flag 0 set (the
         runtime never asks for one): a slot's run keeps them marked missing (-1: delivery skips their records,
@@ -253,9 +252,9 @@ class Ring:
         past them (a queue is consumed in order, as a prefix: fused.py _merge_segments). A new buffer,
         the header pointed at it: the kernels (a launch's arguments, a captured window) hold the header alone."""
         n_blocks, log_cap = n_blocks or self.n_blocks, log_cap or self.log_cap
-        g, S, B, R = self.n_groups, self.n_slots, self.block, RESERVE
-        if n_blocks <= S * R:
-            raise ValueError("an arena needs more blocks than its slots' reserves")
+        g, S, B = self.n_groups, self.n_slots, self.block
+        if n_blocks < 1:
+            raise ValueError("an arena needs a block at least")
         dev, cells, nb = self.buf.device, g * S, self.n_blocks
         if n_blocks >= nb:
             self._grow_arena(n_blocks, log_cap)
@@ -271,9 +270,7 @@ class Ring:
         dump = g * nb
         used.index_fill_(0, torch.where(in_table, group[:, None] * nb + table.clamp(min=0), dump).flatten(), True)
         used = used[:dump].view(g, nb)
-        reserve = col[None, :] < S * R
-        movable = used & ~reserve
-        new_id = torch.where(reserve, col[None, :], S * R + torch.cumsum(movable.long(), 1) - 1)  # [g, nb]
+        new_id = torch.cumsum(used.long(), 1) - 1  # [g, nb]: the blocks in use renumbered in order
         fits = new_id < n_blocks
         dropped = (used & ~fits).any()
         self.n_blocks, self.log_cap = n_blocks, log_cap

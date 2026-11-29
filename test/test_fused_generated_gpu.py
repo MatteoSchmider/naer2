@@ -19,7 +19,6 @@ import pytest
 import torch
 
 import naer2 as n2
-from naer2.ring import RESERVE
 from naer2.sim.runtime import PopulationRuntime
 from naer2.transpiler.templates.fused_template import FusedKernelTemplate
 from test.edges import plastic_synapse, static_synapse
@@ -55,7 +54,7 @@ def _connect(gen, dst_pop, conns, srcs, topos, log_cap=0):
     value (SPIKES.md: any sources), else the slotted ring (8 slots of 0.1 ms: uniform sources). log_cap: the
     delivery log's records."""
     if dst_pop._queues():
-        gen.connect(srcs, topos, len(conns), arena=(256, len(conns) * (RESERVE + 1) + 9),
+        gen.connect(srcs, topos, len(conns), arena=(256, len(conns) * 3 + 9),
                     min_delays=[dst_pop._min_delay(c) for c in conns], queues=True, log_cap=log_cap)
     else:
         gen.connect(srcs, topos, n_slots=8, log_cap=log_cap)
