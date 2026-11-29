@@ -78,6 +78,7 @@ class WindowGraph:
             self.staging.append({key: torch.from_numpy(rows.copy()).pin_memory() for key, rows in schedule.rows.items()})
             self.graphs.append(graph)
         self._turn = 0
+        self.done = [torch.cuda.Event(), torch.cuda.Event()]  # (past each turn's replay: WindowPart.done)
 
     @staticmethod
     def _fused_params(fused, runs, buffers, status) -> list:
@@ -126,6 +127,8 @@ class WindowGraph:
             stage.numpy()[:, 7] = self._slots[key]  # (each run's status row: its entry's index)
             buffers[key].copy_(stage, non_blocking=True)
         self.graphs[turn].replay()
+        done = self.done[turn]  # (the turn's window judged before the turn replays again: the event is free)
+        done.record()
         # the window's runs pending as one per runtime (judged together), one journal entry for a rerun
         status, status_host = self.status[turn], self.status_host[turn]
         window = Window(lambda: [[(pop._runtime, i, run_id) for pop, i, run_id in runs] for runs in schedule.launches],
@@ -133,5 +136,5 @@ class WindowGraph:
         for key, rows in schedule.rows.items():
             rt = self._rts[key]
             rt.ledger.launched_window(WindowPart(window, rows[:, 0].astype(np.int64), self._slots[key], buffers[key],
-                                       status[key], status_host[key]))
+                                       status[key], status_host[key], done))
         next(iter(self._rts.values())).recovery.launched_window(window)

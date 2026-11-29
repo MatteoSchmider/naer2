@@ -41,11 +41,12 @@ class WindowPart:
     entries' indices in the window's entry buffer, the status rows its kernels wrote (device) and the window's
     last node copied to the host -- judged together."""
 
-    __slots__ = ("window", "run_ids", "entries", "sched", "status", "status_host")
+    __slots__ = ("window", "run_ids", "entries", "sched", "status", "status_host", "done")
 
-    def __init__(self, window, run_ids, entries, sched, status, status_host):
+    def __init__(self, window, run_ids, entries, sched, status, status_host, done=None):
         self.window, self.run_ids, self.entries = window, run_ids, entries
         self.sched, self.status, self.status_host = sched, status, status_host
+        self.done = done  # (a CUDA event past the window's last node: its statuses on the host by then)
 
     def __len__(self) -> int:
         return len(self.run_ids)
@@ -139,7 +140,11 @@ class Ledger:
     def _wait_landed(self, run) -> None:
         """Until run `run`'s status has landed (a run id, or a window part): polling the host a little, then
         waiting for the device (its kernels done, their stores visible) -- a kernel that didn't write raises,
-        it doesn't hang."""
+        it doesn't hang. A replayed window's part: for its window alone (its event, WindowPart.done), not the
+        device -- a drain would wait for the window replayed after it too, the GPU idle while the host fills
+        the next (Brunel 10k: ~21 us a round over the GPU's ~256)."""
+        if isinstance(run, WindowPart) and run.done is not None and not self._landed(run):
+            run.done.synchronize()
         deadline = time.perf_counter() + 2e-3
         while not self._landed(run):
             if time.perf_counter() > deadline:

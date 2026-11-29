@@ -15,7 +15,7 @@ Every launch the same bookkeeping (launch_round): its status slot judged free, t
 until known complete (naer2/sim/ledger.py, recovery.py) -- a captured window's runs as one part per runtime
 after each replay instead. A window's runs take status slots for two windows (one in flight while the next is
 filled); after it, the runtimes move on past it and an event-driven population's ring position comes back from
-the device (only its gated kernels know which ran).
+the device when the host needs it (only its gated kernels know which ran).
 """
 
 import torch
@@ -178,10 +178,11 @@ class Executor:
 
     def _done_window(self, schedule) -> None:
         """After a window's launches: the runtimes moved on past it (run ids, ring positions); an event-driven
-        population's ring position from the device (its gated runs': only their kernels know which ran)."""
+        population's ring position the device's (its gated runs': only their kernels know which ran) -- read
+        back when the host next needs it (a stepped run, a pending-arrival scan: PopulationRuntime.
+        ring_pos_on_device), not here: a window's gated runs start from the device's own position
+        (fused.py _run_from), so the next window is planned and filled while this one runs, no drain."""
         schedule.commit()
-        gated = [pop for pop in self.network.populations if pop._event_driven and pop.incoming]
-        if gated:
-            torch.cuda.synchronize()
-            for pop in gated:
-                pop._runtime.sync_ring_pos()
+        for pop in self.network.populations:
+            if pop._event_driven and pop.incoming:
+                pop._runtime.ring_pos_on_device = True

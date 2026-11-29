@@ -36,8 +36,6 @@ Open points by priority. Sizes: **S** hours, **M** a day or two, **L** a project
   event-driven network -- an update() source without a clock (PD14's neurons) counts as one slot width there (its
   true bound is loose: 2-3x PD14's 0.1); a gated run's start at its due time costs the PD14 kernel one VGPR (AMD
   ISA: 105 -> 106; to time on the 4090).
-- **[M] Planning and execution in one pass**: a captured or planned window walks its rounds twice (plan(), then
-  the launch or the entries); one pass could do both (the scheduler's rounds() feeding the executor directly).
 - **[S-M] The step path's schedule entries** are read from pinned host memory (the direct schedule): 1-5 us of
   every program's start, growing with the programs (uncached PCIe reads; limitations.md) -- in device memory, if
   stepping still matters next to captured windows. Low priority.
@@ -80,6 +78,9 @@ Open points by priority. Sizes: **S** hours, **M** a day or two, **L** a project
 
 ## 4. Later -- reproducibility, tuning, comparison (PLAN.md, phase 4)
 
+- **[S] Planning and execution in one pass**: a captured or planned window walks its rounds twice (plan(), then
+  the entries: Schedule); one pass could do both -- the second walk ~6 us a round on Brunel 10k, ~20 on
+  `tools/history_depth.py`'s network (2026-11-29), hidden under the GPU wherever a round's GPU time is larger.
 - **[S] Empty source runs needn't be read**: the consumer's overrun check counts any gap in run ids; a run's
   header naming its source's previous run with spikes would let a gap of empty runs pass, and spare the intake
   runs for them (`Scheduler.take`) -- a detail, for event-driven networks with mostly silent sources.

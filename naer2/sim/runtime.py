@@ -122,7 +122,8 @@ class PopulationRuntime:
         self._chk, self._chk_key = None, None
         self.trace = None
         self.overrun = torch.zeros(1, device=self.device, dtype=torch.int32)
-        self.ring_pos_on_device = False  # (the last run an intake run: its delivery position the device's)
+        self.ring_pos_on_device = False  # (its delivery position the device's: after a planned window, a stepped
+        # intake run -- their gated runs decide what they deliver; read back when needed, sync_ring_pos)
         self._launchers = {}
         self.recovery = recovery(self.device)
         self.ledger = Ledger(self, self.n_groups, self.device)
