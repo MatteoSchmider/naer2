@@ -104,7 +104,7 @@ def _fused_plan(plan, n_conns):
         addr, addr + n_conns, addr + 2 * n_conns, addr + 3 * n_conns,  # history, topology, link_target, attrs
         addr + 4 * n_conns,                                            # group directory
         base, base + n_conns, base + 2 * n_conns,                      # history cap, topology n_sources, n_segments
-        base + 3 * n_conns, base + 4 * n_conns,                        # topology n_buckets, n_links
+        base + 3 * n_conns, base + 4 * n_conns,                        # topology n_buckets (| width << 24), n_links
         base + 6 * n_conns, base + 7 * n_conns,                        # directory n_pairs, words per source
         base + 8 * n_conns,                                            # last-read run ids [2, n_conns]
     )
@@ -153,11 +153,12 @@ class FusedPlan:
         dirs = [t.directory() for t in topologies]
         plan[: 10 * n].view(torch.int64)[:] = torch.tensor(
             [h.buf.data_ptr() for h in histories] + [t.buf.data_ptr() for t in topologies]
-            + [a[1] for a in links] + [a[2] for a in links] + [d[0].data_ptr() for d in dirs], dtype=torch.int64)
+            + [a[0] for a in links] + [a[1] for a in links] + [d[0].data_ptr() for d in dirs], dtype=torch.int64)
         max_segs = [int(t.seg_offsets.diff().max()) if t.n_sources else 0 for t in topologies]
         for i, values in enumerate((
             [h.R for h in histories], [t.n_sources for t in topologies], [t.n_segments for t in topologies],
-            [t.n_buckets for t in topologies], [t.n_links for t in topologies], max_segs,
+            # (n_buckets: with its offsets' width code, 0 / 1 / 2 bytes, << 24 -- the slotted pull's: _pull)
+            [t.n_buckets | (t.offset_bits // 8) << 24 for t in topologies], [t.n_links for t in topologies], max_segs,
             [d[1] for d in dirs], [d[2] for d in dirs],
         )):
             plan[(10 + i) * n:(11 + i) * n] = torch.tensor(values, dtype=torch.int32)
@@ -196,22 +197,56 @@ def _popcount(x):
 
 
 @gluon.jit
-def _segments_of(s, tv, g, dir_offs, dir_first, dir_words, W):
-    """Per spike (source s), its segments into group g as [a, b), through
-    the topology's group directory: three dependent steps (bitmap word +
-    directory offset -> the pair's first segment and the next pair's -> the
-    segments); a clear bit stops after the first. (Two interleaved binary
-    searches over the source's segments instead were ~30% slower, PD14.)"""
+def _segments_of(s, tv, g, dir_offs, dir_ent, dir_words, W):
+    """Per spike (source s), its segments into group g as [a, b) and their
+    links as [lb, le), through the topology's group directory: three
+    dependent steps (bitmap word + directory offset -> the pair's entry and
+    the next pair's: first segment | first link << 32 -> the segments); a
+    clear bit stops after the first. (Two interleaved binary searches over
+    the source's segments instead were ~30% slower, PD14.)"""
+    pair, has = _pair_of(s, tv, g, dir_offs, dir_words, W)
+    e0 = gl.load(dir_ent + pair, mask=has, other=0)
+    e1 = gl.load(dir_ent + pair + 1, mask=has, other=0)
+    a, b = (e0 & 0xFFFFFFFF).to(gl.int32), (e1 & 0xFFFFFFFF).to(gl.int32)
+    return a, b, (e0 >> 32).to(gl.int32), (e1 >> 32).to(gl.int32)
+
+
+@gluon.jit
+def _links_of(s, tv, g, dir_offs, dir_ent, dir_words, W):
+    """_segments_of's links alone, [lb, le) (lb == le: none) -- the entries' upper words, 32-bit loads (a
+    queue's pull: one segment a pair, no segment index needed)."""
+    pair, has = _pair_of(s, tv, g, dir_offs, dir_words, W)
+    e32 = dir_ent.to(gl.pointer_type(gl.int32))
+    lb = gl.load(e32 + 2 * pair + 1, mask=has, other=0)
+    return lb, gl.load(e32 + 2 * pair + 3, mask=has, other=0)
+
+
+@gluon.jit
+def _pair_of(s, tv, g, dir_offs, dir_words, W):
+    """(pair, whether source s reaches group g): the directory's bitmap word and offset (_segments_of)."""
     bit = g % 32
     at = 2 * (s * W + g // 32)
     wb = gl.load(dir_words + at, mask=tv, other=0)
     pre = gl.load(dir_words + at + 1, mask=tv, other=0)
     po = gl.load(dir_offs + s, mask=tv, other=0)
     has = tv & (((wb >> bit) & 1) != 0)
-    pair = po + pre + _popcount(wb & ((1 << bit) - 1))
-    a = gl.load(dir_first + pair, mask=has, other=0)
-    b = gl.load(dir_first + pair + 1, mask=has, other=0)
-    return a, b
+    return po + pre + _popcount(wb & ((1 << bit) - 1)), has
+
+
+@gluon.jit
+def _seg_offset(off_p, code, i, m):
+    """Segment i's first link in its pair (SimulationTopology.seg_off): code 1 a byte a segment, 2 two, 0 none
+    (one segment a pair: 0)."""
+    return _packed(off_p, i, code, m & (code > 0)) & ((1 << (8 * code)) - 1)
+
+
+@gluon.jit
+def _packed(p, i, code, m):
+    """Entry i of a packed array of code-byte entries (1 or 2) in int32 words at p, unmasked: its word shifted
+    down to it (word i >> (3 - code), without the bit position: an int32 past 2**27 entries)."""
+    lw = 3 - code  # (log2 of the entries a word)
+    word = gl.load(p + (i >> lw), mask=m, other=0)
+    return word >> ((i & ((1 << lw) - 1)) << (code + 2))
 
 
 @gluon.jit
@@ -450,9 +485,10 @@ def _link_record(rec0, word, blk, j, w, n_l, lo_l, base, lim, l_at, l_end, tag_h
 
 
 @gluon.jit
-def _tile_segments(f0, n_pairs, lane, t_first, t_a, t_gb, t_st, SPK: gl.constexpr):
+def _tile_segments(f0, n_pairs, lane, t_first, t_a, t_b, t_lb, t_le, t_gb, t_off, SPK: gl.constexpr):
     """Tile f0's lanes: each its (spike, segment) pair -- its spike by binary search over the spikes' first
-    pairs -- and the segment's delay bucket and link range. Returns (fl, ok, sp, seg, gb, lo_l, n_l)."""
+    pairs -- and the segment's delay bucket and link range (its pair's first link + its offset, to the next
+    segment's or, its pair's last, the pair's end: _segments_of). Returns (fl, ok, sp, seg, gb, lo_l, n_l)."""
     fl = f0 + lane
     ok = fl < n_pairs
     sp = gl.zeros_like(fl)
@@ -463,17 +499,21 @@ def _tile_segments(f0, n_pairs, lane, t_first, t_a, t_gb, t_st, SPK: gl.constexp
     # its bucket: a byte (two where the table's address has its low bit set: SimulationTopology.seg_bucket)
     bk = t_gb.gather(sp, 0)
     wide = (bk & 1).to(gl.int32)
-    bit = seg << (3 + wide)
-    word = gl.load((bk - wide).to(gl.pointer_type(gl.int32)) + (bit >> 5), mask=ok, other=0)
-    gb = (word >> (bit & 31)) & ((256 << (8 * wide)) - 1)
-    stp = t_st.gather(sp, 0).to(gl.pointer_type(gl.int32))
-    lo_l = gl.load(stp + seg, mask=ok, other=0)
-    n_l = gl.load(stp + seg + 1, mask=ok, other=0) - lo_l
+    gb = _packed((bk - wide).to(gl.pointer_type(gl.int32)), seg, 1 + wide, ok) & ((256 << (8 * wide)) - 1)
+    ov = t_off.gather(sp, 0)  # (the offsets' words: their address, its low two bits their width's code)
+    code = (ov & 3).to(gl.int32)
+    off_p = (ov - code).to(gl.pointer_type(gl.int32))
+    lb = t_lb.gather(sp, 0)
+    nxt = ok & (seg + 1 < t_b.gather(sp, 0))
+    lo_l = lb + _seg_offset(off_p, code, seg, ok)
+    hi_l = gl.where(nxt, lb + _seg_offset(off_p, code, seg + 1, nxt), t_le.gather(sp, 0))
+    n_l = gl.where(ok, hi_l - lo_l, 0)
     return fl, ok, sp, seg, gb, lo_l, n_l
 
 
 @gluon.jit
-def _append_links(s, e, take, c, a, b, seg_start, seg_gb, bucket_mean, link_tgt, s_cnt, log_cnt, g, k_lo, slot_width,
+def _append_links(s, e, take, c, a, b, lb, le, seg_off, seg_gb, bucket_mean, link_tgt, s_cnt, log_cnt, g, k_lo,
+                  slot_width,
                   rec_time, rec_src, rec_lo, rec_n, flags, trace, n_ev, table, log_rec, log_tag, ovf_cap,
                   N_SLOTS: gl.constexpr, run_cap, LP2: gl.constexpr, LM: gl.constexpr,
                   SPK: gl.constexpr, MSEG: gl.constexpr,
@@ -505,7 +545,10 @@ def _append_links(s, e, take, c, a, b, seg_start, seg_gb, bucket_mean, link_tgt,
     t_e = _table(e + zero.to(gl.float32), SMT)
     t_srcw = _table(srcw_s, SMT)
     t_gb = _table(seg_gb + zero.to(gl.int64), SMT)
-    t_st = _table((seg_start + zero).to(gl.int64), SMT)
+    t_b = _table(b + zero, SMT)
+    t_lb = _table(lb + zero, SMT)
+    t_le = _table(le + zero, SMT)
+    t_off = _table(seg_off + zero.to(gl.int64), SMT)
     t_mean = _table((bucket_mean + zero).to(gl.int64), SMT)
     t_lt = _table((link_tgt + zero).to(gl.int64), SMT)
     gl.barrier()
@@ -513,7 +556,8 @@ def _append_links(s, e, take, c, a, b, seg_start, seg_gb, bucket_mean, link_tgt,
     for f0 in range(0, n_pairs, T):
         # (the next tile's segments loaded here, before this tile's claim and stores -- a pipeline over the
         # tiles -- was no faster on the 4090, with registers to spare or not: limitations.md)
-        fl, ok, sp, seg, gb, lo_l, n_l = _tile_segments(f0, n_pairs, lane, t_first, t_a, t_gb, t_st, SPK)
+        fl, ok, sp, seg, gb, lo_l, n_l = _tile_segments(f0, n_pairs, lane, t_first, t_a, t_b, t_lb, t_le, t_gb,
+                                                         t_off, SPK)
         e1 = t_e.gather(sp, 0)
         srcw2 = t_srcw.gather(sp, 0)
         if TRACE >= 3:
@@ -1350,13 +1394,14 @@ def _pull(pid, n_groups, plan, n_conns, ring, wmark_ptr, oflags, ctl, k_lo, slot
     # per (connection, slot) pair, everything a spike's decode needs, as read-only LDS tables: a
     # spike looks its pair's values up directly (no barriers, no layout conversions per block)
     # (the plan's per-pair values: loaded first thing, _pull_headers)
-    tb_j, nsrc_j, nseg_j, nbkt_j, dbuf_j, dpairs_j, dwords_j, ltp_j = topo
-    _j_offs, j_start, j_bkt, j_mean = topology_ptrs(tb_j.to(gl.pointer_type(gl.int32)), nsrc_j, nseg_j, nbkt_j)
+    tb_j, nsrc_j, nseg_j, nbkt_w, dbuf_j, dpairs_j, dwords_j, ltp_j = topo
+    nbkt_j, ocode_j = nbkt_w & 0xFFFFFF, nbkt_w >> 24  # (the plan's word: its offsets' width code << 24, FusedPlan)
+    _j_offs, j_bkt, j_off, j_mean = topology_ptrs(tb_j.to(gl.pointer_type(gl.int32)), nsrc_j, nseg_j, nbkt_j)
     j_doffs, j_dfirst, j_dwords = directory_ptrs(dbuf_j.to(gl.pointer_type(gl.int32)), nsrc_j, dpairs_j)
     tab_node = _table(node_addr, SM)
     tab_time = _table(time_addr, SM)
     tab_wend = _table(wend, SM)
-    tab_start = _table(j_start.to(gl.int64), SM)
+    tab_off = _table(j_off.to(gl.int64) | ocode_j.to(gl.int64), SM)  # (the offsets' words | their width code)
     # the segments' buckets: their words' address, its low bit set where two bytes a bucket (past 256)
     tab_gb = _table(j_bkt.to(gl.int64) | (nbkt_j > 256).to(gl.int64), SM)
     tab_mean = _table(j_mean.to(gl.int64), SM)
@@ -1410,12 +1455,12 @@ def _pull(pid, n_groups, plan, n_conns, ring, wmark_ptr, oflags, ctl, k_lo, slot
             #   the history here, next to the spike's node and e, and travel with its records
             wend_t = tab_wend.gather(cj_t, 0)
             c_t = cj_t // KP
-            seg_start = tab_start.gather(cj_t, 0).to(gl.pointer_type(gl.int32))
+            seg_off = tab_off.gather(cj_t, 0)
             seg_gb = tab_gb.gather(cj_t, 0)  # (an address and the buckets' width bit: _tile_segments)
             bucket_mean = tab_mean.gather(cj_t, 0).to(gl.pointer_type(gl.float32))
             ltp_t = _target_ptr(tab_ltp.gather(cj_t, 0), GROUP_SIZE)
-            a, b = _segments_of(s, tv, pid, tab_doffs.gather(cj_t, 0).to(gl.pointer_type(gl.int32)),
-                                tab_dfirst.gather(cj_t, 0).to(gl.pointer_type(gl.int32)),
+            a, b, lb, le = _segments_of(s, tv, pid, tab_doffs.gather(cj_t, 0).to(gl.pointer_type(gl.int32)),
+                                tab_dfirst.gather(cj_t, 0).to(gl.pointer_type(gl.int64)),
                                 tab_dwords.gather(cj_t, 0).to(gl.pointer_type(gl.int32)),
                                 tab_W.gather(cj_t, 0))
             if TRACE >= 2:
@@ -1426,7 +1471,7 @@ def _pull(pid, n_groups, plan, n_conns, ring, wmark_ptr, oflags, ctl, k_lo, slot
             has = b > a
             violated = gl.maximum(violated, gl.max((tv & has & ~take).to(gl.int32), axis=0))
             e_max = gl.maximum(e_max, gl.max(gl.where(take & has, e, float("-inf")), axis=0))
-            n_ev = _append_links(s, e, take, c_t, a, b, seg_start, seg_gb, bucket_mean,
+            n_ev = _append_links(s, e, take, c_t, a, b, lb, le, seg_off, seg_gb, bucket_mean,
                                  ltp_t, s_cnt, stats + 2 * pid + 1, pid, k_lo, slot_width,
                                  rec_time, rec_src, rec_lo, rec_n,
                                  flags, trace, n_ev, table, log_rec, log_tag, ovf_cap, N_SLOTS, run_cap,
@@ -1540,8 +1585,8 @@ def _qbefore(e, s, g2, start, end, node_p, time_p, R_r, m):
 
 
 @gluon.jit
-def _qappend(n_w, s_se, s_sn, c, cell, tail, held, tp, lack, pid, rec0, table, stack, nb, seg_start,
-             dir_offs, dir_first, dir_words, dwords_r, lt32, LV: gl.constexpr, NUM_WARPS: gl.constexpr,
+def _qappend(n_w, s_se, s_sn, c, cell, tail, held, tp, lack, pid, rec0, table, stack, nb,
+             dir_offs, dir_ent, dir_words, dwords_r, lt32, LV: gl.constexpr, NUM_WARPS: gl.constexpr,
              GROUP_SIZE: gl.constexpr, N_SLOTS: gl.constexpr, BLOCK: gl.constexpr, chk, when,
              ARENA_CHECK: gl.constexpr):
     """A merged window's n_w spikes (s_se, s_sn: in (e, node) order), a tile at a time: each spike's segment into
@@ -1555,10 +1600,9 @@ def _qappend(n_w, s_se, s_sn, c, cell, tail, held, tp, lack, pid, rec0, table, s
         m = u < n_w
         s = s_sn.gather(gl.minimum(u, QCH - 1), 0)
         e = s_se.gather(gl.minimum(u, QCH - 1), 0)
-        a, b = _segments_of(s, m, pid, dir_offs, dir_first, dir_words, dwords_r)
-        has = m & (b > a)  # (one delay: one segment a spike and group)
-        lo_l = gl.load(seg_start + a, mask=has, other=0)
-        n_l = gl.where(has, gl.load(seg_start + a + 1, mask=has, other=0) - lo_l, 0)
+        lo_l, le = _links_of(s, m, pid, dir_offs, dir_ent, dir_words, dwords_r)
+        has = m & (le > lo_l)  # (one delay: one segment a spike and group, its links the pair's)
+        n_l = gl.where(has, le - lo_l, 0)
         # one record per spike's segment into the group: (e, source word, its first link, its links) --
         # delivery expands it (_walk_batch)
         one = has.to(gl.int32)
@@ -1639,9 +1683,7 @@ def _pull_queues(pid, n_groups, plan, n_conns, ring, oflags, ctl, round_id, pari
     before = (k_r[None, :] < k_l[:, None]) | ((k_r[None, :] == k_l[:, None]) & (cj_r[None, :] < cj_l[:, None]))
     order = gl.convert_layout(gl.sum(before.to(gl.int32), axis=1), LV)
     # per connection: its topology, and its queue's count and blocks (committed at the end)
-    tbuf_c = gl.load(topo_addr + ci, mask=cv, other=0)
     nsrc_c = gl.load(t_src_p + ci, mask=cv, other=0)
-    nseg_c = gl.load(t_seg_p + ci, mask=cv, other=0)
     dbuf_c = gl.load(dir_addr + ci, mask=cv, other=0)
     dpairs_c = gl.load(dpairs_p + ci, mask=cv, other=0)
     dwords_c = gl.load(dwords_p + ci, mask=cv, other=0)
@@ -1676,9 +1718,7 @@ def _pull_queues(pid, n_groups, plan, n_conns, ring, oflags, ctl, round_id, pari
         inv = QNB / gl.maximum(hi - lo, 1e-6)
         selc = ci == c
         nsrc_r = gl.sum(gl.where(selc, nsrc_c, 0), axis=0)
-        _so, seg_start, _sb, _bm = topology_ptrs(gl.sum(gl.where(selc, tbuf_c, 0), axis=0).to(gl.pointer_type(gl.int32)),
-                                                 nsrc_r, gl.sum(gl.where(selc, nseg_c, 0), axis=0), 0)
-        dir_offs, dir_first, dir_words = directory_ptrs(
+        dir_offs, dir_ent, dir_words = directory_ptrs(
             gl.sum(gl.where(selc, dbuf_c, 0), axis=0).to(gl.pointer_type(gl.int32)), nsrc_r,
             gl.sum(gl.where(selc, dpairs_c, 0), axis=0))
         dwords_r = gl.sum(gl.where(selc, dwords_c, 0), axis=0)
@@ -1752,7 +1792,7 @@ def _pull_queues(pid, n_groups, plan, n_conns, ring, oflags, ctl, round_id, pari
                     n_ev = mark(trace, n_ev, 12, n_k, TRACE_CAP)  # ("found": a chunk merged)
                 # 4. in that order: appended
                 tail, held, tp, lack = _qappend(n_k, s_se, s_sn, c, cell, tail, held, tp, lack, pid, rec0,
-                                                table, stack, nb, seg_start, dir_offs, dir_first, dir_words, dwords_r,
+                                                table, stack, nb, dir_offs, dir_ent, dir_words, dwords_r,
                                                 lt32, LV, NUM_WARPS, GROUP_SIZE, N_SLOTS, BLOCK, chk, round_id,
                                                 ARENA_CHECK)
                 gl.barrier()
@@ -1779,8 +1819,8 @@ def _pull_queues(pid, n_groups, plan, n_conns, ring, oflags, ctl, round_id, pari
                         s_sn.scatter(s, dst, 0)
                     gl.barrier()
                     tail, held, tp, lack = _qappend(gl.minimum(n_k - w0, QCH), s_se, s_sn, c, cell, tail,
-                                                    held, tp, lack, pid, rec0, table, stack, nb, seg_start, dir_offs,
-                                                    dir_first, dir_words, dwords_r, lt32, LV, NUM_WARPS, GROUP_SIZE,
+                                                    held, tp, lack, pid, rec0, table, stack, nb, dir_offs,
+                                                    dir_ent, dir_words, dwords_r, lt32, LV, NUM_WARPS, GROUP_SIZE,
                                                     N_SLOTS, BLOCK, chk, round_id, ARENA_CHECK)
                     gl.barrier()
             st_g = en_g

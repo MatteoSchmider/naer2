@@ -205,6 +205,48 @@ def test_delays_over_256_buckets_arrive_exactly():
     assert torch.equal(dst.runtime.n_received.cpu().long(), count)
 
 
+def test_pairs_past_256_links_take_two_byte_offsets():
+    """512-neuron groups and a dense connection: a source's links into one group (its pair) past 256, several
+    delay buckets a pair -- a segment's offset in its pair two bytes (SimulationTopology.seg_off; the pull
+    reads the width off the plan) -- and every link of a burst arrives at its target in its round, exactly."""
+    torch.manual_seed(0)
+    src, dst = commanded() * 300, PD14_neuron(K_cortical=2000) * 600
+    dst.group_size = 512
+    conn = src >> PD14_connection(0.9) >> dst
+    conn.weight = torch.rand(conn.shape)
+    delay = 0.25 + 0.1 * torch.randint(0, 4, conn.shape, generator=torch.Generator().manual_seed(12)).float()
+    conn.delay = delay
+    dst.delay_resolution = 0.1
+    dst.count_received = True
+    burst = torch.rand(300, generator=torch.Generator().manual_seed(13)) < 0.1
+    for r in range(8):
+        t = round(1.0 + 0.1 * r, 6)
+        src.fire_now = (burst if r == 0 else torch.zeros(300, dtype=torch.bool)).float()
+        src.run(t, t + 0.1, round_id=r)
+        dst.run(t, t + 0.1, round_id=r)
+        dst.runtime.settle()
+        if r == 0:  # (each segment's links in the run covering its bucket's arrival, 1.0 + its mean delay: the
+            # host's reading of the layout, SimulationTopology.segments, against the kernel's)
+            topo = dst.runtime.plan.topologies[0]
+            mean, target = topo.bucket_mean.tolist(), topo.link_target.long().tolist()
+            due = {}
+            fired = set(burst.nonzero().flatten().tolist())
+            for s_, g, b, lo, hi in topo.segments():
+                if s_ in fired:
+                    k = int(torch.floor((torch.tensor(1.0) + torch.tensor(mean[b])) / torch.tensor(0.1)))
+                    due.setdefault(k - 10, []).extend(g * 512 + (target[l] & 0xFFFF) for l in range(lo, hi))
+            want = torch.zeros(600, dtype=torch.int64)
+        for x in due.get(r, []):
+            want[x] += 1
+        assert torch.equal(dst.runtime.n_received.cpu().long(), want), r
+    dst.check()
+    topo = dst.runtime.plan.topologies[0]
+    assert topo.group_size == 512 and topo.offset_bits == 16
+    count, total = _expected(conn, burst, 600)
+    assert torch.equal(dst.runtime.n_received.cpu().long(), count)
+    assert torch.allclose(dst.runtime.received.cpu().double(), total, atol=1e-3)
+
+
 def test_a_ring_arena_shrinks_back_and_keeps_what_it_holds():
     """An arena larger than the runs need (here: started at every incoming
     link) shrinks once their need stays below 0.4 of it (need x grow_at

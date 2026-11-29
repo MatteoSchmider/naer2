@@ -47,7 +47,7 @@ def test_segments_are_exactly_the_non_empty_source_group_bucket_pieces(group_siz
         assert perm[lo:hi] == want[(s, g, b)]  # exactly its links, target order kept
         assert t.link_target[lo:hi].tolist() == [topo.target_indices[i].item() % group_size for i in perm[lo:hi]]
     assert t.seg_offsets[-1].item() == t.n_segments
-    assert t.seg_start[-1].item() == len(topo)
+    assert [s[3] for s in segs] == [0] + [s[4] for s in segs[:-1]] and segs[-1][4] == len(topo)  # tiling the links
 
 
 def test_bucket_means_and_minimum_delay():
@@ -69,6 +69,26 @@ def test_a_segment_s_bucket_takes_a_byte_up_to_256_buckets_else_two(n_links):
     assert t.seg_bucket.element_size() * 8 == t.bucket_bits
     assert [s[1:3] for s in t.segments()] == [(i // 8, i) for i in range(n_links)]
     assert t.links_per_group().tolist() == [8] * (n_links // 8)
+
+
+@pytest.mark.parametrize("group_size, buckets, bits", [(16, 1, 0), (16, 4, 8), (512, 4, 16)],
+                         ids=["one bucket", "bytes", "two bytes"])
+def test_a_segment_s_link_offset_in_its_pair_fits_the_longest_pair(group_size, buckets, bits):
+    """seg_off: each segment's first link from its pair's (the directory entry's), in a byte where every
+    (source, group) pair holds at most 256 links, else two (512-neuron groups: a pair of 512); none with one
+    bucket (a pair is one segment). The segments' link ranges as built, either way."""
+    n = 1024
+    topo = Topology(torch.tensor([0, n, 2 * n]), torch.cat([torch.arange(n), torch.arange(n)]))
+    delay = 1.0 + (torch.arange(2 * n) % buckets).float()
+    t = SimulationTopology(topo, n, group_size, "cpu", delay=delay, resolution=1.0)
+    assert (t.n_buckets, t.offset_bits) == (buckets, bits)
+    assert (t.seg_off is None) == (bits == 0) and (bits == 0 or t.seg_off.element_size() * 8 == bits)
+    segs = t.segments()
+    assert len(segs) == 2 * (n // group_size) * buckets
+    perm = t.perm.tolist()
+    for s, g, b, lo, hi in segs:  # exactly the source's links into the group with that delay
+        assert sorted(perm[lo:hi]) == [s * n + i for i in range(g * group_size, (g + 1) * group_size)
+                                       if i % buckets == b]
 
 
 @pytest.mark.parametrize("delay", [None, 1.5])
@@ -120,8 +140,10 @@ def test_group_directory_finds_every_source_group_range(group_size):
     delay = torch.rand(len(topo)) * 0.5 + 0.1
     t = SimulationTopology(topo, 300, group_size, "cpu", delay=delay, resolution=0.1)
     buf, n_pairs, W = t.directory()
-    offs, first = buf[:t.n_sources + 1].tolist(), buf[t.n_sources + 1:t.n_sources + 2 + n_pairs].tolist()
-    words = buf[t.n_sources + 2 + n_pairs:].view(t.n_sources, W, 2).tolist()
+    entries = buf[:2 * (n_pairs + 1)].view(torch.int64).tolist()  # first segment | first link << 32
+    first, link = [x & 0xFFFFFFFF for x in entries], [x >> 32 for x in entries]
+    offs = buf[2 * (n_pairs + 1):2 * (n_pairs + 1) + t.n_sources + 1].tolist()
+    words = buf[2 * (n_pairs + 1) + t.n_sources + 1:].view(t.n_sources, W, 2).tolist()
     by_pair = {}
     for s, g, _b, lo, hi in t.segments():
         by_pair.setdefault((s, g), []).append((lo, hi))
@@ -135,6 +157,8 @@ def test_group_directory_finds_every_source_group_range(group_size):
                 pair = offs[s] + earlier + bin(bits & ((1 << (g % 32)) - 1) & 0xFFFFFFFF).count("1")
                 segs = [seg_index[x] for x in by_pair[(s, g)]]
                 assert (first[pair], first[pair + 1]) == (min(segs), max(segs) + 1), (s, g)
+                lo, hi = min(x[0] for x in by_pair[(s, g)]), max(x[1] for x in by_pair[(s, g)])
+                assert (link[pair], link[pair + 1]) == (lo, hi), (s, g)  # the pair's links
 
 
 @pytest.mark.parametrize("chunk", [1, 7, 64])
