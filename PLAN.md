@@ -49,8 +49,9 @@ and slots, replacing the general pull: SPIKES.md.)
   headroom 1.5x, 2026-11-29 -- no fixed reserve: a delivered slot keeps `Ring.keep` blocks, the median its ring's filled slots filled over a shrink window -- PD14 1-2, the long-range network 1: PD14's peak 16.7 -> ~14 B a link, the long-range ring 306 -> 110 MiB, PD14 at the same speed; the 2047-block limit a known limitation;
   segmented arena growth dropped: a growth's two arenas add ~0.5 B a link to PD14's peak.) (The `lost` path -- only a shrink below what's in use takes it --
   tested and fixed for queues; a resize recaptures no window, 2026-11-28.)
-- **The step path's schedule entries** in device memory: done 2026-11-29, the statuses of stepped runs and planned
-  windows too (`Ledger.stage` / `land`). Their host cost next (TODO.md).
+- **The step path's schedule entries** in device memory: tried and reverted 2026-11-30 -- stepped rounds and
+  planned windows are host-bound, the copies cost more host time than the kernels saved; stepping is for
+  debugging and correctness work, not optimized for speed (limitations.md).
 - **Scheduling**: done 2026-11-29 -- implicit resolution (`Network.resolution` None by default, derived per population: `Population._slot_width_from`), `n_slots` revisited with a long-range event-driven network (test/networks/long_range.py).
 
 ## 3. Refactor B, and the features around it

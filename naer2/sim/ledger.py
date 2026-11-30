@@ -2,10 +2,10 @@
 A runtime's runs between launch and known complete: their launch parameters (RunParams), the status slots
 their kernels write, and the judging of what they wrote.
 
-Without a host sync: every run's kernel writes its status into one of `slots` device slots (per group: the
-blocks it holds, the most it logged, lost bits, done -- fused.py: _run_status), copied to the slot's pinned
-host copy after the kernel, on its stream (Ledger.land; no event); a replayed window's runs into device rows
-its graph copies to the host (naer2/graph.py: one WindowPart per runtime). Later runs judge every slot that has landed, in run order, and a run whose slot is still pending
+Without a host sync: every run's kernel writes its status straight into one of `slots` pinned host slots (per
+group: the blocks it holds, the most it logged, lost bits, done -- fused.py: _run_status; no copy, no event); a
+replayed window's runs into device rows its graph copies to the host (naer2/graph.py: one WindowPart per
+runtime). Later runs judge every slot that has landed, in run order, and a run whose slot is still pending
 waits for it -- so the ring's size follows the runs at most `slots` behind (settle() judges them all). A run
 judged complete leaves the journal (naer2/sim/recovery.py) and its need goes to the runtime's sizer
 (naer2/sim/sizing.py); a stopped one starts a recovery.
@@ -57,20 +57,17 @@ class Ledger:
     """See the module docstring. owner: the runtime (its recovery, its ring's sizing: PopulationRuntime.ran)."""
 
     def __init__(self, owner, n_groups: int, device: torch.device, slots: int = 4):
-        self.owner, self.n_groups, self.device, self.cuda = owner, n_groups, device, device.type == "cuda"
+        self.owner, self.n_groups, self.cuda = owner, n_groups, device.type == "cuda"
         self.pending = collections.deque()  # run ids and WindowParts, in run order
         self.alloc(slots)
 
     # ---- status slots
 
     def alloc(self, n: int) -> None:
-        """n slots of the runs' status -- per slot, per group [blocks held, most logged, lost bits, done] (fused.py:
-        _run_status), a run's slot its run id mod n -- and as many of the direct schedule (PopulationRuntime.
-        direct_params' entries: naer2/schedule.py). Both in device memory, the kernel's to read and write, with
-        a pinned host copy each: an entry written on the host, copied in before its kernel (stage); a status
-        copied out after it (land), judged on the host. (Not zero-copy: the kernel reading its entry from host
-        memory, or storing its status there -- PD14 stepped on the 4090, a kernel ~10 us, those cost ~30 us
-        more each, ~400 when launched ahead; 2026-11-29.) The runs still pending are judged first."""
+        """n slots of the runs' status, written by the kernel straight into pinned host memory -- per slot,
+        per group [blocks held, most logged, lost bits, done] (fused.py: _run_status), a run's slot its run
+        id mod n -- and as many of the direct schedule (PopulationRuntime.run's entries, read by the kernel from
+        pinned host memory too: naer2/schedule.py). The runs still pending are judged first."""
         if self.pending:
             self.judge_pending(wait=True)
         self.slots = n
@@ -78,22 +75,6 @@ class Ledger:
         self._status_np = self.status_host.numpy()
         self.sched_host = torch.zeros(n, RUN_WORDS, dtype=torch.int32, pin_memory=self.cuda)
         self.sched_np = self.sched_host.numpy()
-        self.status_dev = self.status_host.to(self.device) if self.cuda else self.status_host
-        self.sched_dev = self.sched_host.to(self.device) if self.cuda else self.sched_host
-
-    def stage(self, params: RunParams) -> None:
-        """(Before the launch, on its stream) a direct run's entry copied into the device schedule (its host
-        row stays until the run is judged: a rerun copies it again)."""
-        if self.cuda and params.sched is self.sched_dev:
-            i = params.index
-            self.sched_dev[i].copy_(self.sched_host[i], non_blocking=True)
-
-    def land(self, params: RunParams) -> None:
-        """(After the launch, on its stream) the status of a run writing this ledger's slots (params.status
-        None: a direct or planned run's) copied to the host, where _landed sees it."""
-        if self.cuda and params.status is None:
-            s = self.slot(params.run_id)
-            self.status_host[s].copy_(self.status_dev[s], non_blocking=True)
 
     def ensure(self, n: int) -> None:
         """At least n slots (a power of two)."""

@@ -3,9 +3,8 @@ Running what the scheduler decides (naer2/sim/scheduler.py), one network's: a ro
 kernel where the round's runtimes are exactly the fused round's (naer2/fusion.py), else each population's own
 kernel on its own stream, joined -- three ways:
 
-  step(runs, round_id)         a stepped round: each run's entry in its runtime's direct schedule (written on
-                               the host, copied in before its kernel: Ledger.stage), the runs launched now
-                               (PopulationRuntime.direct_params)
+  step(runs, round_id)         a stepped round: each run's entry in its runtime's direct schedule (pinned host
+                               memory), the runs launched now (PopulationRuntime.direct_params)
   planned(launches, round0)    a planned window: every run's entry in device memory (naer2/schedule.py: one
                                upload), every round launched from it
   captured(launches, ...)      a captured window: the window's launches recorded once per shape as a device

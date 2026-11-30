@@ -92,7 +92,19 @@ if not torch.cuda.is_available():
     sys.exit("no GPU visible to torch")
 p = torch.cuda.get_device_properties(0)
 print(f"GPU: {p.name}, {p.total_memory / 2**30:.1f} GiB, {p.multi_processor_count} multiprocessors")
+# the host link, measured: a slow one (a riser, an x1 slot) slows every captured window's status copies -- the
+# 2026-11-29 4090's gen 1 x1, 0.21 GB/s: PD14 ~47 us a round, not ~21 (timings off such an instance mislead)
+n = 16 << 20
+d, h = torch.empty(n, dtype=torch.uint8, device="cuda"), torch.empty(n, dtype=torch.uint8).pin_memory()
+h.copy_(d); torch.cuda.synchronize()
+s, e = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+s.record(); h.copy_(d, non_blocking=True); e.record(); torch.cuda.synchronize()
+gbs = n / (s.elapsed_time(e) * 1e-3) / 1e9
+print(f"host link: {gbs:.1f} GB/s device -> host" + ("" if gbs >= 5 else
+      "  -- WARNING: a slow PCIe link (below 5 GB/s); timings from this instance aren't comparable"))
 EOF
+command -v nvidia-smi >/dev/null && nvidia-smi --query-gpu=pcie.link.gen.max,pcie.link.width.max \
+    --format=csv,noheader | sed 's/^/PCIe max (gen, width): /'
 
 if [ "${1:-}" = "--test" ]; then
     step "test suite"

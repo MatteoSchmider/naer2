@@ -8,9 +8,9 @@ One entry is RUN_WORDS int32 words:
   [run id, round id, first slot delivered (k_lo), last slot delivered (k_hi), t_start (float32 bits),
    t_end (float32 bits), gated, status slot (-1: the run id mod the runtime's status slots)]
 
-  - a direct run (PopulationRuntime.direct_params): one entry in the runtime's own direct schedule, its slot the
-    run id mod the runtime's status slots (written on the host, copied to device memory before its kernel:
-    Ledger.stage; a slot is reused only once its run's status has been judged)
+  - a direct run (PopulationRuntime.direct_params): one entry in the runtime's own pinned host schedule, its slot the
+    run id mod the runtime's status slots (the kernel reads it from host memory; a slot is reused only
+    once its run's status has been judged)
   - a planned window (Schedule, from Network.plan): every population's runs of the window, numbered and
     their ring positions advanced on the host, in device memory, uploaded once
   - a captured window (naer2/graph.py): the same entries copied into a graph's own buffers before replay

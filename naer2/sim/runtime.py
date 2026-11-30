@@ -179,7 +179,7 @@ class PopulationRuntime:
     def direct_params(self, t_start, t_end, deliver_until=None, round_id=None, num_warps=None,
                       gated: int = 0) -> RunParams:
         """The next run's launch from the direct schedule (run()'s; a stepped round's, naer2/sim/executor.py):
-        its entry written into its status slot's row of the ledger's host schedule (the slot judged
+        its entry written into its status slot's row of the ledger's pinned host schedule (the slot judged
         free first), the run id and the ring's delivery position moved on. gated 2: an intake run
         (naer2/sim/scheduler.py: Scheduler.take) -- its kernel decides whether it delivers, so the delivery
         position comes back from the device before it is used next (sync_ring_pos)."""
@@ -200,7 +200,7 @@ class PopulationRuntime:
                     k_lo, k_hi, t_start, t_end, gated)
         self.ring.ring_pos = max(k_lo, k_hi + 1)
         self.ring_pos_on_device = gated != 0
-        return RunParams(self.ledger.sched_dev, slot, self.run_id, num_warps, self._state())
+        return RunParams(self.ledger.sched_host, slot, self.run_id, num_warps, self._state())
 
     def entry_params(self, sched: torch.Tensor, i: int, run_id: int, num_warps=None, status=None) -> RunParams:
         """A planned run's launch (RunParams): entry i of schedule sched; status: where the kernel writes its
@@ -224,21 +224,19 @@ class PopulationRuntime:
         num_warps = params.num_warps
         key = self._variant(num_warps)
         launch = self._launchers.get(key)
-        with torch.cuda.stream(stream) if stream is not None else contextlib.nullcontext():
-            self.ledger.stage(params)  # (its entry in, its status out: on the launch's stream)
-            if launch is not None and aligned:
-                launch(args, stream.cuda_stream if stream is not None else None)
-            else:
-                consts = self.constexprs(num_warps)
-                # waves_per_eu: an AMD backend option (the CUDA backend rejects it)
-                # maxnreg: the NVIDIA backend's (fewer registers: more programs resident, maybe spills)
-                amd = {"waves_per_eu": self.waves_per_eu} if torch.version.hip else (
-                    {"maxnreg": self.maxnreg} if self.maxnreg else {})
+        if launch is not None and aligned:
+            launch(args, stream.cuda_stream if stream is not None else None)
+        else:
+            consts = self.constexprs(num_warps)
+            # waves_per_eu: an AMD backend option (the CUDA backend rejects it)
+            # maxnreg: the NVIDIA backend's (fewer registers: more programs resident, maybe spills)
+            amd = {"waves_per_eu": self.waves_per_eu} if torch.version.hip else (
+                {"maxnreg": self.maxnreg} if self.maxnreg else {})
+            with torch.cuda.stream(stream) if stream is not None else contextlib.nullcontext():
                 compiled = self.kernel.kernel[(self.n_groups,)](*args, **consts, num_warps=num_warps, **amd)
-                if aligned:
-                    self._launchers[key] = _direct_launch(compiled, self.n_groups,
-                                                          tuple(consts[c] for c in self._constexpr_names))
-            self.ledger.land(params)
+            if aligned:
+                self._launchers[key] = _direct_launch(compiled, self.n_groups,
+                                                      tuple(consts[c] for c in self._constexpr_names))
 
     def launch_args(self, params: RunParams) -> tuple[list, bool]:
         """One run's kernel arguments (the generated kernel's, constexprs aside: constexprs()), and whether its
@@ -246,7 +244,7 @@ class PopulationRuntime:
         or its share of a fused round's (naer2/fusion.py)."""
         status = params.status
         if status is None:
-            status = self.ledger.status_dev if self.device.type == "cuda" else self.overrun
+            status = self.ledger.status_host if self.device.type == "cuda" else self.overrun
         args = list(params.state) + [
             self.n, self.plan.plan, self.plan.n_conns, self.ring.header, self.wmark, self.overrun, self.recovery.ctl,
             status, self.ledger.slots, params.sched, params.index,
