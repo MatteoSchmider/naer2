@@ -138,6 +138,8 @@ else:
 phase("build", time.perf_counter() - t0)
 nodes = sum(len(p.shape) for p in net.populations)
 links = sum(len(c.fabric.topology) for p in net.populations for c in p.incoming)
+# recurrent: between populations that receive input themselves (not an input population's: Brunel's Poisson drive)
+recurrent = sum(len(c.fabric.topology) for p in net.populations for c in p.incoming if c._source.incoming)
 
 # ---- the first step, the first window
 t0 = time.perf_counter()
@@ -185,8 +187,8 @@ topos = sum(t.buf.numel() * 4 + t.directory()[0].numel() * t.directory()[0].elem
 state = sum(v.numel() * v.element_size() for rt in rts for v in rt.state.values())
 
 # ---- report
-print(f"{torch.cuda.get_device_name(0)}, {NET}: {nodes} nodes, {links} links ({links / max(nodes, 1):.0f} a node), "
-      f"{len(net.populations)} populations")
+print(f"{torch.cuda.get_device_name(0)}, {NET}: {nodes} nodes, {links} links ({links / max(nodes, 1):.0f} a node; "
+      f"{recurrent} recurrent), {len(net.populations)} populations")
 print(f"{'phase':13s} {'time':>9s} {'host now':>10s} {'host peak':>10s} {'dev now':>9s} {'dev peak':>9s}"
       f"   per link: host peak, dev peak   per node: host peak, dev peak")
 base = phases[0]["rss"]  # (the process before any model)

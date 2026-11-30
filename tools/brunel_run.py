@@ -42,8 +42,12 @@ network.step(D)  # (every runtime built, every kernel compiled)
 torch.cuda.synchronize()
 t_first = time.time() - t_first
 links = sum(len(c.fabric.topology) for p in pops.values() for c in p.incoming)
+# recurrent: between populations that receive input themselves -- not the Poisson drive's (P -> E, I: explicit
+# links here, C_ext = C_E a neuron; other simulators' Brunel drives each neuron from a device, no synapses)
+recurrent = sum(len(c.fabric.topology) for p in pops.values() for c in p.incoming if c._source.incoming)
 print(f"build {t_build:.1f} s (topologies), first step {t_first:.1f} s (simulation topologies, runtimes, compile); "
-      f"{links / 1e9:.3f} G links; GPU memory {torch.cuda.max_memory_allocated() / 2**30:.1f} GiB")
+      f"{links / 1e9:.3f} G links ({recurrent / 1e9:.3f} G recurrent); "
+      f"GPU memory {torch.cuda.max_memory_allocated() / 2**30:.1f} GiB")
 if GRAPH:
     network.run_graph(until=network.t + 10.0)  # (warm-up: the windows' captures, their compiles)
     torch.cuda.synchronize()
