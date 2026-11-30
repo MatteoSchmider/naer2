@@ -160,9 +160,9 @@ class Network:
         runs (fused.py: _gate_skip, from its sources' headers and its event state), a skipped run an empty
         one; its ring's delivery position comes back from the device after the window. Its host-side
         scheduling then holds the plan's view (every possible arrival assumed): further windows plan from
-        it, step() would schedule it more often than needed. Every population needs its runtime: step() a
-        round first. Returns the rounds made."""
-        self._need_runtimes("run_planned")
+        it, step() would schedule it more often than needed. Builds the runtimes it misses first
+        (_ensure_runtimes). Returns the rounds made."""
+        self._ensure_runtimes()
         round0 = self.round_id
         return self.executor.planned(self.plan(max_launches, until, commit=True), round0)
 
@@ -172,10 +172,18 @@ class Network:
         shape then a replay -- its entries written first, no launch from the host. One window may be in
         flight while the next is planned and filled: status slots for two windows' runs, the older one
         judged (waited for) when its slots are needed. A clock-only network's windows, with periodic_windows,
-        extrapolated once learned (naer2/periodic.py). Returns the rounds made."""
-        self._need_runtimes("run_graph")
+        extrapolated once learned (naer2/periodic.py). A fresh network too: its runtimes built first
+        (_ensure_runtimes), then planned, captured, replayed. Returns the rounds made."""
+        self._ensure_runtimes()
         return self.executor.captured(max_launches, until, periodic=self.periodic_windows)
 
-    def _need_runtimes(self, what: str) -> None:
-        if any(pop._runtime is None for pop in self.populations):
-            raise RuntimeError(f"{what}: every population needs its runtime -- step() a round first")
+    def _ensure_runtimes(self) -> None:
+        """Every population's runtime built and connected (as a stepped round's launches build their runs'),
+        before a planned or captured window: a fresh network's windows start with every population in each
+        round, aligned from its start (Brunel: the fused round -- a first step() put an event-driven
+        population's runs at its first arrival, a fraction of a run behind its sources' for good, and its rounds
+        unfused: 2026-11-30)."""
+        if any(pop._runtime is None or not pop._connected for pop in self.populations):
+            self._prepare()
+            for pop in self.populations:
+                pop._prepared_runtime()

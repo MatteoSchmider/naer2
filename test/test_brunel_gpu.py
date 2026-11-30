@@ -116,3 +116,18 @@ def test_brunel_connects_without_a_resolution_warning():
         network.step(1.5)
     assert all(p.runtime.queues for p in pops.values() if p.incoming)
     assert pops["E"]._slot_width_from() == (pytest.approx(1.5), "derived clock")
+
+
+def test_brunel_in_captured_windows_from_its_start_runs_fused_rounds():
+    """Its windows from t = 0 (no first step: Network._ensure_runtimes): every round runs all three populations
+    -- E and I in phase with P, one fused kernel a round, a round every D (a first step put E and I at their
+    first arrival, a round between P's: twice the rounds, none fused)."""
+    torch.manual_seed(0)
+    network, pops = build(2000)
+    for _ in range(3):
+        network.run_graph(max_launches=20)
+    for p in pops.values():
+        p.check()
+    assert network.round_id == 60  # (60 rounds: t the last one's, 88.5 ms)
+    assert network.executor.fused is not None and network.executor.fused.launches >= 1
+    assert all(len(runs) == 3 for runs in network.plan(max_launches=20))

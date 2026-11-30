@@ -70,3 +70,29 @@ def test_a_stop_inside_a_captured_window_is_rerun(fuse, monkeypatch):
     for n in received:
         assert torch.equal(received[n], received_s[n]), f"{n}: received counts differ"
     _same_state(state, state_s)
+
+
+def test_a_fresh_network_goes_straight_into_captured_windows():
+    """run_graph on a network nothing has run yet: its runtimes built (Network._ensure_runtimes), then planned,
+    captured and replayed from t = 0 -- the links received and the state those of stepping it as long."""
+    def run(graph: bool):
+        torch.manual_seed(0)
+        network, pops = build()
+        for pop in pops.values():
+            pop.count_received = True
+            pop.potential = torch.normal(-52.0, 4.0, pop.potential.shape)
+            for conn in pop.incoming:
+                conn.delay = 0.5
+        if graph:
+            network.run_graph(until=3.0)  # (rounds before 3.0: six of 0.5 ms)
+        else:
+            network.step(2.5)  # (step's rounds up to its end, the one at 2.5 too: the same six)
+        for pop in pops.values():
+            pop.check()
+            pop.runtime.settle()
+        return ({(n, a): t.detach().cpu().clone() for n, p in pops.items() for a, t in p.runtime.state.items()},
+                {n: p.runtime.n_received.detach().cpu().clone() for n, p in pops.items()})
+
+    (state_g, received_g), (state_s, received_s) = run(True), run(False)
+    assert all(torch.equal(received_g[n], received_s[n]) for n in received_s)
+    _same_state(state_g, state_s)

@@ -33,6 +33,11 @@ Open points by priority. Sizes: **S** hours, **M** a day or two, **L** a project
 
 ## 3. Then -- features and refactor B (PLAN.md, phase 3)
 
+- **[M] step() through planned and captured windows**: run_graph plans, captures and replays a fresh network
+  (2026-11-30: its runtimes built first, rounds aligned from t = 0 -- Brunel's fused); step() still schedules
+  and launches round by round, unfused (a debugging and correctness path for now). To do it as a window:
+  plan to its end, capture (or reuse a shape), replay. Note the ends: step(T) also runs the round starting at T
+  (mini_ei: step(3.0) 7 rounds of 0.5 ms, run_graph(until=3.0) 6) -- to settle which is meant first.
 - **[M each] Feature gaps**, each a failing test until closed (the generator raises NotImplementedError naming
   the decision, or the values are wrong), each checking the closed behaviour end to end; D-6 and D-7 first (they
   shape refactor B):
