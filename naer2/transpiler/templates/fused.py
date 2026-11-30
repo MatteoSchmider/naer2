@@ -258,6 +258,30 @@ def _table(x, LAYOUT: gl.constexpr):
 
 
 @gluon.jit
+def _pick(sel, x):
+    """x's value at the one lane where sel holds (0 where none does): a reduction."""
+    return gl.sum(gl.where(sel, x, gl.zeros_like(x)), axis=0)
+
+
+@gluon.jit
+def _search(tab, x, base, n, N: gl.constexpr, STRICT: gl.constexpr = False):
+    """Per lane: the last index i < n of a sorted table in shared memory (tab[base + i]; N entries at most, a power
+    of 2) whose entry is <= x (< x: STRICT) -- 0 where none is (tab[base] past x: the caller's to tell where it
+    can be). log2(N) gathers."""
+    i = gl.zeros_like(x).to(gl.int32)
+    for st in gl.static_range(16):  # (N <= 65536: a probe stride of 0 past log2(N) steps)
+        if (N >> (st + 1)) > 0:
+            probe = i + (N >> (st + 1))
+            v = tab.gather(base + probe, 0)
+            if STRICT:
+                hit = v < x
+            else:
+                hit = v <= x
+            i = gl.where((probe < n) & hit, probe, i)
+    return i
+
+
+@gluon.jit
 def _store_records(rec0, at, e, srcw, l, tgt, m, NUM_WARPS: gl.constexpr):
     """Ring records (e, source word, link index, target) as ONE 128-bit
     store each: the four words joined into a [records, 4] tensor whose rows
@@ -321,7 +345,7 @@ def _run_rec(cell, pos, table, N_SLOTS: gl.constexpr, BLOCK: gl.constexpr, nb):
 def _table_blk(table, cell, pos, N_SLOTS: gl.constexpr, BLOCK: gl.constexpr, nb):
     """The block id of entry pos of a cell's run, from its block table. (A slot's first blocks at fixed ids
     instead -- no table read -- were ~1% faster on PD14, but fixed a reserve per slot: a long ring's arena
-    mostly reserves, 2026-11-29; a delivered slot keeps blocks of its own now, _release_cell.)"""
+    mostly reserves, 2026-11-29; a delivered slot keeps blocks of its own now, _deliver.)"""
     return gl.load(table + cell * nb + gl.minimum(pos // BLOCK, nb - 1))
 
 
@@ -449,10 +473,7 @@ def _tile_segments(f0, n_pairs, lane, t_first, t_a, t_b, t_lb, t_le, t_gb, t_off
     segment's or, its pair's last, the pair's end: _segments_of). Returns (fl, ok, sp, seg, gb, lo_l, n_l)."""
     fl = f0 + lane
     ok = fl < n_pairs
-    sp = gl.zeros_like(fl)
-    for st in gl.static_range(6):  # (SPK <= 64: a probe stride of 0 past log2(SPK) steps)
-        probe = sp + (SPK >> (st + 1))
-        sp = gl.where(t_first.gather(probe, 0) <= fl, probe, sp)
+    sp = _search(t_first, fl, 0, SPK, SPK)
     seg = t_a.gather(sp, 0) + (fl - t_first.gather(sp, 0))
     # its bucket: a byte (two where the table's address has its low bit set: SimulationTopology.seg_bucket)
     bk = t_gb.gather(sp, 0)
@@ -847,13 +868,8 @@ def _to_rows(x, NUM_WARPS: gl.constexpr, GROUP_SIZE: gl.constexpr, LWN: gl.const
 
 
 @gluon.jit
-def _from_rows(x, GROUP_SIZE: gl.constexpr, LN: gl.constexpr):
-    """Delivery's rows back to the program's [GROUP_SIZE] layout."""
-    return gl.convert_layout(gl.reshape(x, [GROUP_SIZE]), LN)
-
-
-@gluon.jit
 def _state_to_rows(state, NUM_WARPS: gl.constexpr, GROUP_SIZE: gl.constexpr, LWN: gl.constexpr):
+    """Every member of the state tuple as delivery's rows (_to_rows)."""
     out = ()
     for i in gl.static_range(len(state)):
         out = out + (_to_rows(state[i], NUM_WARPS, GROUP_SIZE, LWN),)
@@ -862,9 +878,10 @@ def _state_to_rows(state, NUM_WARPS: gl.constexpr, GROUP_SIZE: gl.constexpr, LWN
 
 @gluon.jit
 def _state_from_rows(state, GROUP_SIZE: gl.constexpr, LN: gl.constexpr):
+    """Every member of the state tuple from delivery's rows back to the program's [GROUP_SIZE] layout."""
     out = ()
     for i in gl.static_range(len(state)):
-        out = out + (_from_rows(state[i], GROUP_SIZE, LN),)
+        out = out + (gl.convert_layout(gl.reshape(state[i], [GROUP_SIZE]), LN),)
     return out
 
 
@@ -962,9 +979,9 @@ def _merge_segments(rec_time, rec0, cell0, cur, nmv, dcls, cv, s_arr, m_t, m_src
     i = gl.arange(0, STREAM, layout=LRQ)
     col = gl.arange(0, 4, layout=gl.SliceLayout(0, LR))
     for c in gl.static_range(N_SLOTS):
-        cur_c = gl.sum(gl.where(cv == c, cur + head, 0), axis=0)
-        nm_c = gl.sum(gl.where(cv == c, nmv, 0), axis=0)
-        d_c = gl.sum(gl.where(cv == c, dcls, 0.0), axis=0)
+        cur_c = _pick(cv == c, cur + head)
+        nm_c = _pick(cv == c, nmv)
+        d_c = _pick(cv == c, dcls)
         q = cur_c + i
         rec, ok = _run_rec(cell0 + c, q, table, N_SLOTS, BLOCK, nb)
         a = gl.load(rec_time + 4 * rec, mask=(q < nm_c) & ok, other=float("inf")) + d_c
@@ -972,9 +989,9 @@ def _merge_segments(rec_time, rec0, cell0, cur, nmv, dcls, cv, s_arr, m_t, m_src
     gl.barrier()
     taken = gl.zeros_like(cur)
     for c in gl.static_range(N_SLOTS):
-        cur_c = gl.sum(gl.where(cv == c, cur + head, 0), axis=0)
-        nm_c = gl.sum(gl.where(cv == c, nmv, 0), axis=0)
-        d_c = gl.sum(gl.where(cv == c, dcls, 0.0), axis=0)
+        cur_c = _pick(cv == c, cur + head)
+        nm_c = _pick(cv == c, nmv)
+        d_c = _pick(cv == c, dcls)
         q = cur_c + i
         rec, ok = _run_rec(cell0 + c, q, table, N_SLOTS, BLOCK, nb)
         qv = (q < nm_c) & ok
@@ -989,15 +1006,9 @@ def _merge_segments(rec_time, rec0, cell0, cur, nmv, dcls, cv, s_arr, m_t, m_src
         rank = i
         for c2 in gl.static_range(N_SLOTS):
             if c2 != c:
-                pos = gl.zeros_like(i)
-                for stp in gl.static_range(12):
-                    if (STREAM >> (stp + 1)) > 0:
-                        probe = pos + (STREAM >> (stp + 1))
-                        v = s_arr.gather(c2 * STREAM + probe - 1, 0)
-                        if c2 < c:
-                            pos = gl.where(v <= a, probe, pos)
-                        else:
-                            pos = gl.where(v < a, probe, pos)
+                # (its entries before a: the last at or before it, + 1 if that one is -- ties: the lower queue's
+                # first)
+                pos = _search(s_arr, a, c2 * STREAM, STREAM, STREAM, c2 > c)
                 v = s_arr.gather(c2 * STREAM + pos, 0)
                 if c2 < c:
                     pos = gl.where(v <= a, pos + 1, pos)
@@ -1021,11 +1032,7 @@ def _unpack(f, m, base, n_take, s_off, m_t, m_lo, m_src, s_ltp, s_atp, STREAM: g
     """Link f of a batch (its records' links side by side, from base): its target, weight and arrival -- its
     record by a search over the records' first links (s_off), its link the record's first + its place."""
     fa = base + f
-    r = gl.zeros_like(f)
-    for st in gl.static_range(12):
-        if (STREAM >> (st + 1)) > 0:
-            probe = r + (STREAM >> (st + 1))
-            r = gl.where((probe < n_take) & (s_off.gather(gl.minimum(probe, STREAM - 1), 0) <= fa), probe, r)
+    r = _search(s_off, fa, 0, n_take, STREAM)
     link = m_lo.gather(r, 0) + (fa - s_off.gather(r, 0))
     conn = m_src.gather(r, 0) >> 24
     lt = s_ltp.gather(conn, 0).to(gl.pointer_type(gl.int32))
@@ -1066,7 +1073,7 @@ def _walk_batch(n_take, m_t, m_src, m_lo, m_n, s_off, ib_w, ib_a, b_cnt, b_start
     gl.barrier()
     r0 = gl.to_tensor(0)
     while r0 < n_take:
-        base = gl.sum(gl.where(rq == r0, offv, 0), axis=0)
+        base = _pick(rq == r0, offv)
         fits = (rq >= r0) & (rq < n_take) & (offv + nv - base <= QL - 32)
         r1 = gl.maximum(gl.max(gl.where(fits, rq + 1, 0), axis=0), r0 + 1)
         n_links = gl.minimum(gl.sum(gl.where((rq >= r0) & (rq < r1), nv, 0), axis=0), QL - 32)
@@ -1157,40 +1164,20 @@ def _shift_table(table, cell, nb, freed, held, LV: gl.constexpr, NUM_WARPS: gl.c
         gl.barrier()
 
 
-@gluon.jit
-def _release_cell(table, stack, tp, pid, cell, held, nblk, lost_v, keep_n, LV: gl.constexpr, nb,
-                  NUM_WARPS: gl.constexpr):
-    """A delivered cell's blocks back on the group's free stack but its first keep_n (the ring's: Ring.keep --
-    the slot's next run starts with them, no fix-up for what they hold; none once links were lost: a table
-    may hold missing blocks then, never to be kept). Returns the stack's new top."""
-    keep = gl.where(lost_v != 0, 0, gl.minimum(held, keep_n))
-    tp = _free_blocks(table, stack, tp, pid, cell, keep, held, lost_v, LV, nb, NUM_WARPS)
-    if held > keep:
-        gl.store(nblk + cell, keep)
-    return tp
-
-
 # ------------------------------------------------- phase 1: the pull
 
 
 @gluon.jit
 def _spike_block(t0, n_tot, tab_first, tab_node, tab_time, LK: gl.constexpr, SPK: gl.constexpr,
-                 MAX_CJ: gl.constexpr, LOG_CJ: gl.constexpr):
+                 MAX_CJ: gl.constexpr):
     """Spikes t0 .. t0 + SPK of an e-group's stream: each spike's (connection, slot) pair -- the last whose
     first spike is at or before it, a binary search over the LDS table (first[0] = 0; pairs without spikes
     here start where the next one does, so never the last one) -- and its node and time from the history.
     Returns (t, tv, cj_t, s, e)."""
     t = t0 + gl.arange(0, SPK, layout=LK)
     tv = t < n_tot
-    cj_t = gl.zeros_like(t)
-    f_t = gl.zeros_like(t)
-    for st in gl.static_range(LOG_CJ):
-        probe = cj_t + (MAX_CJ >> (st + 1))
-        v = tab_first.gather(probe, 0)
-        le = v <= t
-        cj_t = gl.where(le, probe, cj_t)
-        f_t = gl.where(le, v, f_t)
-    i = (t - f_t).to(gl.int64)
+    cj_t = _search(tab_first, t, 0, MAX_CJ, MAX_CJ)
+    i = (t - tab_first.gather(cj_t, 0)).to(gl.int64)
     s = gl.load((tab_node.gather(cj_t, 0) + 4 * i).to(gl.pointer_type(gl.int32)), mask=tv, other=0)
     e = gl.load((tab_time.gather(cj_t, 0) + 4 * i).to(gl.pointer_type(gl.float32)), mask=tv, other=0.0)
     return t, tv, cj_t, s, e
@@ -1241,39 +1228,19 @@ def _pull_headers(plan, n_conns, SK: gl.constexpr, KP: gl.constexpr, MAX_CONNS: 
 
 
 @gluon.jit
-def _pull(pid, n_groups, plan, n_conns, ring, wmark_ptr, oflags, ctl, k_lo, slot_width, round_id, parity, hdrs,
-          trace, n_ev,
-          SK: gl.constexpr, KP: gl.constexpr, MAX_CONNS: gl.constexpr, LOG_CJ: gl.constexpr,
-          N_SLOTS: gl.constexpr, NSP: gl.constexpr, NUM_WARPS: gl.constexpr, GROUP_SIZE: gl.constexpr,
-          TRACE: gl.constexpr, TRACE_CAP: gl.constexpr, BLOCK: gl.constexpr):
-    """Phase 1 of program pid, the slotted ring (uniform sources only: every source run's spikes share one e):
-    what the sources emitted since this consumer last read them, into the program's group's ring; returns
-    (n_ev (tracing), ok). Not ok: the ring is too small for the run -- nothing committed (counts, tables, free
-    stack, watermark as they were; only scratch past the counts written), its stop flag and the launches' stop
-    word ctl set: the program stops here."""
-    # (connection, source history slot) pairs, 2**LOG_CJ; SK: the sources' history depth
-    MAX_CJ: gl.constexpr = MAX_CONNS * KP
-    SM: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [0])
-    # per (connection, slot) / per connection vectors, spikes x (connection, slot) for the spike decode,
-    # spikes x segments for the expansion
+def _fresh_runs(hdrs, last_read, oflags, n_conns, parity, round_id, SK: gl.constexpr, KP: gl.constexpr,
+                MAX_CONNS: gl.constexpr, NUM_WARPS: gl.constexpr):
+    """Which of its sources' runs a pull takes in (both pulls' first step): per (connection, history slot) pair
+    -- cj = c * KP + j -- the run in it newer than the connection's last read (the run's parity picks the
+    last-read ids), emitted before this round, not empty. The last-read ids moved on (the other parity's:
+    idempotent across programs), and a run that fell out of the history before this consumer read it flagged
+    (oflags). Returns (ci, cv: the connections and which exist; c_of, j_of: each pair's; rid: its run id;
+    fresh; n_runs: how many are)."""
     LV: gl.constexpr = gl.BlockedLayout([1], [32], [NUM_WARPS], [0])
-    # spikes x segments: one spike row per thread row (8 x warps rows), its MSEG segments over 4
-    # threads -- per-spike values (three 64-bit pointers among them) held once per thread, not 4x
-    LP2: gl.constexpr = gl.BlockedLayout([1, MSEG // 4], [8, 4], [NUM_WARPS, 1], [1, 0])
-    LK: gl.constexpr = gl.SliceLayout(1, LP2)
-    LM: gl.constexpr = gl.SliceLayout(0, LP2)
-    (_hist_addr, _topo_addr, _link_target_addr, _attr_addr, _dir_addr, _hcap_p, _t_src_p, _t_seg_p, _t_bkt_p,
-     _t_lnk_p, _dpairs_p, _dwords_p, last_read) = _fused_plan(plan, n_conns)
-    (rec_time, rec_src, rec_lo, rec_n, run_count, _head, flags, table, stack, top, nblk, _lost, log_rec,
-     ovf_cap, run_cap, nb, stats) = _ring(ring, BLOCK)
-
-    # No user code in the pull -- it only moves (e, source, link, target) records into the ring;
-    #   every hook runs at delivery, in delivery order (strict per-link order)
+    MAX_CJ: gl.constexpr = MAX_CONNS * KP
+    last0, last1, _hbuf, _hcap, _hG, lastj0, lastj1, tag, cnt, _wend, _early, _topo = hdrs
     ci = gl.arange(0, MAX_CONNS, layout=LV)
     cv = ci < n_conns
-    # per (connection, slot): its run's header -- one chain (plan -> history -> header) for everything below,
-    # loaded first thing in the program (_pull_headers); the run's parity picks its last-read ids
-    last0, last1, hbuf, hcap, _hG, lastj0, lastj1, tag, cnt, wend, early, topo = hdrs
     last_c = gl.where(parity == 0, last0, last1)
     lastj = gl.where(parity == 0, lastj0, lastj1)
     cj = gl.arange(0, MAX_CJ, layout=LV)
@@ -1292,12 +1259,48 @@ def _pull(pid, n_groups, plan, n_conns, ring, wmark_ptr, oflags, ctl, k_lo, slot
     gl.store(last_read + (1 - parity) * n_conns + ci, newest_c, mask=cv)  # idempotent across programs
     if gl.max((cv & (oldest_c < 2147483647) & (oldest_c > last_c + 1)).to(gl.int32), axis=0) > 0:
         gl.atomic_max(oflags, 1)  # a run fell out of the history before this consumer read it
+    fresh = newer & (cnt > 0)
+    return ci, cv, c_of, j_of, rid, fresh, gl.sum(fresh.to(gl.int32), axis=0)
+
+
+@gluon.jit
+def _pull(pid, n_groups, plan, n_conns, ring, wmark_ptr, oflags, ctl, k_lo, slot_width, round_id, parity, hdrs,
+          trace, n_ev,
+          SK: gl.constexpr, KP: gl.constexpr, MAX_CONNS: gl.constexpr,
+          N_SLOTS: gl.constexpr, NSP: gl.constexpr, NUM_WARPS: gl.constexpr, GROUP_SIZE: gl.constexpr,
+          TRACE: gl.constexpr, TRACE_CAP: gl.constexpr, BLOCK: gl.constexpr):
+    """Phase 1 of program pid, the slotted ring (uniform sources only: every source run's spikes share one e):
+    what the sources emitted since this consumer last read them, into the program's group's ring; returns
+    (n_ev (tracing), ok). Not ok: the ring is too small for the run -- nothing committed (counts, tables, free
+    stack, watermark as they were; only scratch past the counts written), its stop flag and the launches' stop
+    word ctl set: the program stops here."""
+    # (connection, source history slot) pairs, a power of 2; SK: the sources' history depth
+    MAX_CJ: gl.constexpr = MAX_CONNS * KP
+    SM: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [0])
+    # per (connection, slot) / per connection vectors, spikes x (connection, slot) for the spike decode,
+    # spikes x segments for the expansion
+    LV: gl.constexpr = gl.BlockedLayout([1], [32], [NUM_WARPS], [0])
+    # spikes x segments: one spike row per thread row (8 x warps rows), its MSEG segments over 4
+    # threads -- per-spike values (three 64-bit pointers among them) held once per thread, not 4x
+    LP2: gl.constexpr = gl.BlockedLayout([1, MSEG // 4], [8, 4], [NUM_WARPS, 1], [1, 0])
+    LK: gl.constexpr = gl.SliceLayout(1, LP2)
+    LM: gl.constexpr = gl.SliceLayout(0, LP2)
+    (_hist_addr, _topo_addr, _link_target_addr, _attr_addr, _dir_addr, _hcap_p, _t_src_p, _t_seg_p, _t_bkt_p,
+     _t_lnk_p, _dpairs_p, _dwords_p, last_read) = _fused_plan(plan, n_conns)
+    (rec_time, rec_src, rec_lo, rec_n, run_count, _head, flags, table, stack, top, nblk, _lost, log_rec,
+     ovf_cap, run_cap, nb, stats) = _ring(ring, BLOCK)
+
+    # No user code in the pull -- it only moves (e, source, link, target) records into the ring;
+    #   every hook runs at delivery, in delivery order (strict per-link order)
+    # per (connection, slot): its run's header -- one chain (plan -> history -> header) for everything below,
+    # loaded first thing in the program (_pull_headers)
+    _l0, _l1, hbuf, hcap, _hG, _lj0, _lj1, _tag, cnt, wend, early, topo = hdrs
+    _ci, _cv, _c_of, j_of, _rid, fresh, n_runs = _fresh_runs(hdrs, last_read, oflags, n_conns, parity, round_id, SK,
+                                                              KP, MAX_CONNS, NUM_WARPS)
     # the fresh runs, taken in in order of their emission time -- a run's spikes share one e but runs differ, and
     # a slot's run must grow in e
-    fresh = newer & (cnt > 0)
     n_spk = gl.where(fresh, gl.minimum(cnt, hcap), 0)  # (a uniform source's history: one flat list)
     key = gl.where(fresh, early, float("inf"))
-    n_runs = gl.sum(fresh.to(gl.int32), axis=0)
     node_addr = hbuf + 4 * (8 * SK + SK + j_of * hcap).to(gl.int64)  # (history.py: G = 1)
     time_addr = node_addr + 4 * (SK * hcap).to(gl.int64)
     wmark = gl.load(wmark_ptr + pid)
@@ -1356,7 +1359,7 @@ def _pull(pid, n_groups, plan, n_conns, ring, wmark_ptr, oflags, ctl, k_lo, slot
         for t0 in range(0, n_tot, SPK):
             # (loading the next block's spikes here, before this block's appends -- a pipeline over the
             # blocks -- was no faster on the 4090: limitations.md)
-            t, tv, cj_t, s, e = _spike_block(t0, n_tot, tab_first, tab_node, tab_time, LK, SPK, MAX_CJ, LOG_CJ)
+            t, tv, cj_t, s, e = _spike_block(t0, n_tot, tab_first, tab_node, tab_time, LK, SPK, MAX_CJ)
             if TRACE >= 2:
                 s = pin(s)
                 e = pin(e)
@@ -1464,11 +1467,7 @@ def _qbound(gv, gvalid, bk, start, end, time_p, R_r, lo, inv):
 def _qspike(t, s_cp, s_st, node_p, time_p, R_r, m, GP: gl.constexpr):
     """Spike t of a stream over the regions' ranges (s_cp: each range's first, s_st: its start in its region; a
     range without spikes starts where the next does): its node and e."""
-    g = gl.zeros_like(t)
-    for st in gl.static_range(10):  # (GP <= 1024: a probe stride of 0 past log2(GP) steps)
-        if (GP >> (st + 1)) > 0:
-            probe = g + (GP >> (st + 1))
-            g = gl.where(s_cp.gather(probe, 0) <= t, probe, g)
+    g = _search(s_cp, t, 0, GP, GP)
     i = s_st.gather(g, 0) + (t - s_cp.gather(g, 0))
     at = (g * R_r + i).to(gl.int64)
     return gl.load(node_p + at, mask=m, other=0), gl.load(time_p + at, mask=m, other=0.0), g, i
@@ -1491,6 +1490,66 @@ def _qbefore(e, s, g2, start, end, node_p, time_p, R_r, m):
         pos = gl.where(ok & ((e2 < e) | ((e2 == e) & (s2 < s))), probe, pos)
         step = step // 2
     return pos - start
+
+
+@gluon.jit
+def _qrank(n_k, s_cp, s_st, s_ce, s_cn, s_se, s_sn, node_p, time_p, R_r, GP: gl.constexpr, NUM_WARPS: gl.constexpr):
+    """A chunk of n_k <= QCH spikes (the regions' ranges: s_cp, s_st) into s_se, s_sn in (e, node) order: into LDS
+    (s_ce, s_cn), then each spike's place by counting the spikes before it in (e, node, place) -- every place a
+    distinct key."""
+    L: gl.constexpr = 32 * NUM_WARPS
+    LV: gl.constexpr = gl.BlockedLayout([1], [32], [NUM_WARPS], [0])
+    L2: gl.constexpr = gl.BlockedLayout([1, 32], [32, 1], [NUM_WARPS, 1], [1, 0])
+    LIr: gl.constexpr = gl.SliceLayout(1, L2)
+    LJr: gl.constexpr = gl.SliceLayout(0, L2)
+    lane = gl.arange(0, L, layout=LV)
+    for f0 in range(0, n_k, L):
+        f = f0 + lane
+        m = f < n_k
+        s, e, _g, _i = _qspike(f, s_cp, s_st, node_p, time_p, R_r, m, GP)
+        s_ce.scatter(gl.where(m, e, float("inf")), gl.where(m, f, QCH + (f - f0)), 0)
+        s_cn.scatter(s, gl.where(m, f, QCH + (f - f0)), 0)
+    gl.barrier()
+    for i0 in range(0, n_k, L):
+        i = i0 + gl.arange(0, L, layout=LIr)
+        vi = i < n_k
+        ei = s_ce.gather(gl.minimum(i, QCH - 1), 0)
+        ni = s_cn.gather(gl.minimum(i, QCH - 1), 0)
+        rank = gl.zeros([L], gl.int32, layout=LIr)
+        for j0 in range(0, n_k, 32):
+            jj = j0 + gl.arange(0, 32, layout=LJr)
+            ej = s_ce.gather(gl.minimum(jj, QCH - 1), 0)[None, :]
+            nj = s_cn.gather(gl.minimum(jj, QCH - 1), 0)[None, :]
+            e2 = ei[:, None]
+            n2 = ni[:, None]
+            bf = (ej < e2) | ((ej == e2) & ((nj < n2) | ((nj == n2) & (jj[None, :] < i[:, None]))))
+            rank += gl.sum((bf & (jj[None, :] < n_k)).to(gl.int32), axis=1)
+        dst = gl.where(vi, rank, QCH + (i - i0))
+        s_se.scatter(ei, dst, 0)
+        s_sn.scatter(ni, dst, 0)
+
+
+@gluon.jit
+def _qmerge_path(n_k, w0, s_cp, s_st, s_se, s_sn, st_g, en_g, G_r, gv, node_p, time_p, R_r, GP: gl.constexpr,
+                 NUM_WARPS: gl.constexpr):
+    """Window w0 .. w0 + QCH of a chunk past QCH (a burst in one time bin) into s_se, s_sn in (e, node) order:
+    each spike's rank by merge path -- its place in its region's range (st_g .. en_g) + every other region's
+    spikes before it (each sorted: _qbefore) -- the window's own placed (slow, rare)."""
+    L: gl.constexpr = 32 * NUM_WARPS
+    LV: gl.constexpr = gl.BlockedLayout([1], [32], [NUM_WARPS], [0])
+    lane = gl.arange(0, L, layout=LV)
+    for f0 in range(0, n_k, L):
+        f = f0 + lane
+        m = f < n_k
+        s, e, g, i = _qspike(f, s_cp, s_st, node_p, time_p, R_r, m, GP)
+        rank = f - s_cp.gather(g, 0)
+        for g2 in range(0, gl.maximum(G_r, 1)):
+            nb2 = _qbefore(e, s, g2, _pick(gv == g2, st_g), _pick(gv == g2, en_g), node_p, time_p, R_r,
+                           m & (g != g2))
+            rank += gl.where(g != g2, nb2, 0)
+        inw = m & (rank >= w0) & (rank < w0 + QCH)
+        s_se.scatter(e, gl.where(inw, rank - w0, QCH + (f - f0)), 0)
+        s_sn.scatter(s, gl.where(inw, rank - w0, QCH + (f - f0)), 0)
 
 
 @gluon.jit
@@ -1545,36 +1604,15 @@ def _pull_queues(pid, n_groups, plan, n_conns, ring, oflags, ctl, round_id, pari
     SM: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [0])
     LV: gl.constexpr = gl.BlockedLayout([1], [32], [NUM_WARPS], [0])
     LKC: gl.constexpr = gl.BlockedLayout([1, MAX_CJ], [32, 1], [NUM_WARPS, 1], [1, 0])
-    L2: gl.constexpr = gl.BlockedLayout([1, 32], [32, 1], [NUM_WARPS, 1], [1, 0])
-    LIr: gl.constexpr = gl.SliceLayout(1, L2)
-    LJr: gl.constexpr = gl.SliceLayout(0, L2)
     L: gl.constexpr = 32 * NUM_WARPS
     (_hist_addr, topo_addr, link_target_addr, _attr_addr, dir_addr, _hcap_p, t_src_p, t_seg_p, _t_bkt_p, _t_lnk_p,
      dpairs_p, dwords_p, last_read) = _fused_plan(plan, n_conns)
     (rec_time, rec_src, _ml, _mn, run_count, _head, flags, table, stack, top, nblk, _lost, _lr, _oc, _mcap,
      nb, stats) = _ring(ring, BLOCK)
     rec0 = rec_src - 1
-    ci = gl.arange(0, MAX_CONNS, layout=LV)
-    cv = ci < n_conns
-    last0, last1, hbuf, hcap, hG, lastj0, lastj1, tag, cnt, wend, early, _topo = hdrs
-    last_c = gl.where(parity == 0, last0, last1)
-    lastj = gl.where(parity == 0, lastj0, lastj1)
-    cj = gl.arange(0, MAX_CJ, layout=LV)
-    c_of = cj // KP
-    j_of = cj % KP
-    vj = (c_of < n_conns) & (j_of < SK)
-    rid = (tag & 0xFFFFFFFF).to(gl.int32)
-    rnd = (tag >> 32).to(gl.int32)
-    newer = vj & (rid > lastj) & (rnd < round_id)
-    newest_c = gl.convert_layout(gl.max(gl.reshape(gl.where(newer, rid, 0), [MAX_CONNS, KP]), axis=1), LV)
-    oldest_c = gl.convert_layout(gl.min(gl.reshape(gl.where(newer, rid, 2147483647), [MAX_CONNS, KP]), axis=1),
-                                 LV)
-    newest_c = gl.maximum(newest_c, last_c)
-    gl.store(last_read + (1 - parity) * n_conns + ci, newest_c, mask=cv)  # idempotent across programs
-    if gl.max((cv & (oldest_c < 2147483647) & (oldest_c > last_c + 1)).to(gl.int32), axis=0) > 0:
-        gl.atomic_max(oflags, 1)  # a run fell out of the history before this consumer read it
-    fresh = newer & (cnt > 0)
-    n_runs = gl.sum(fresh.to(gl.int32), axis=0)
+    _l0, _l1, hbuf, hcap, hG, _lj0, _lj1, _tag, cnt, wend, early, _topo = hdrs
+    ci, cv, c_of, j_of, rid, fresh, n_runs = _fresh_runs(hdrs, last_read, oflags, n_conns, parity, round_id, SK, KP,
+                                                         MAX_CONNS, NUM_WARPS)
     G1 = gl.maximum(hG, 1)
     cnt_addr = hbuf + 4 * (8 * SK + j_of * G1).to(gl.int64)
     node_addr = hbuf + 4 * (8 * SK + SK * G1 + j_of * G1 * hcap).to(gl.int64)
@@ -1611,35 +1649,33 @@ def _pull_queues(pid, n_groups, plan, n_conns, ring, oflags, ctl, round_id, pari
     bq = gl.arange(0, QNB, layout=LV)
     lane = gl.arange(0, L, layout=LV)
     for ri in range(0, n_runs):
+        # the run: its connection's queue, its source's history (regions in program order: hG of them, R_r spikes
+        # each; G_r 0: one flat list), its time span (the bins), the connection's topology
         sel = order == ri
-        c = gl.sum(gl.where(sel, c_of, 0), axis=0)
-        G_r = gl.sum(gl.where(sel, hG, 0), axis=0)  # (0: one flat list)
-        R_r = gl.sum(gl.where(sel, hcap, 0), axis=0)
-        node_p = gl.sum(gl.where(sel, node_addr, 0), axis=0).to(gl.pointer_type(gl.int32))
-        time_p = gl.sum(gl.where(sel, time_addr, 0), axis=0).to(gl.pointer_type(gl.float32))
-        cnt_p = gl.sum(gl.where(sel, cnt_addr, 0), axis=0).to(gl.pointer_type(gl.int32))
-        lo = gl.sum(gl.where(sel, early, 0.0), axis=0)
-        hi = gl.sum(gl.where(sel, wend, 0.0), axis=0)
-        inv = QNB / gl.maximum(hi - lo, 1e-6)
+        c = _pick(sel, c_of)
+        G_r = _pick(sel, hG)
+        R_r = _pick(sel, hcap)
+        node_p = _pick(sel, node_addr).to(gl.pointer_type(gl.int32))
+        time_p = _pick(sel, time_addr).to(gl.pointer_type(gl.float32))
+        cnt_p = _pick(sel, cnt_addr).to(gl.pointer_type(gl.int32))
+        lo = _pick(sel, early)
+        inv = QNB / gl.maximum(_pick(sel, wend) - lo, 1e-6)
         selc = ci == c
-        nsrc_r = gl.sum(gl.where(selc, nsrc_c, 0), axis=0)
-        dir_offs, dir_ent, dir_words = directory_ptrs(
-            gl.sum(gl.where(selc, dbuf_c, 0), axis=0).to(gl.pointer_type(gl.int32)), nsrc_r,
-            gl.sum(gl.where(selc, dpairs_c, 0), axis=0))
-        dwords_r = gl.sum(gl.where(selc, dwords_c, 0), axis=0)
-        lt32 = gl.sum(gl.where(selc, ltp_c, 0), axis=0).to(gl.pointer_type(gl.int32))
+        dir_offs, dir_ent, dir_words = directory_ptrs(_pick(selc, dbuf_c).to(gl.pointer_type(gl.int32)),
+                                                      _pick(selc, nsrc_c), _pick(selc, dpairs_c))
+        dwords_r = _pick(selc, dwords_c)
+        lt32 = _pick(selc, ltp_c).to(gl.pointer_type(gl.int32))
         cell = pid * N_SLOTS + c
-        tail = gl.sum(gl.where(selc, tails, 0), axis=0)
-        held = gl.sum(gl.where(selc, helds, 0), axis=0)
-        # the run's regions (in program order) and their spikes
+        tail = _pick(selc, tails)
+        held = _pick(selc, helds)
         gvalid = gv < gl.maximum(G_r, 1)
-        cnt_g = gl.where(G_r == 0, gl.where(gv == 0, gl.sum(gl.where(sel, n_flat, 0), axis=0), 0),
+        cnt_g = gl.where(G_r == 0, gl.where(gv == 0, _pick(sel, n_flat), 0),
                          gl.minimum(gl.load(cnt_p + gv, mask=gvalid & (G_r > 0), other=0), R_r))
         n_run = gl.sum(cnt_g, axis=0)
         total += n_run
         if TRACE >= 2:
             n_ev = mark(trace, n_ev, 10, pin_s(n_run), TRACE_CAP)  # ("runs": a source run's spikes)
-        # 1. its time histogram
+        # 1. its time histogram: chunks of whole bins, QCH / 2 spikes and a bin at most
         hist.store(gl.zeros_like(bq))
         s_cp.store(gl.cumsum(cnt_g, axis=0) - cnt_g)
         s_st.store(gl.zeros_like(gv))
@@ -1653,80 +1689,35 @@ def _pull_queues(pid, n_groups, plan, n_conns, ring, oflags, ctl, round_id, pari
         hv = hist.load(LV)
         if TRACE >= 2:
             n_ev = mark(trace, n_ev, 11, pin_s(gl.max(hv, axis=0)), TRACE_CAP)  # ("spikes": its histogram)
-        cid = (gl.cumsum(hv, axis=0) - hv) // (QCH // 2)  # (each bin's chunk: a chunk at most QCH / 2 + a bin)
+        cid = (gl.cumsum(hv, axis=0) - hv) // (QCH // 2)
         n_ch = gl.max(gl.where(hv > 0, cid, -1), axis=0) + 1
         st_g = gl.zeros_like(gv)
         for k in range(0, n_ch):
             # 2. the chunk's bins, and per region its range (the regions sorted: one search a boundary)
-            b_hi = gl.sum((cid <= k).to(gl.int32), axis=0)
-            en_g = _qbound(gv, gvalid, b_hi, st_g, cnt_g, time_p, R_r, lo, inv)
+            en_g = _qbound(gv, gvalid, gl.sum((cid <= k).to(gl.int32), axis=0), st_g, cnt_g, time_p, R_r, lo, inv)
             sz = en_g - st_g
             n_k = gl.sum(sz, axis=0)
             gl.barrier()  # (the last chunk's tables read)
             s_cp.store(gl.cumsum(sz, axis=0) - sz)
             s_st.store(st_g)
             gl.barrier()
-            if n_k <= QCH:
-                # 3. the chunk into LDS, then each spike's rank in (e, node, place) -- every place a distinct key
-                for f0 in range(0, n_k, L):
-                    f = f0 + lane
-                    m = f < n_k
-                    s, e, _g, _i = _qspike(f, s_cp, s_st, node_p, time_p, R_r, m, GP)
-                    s_ce.scatter(gl.where(m, e, float("inf")), gl.where(m, f, QCH + (f - f0)), 0)
-                    s_cn.scatter(s, gl.where(m, f, QCH + (f - f0)), 0)
-                gl.barrier()
-                for i0 in range(0, n_k, L):
-                    i = i0 + gl.arange(0, L, layout=LIr)
-                    vi = i < n_k
-                    ei = s_ce.gather(gl.minimum(i, QCH - 1), 0)
-                    ni = s_cn.gather(gl.minimum(i, QCH - 1), 0)
-                    rank = gl.zeros([L], gl.int32, layout=LIr)
-                    for j0 in range(0, n_k, 32):
-                        jj = j0 + gl.arange(0, 32, layout=LJr)
-                        ej = s_ce.gather(gl.minimum(jj, QCH - 1), 0)[None, :]
-                        nj = s_cn.gather(gl.minimum(jj, QCH - 1), 0)[None, :]
-                        e2 = ei[:, None]
-                        n2 = ni[:, None]
-                        bf = (ej < e2) | ((ej == e2) & ((nj < n2) | ((nj == n2) & (jj[None, :] < i[:, None]))))
-                        rank += gl.sum((bf & (jj[None, :] < n_k)).to(gl.int32), axis=1)
-                    dst = gl.where(vi, rank, QCH + (i - i0))
-                    s_se.scatter(ei, dst, 0)
-                    s_sn.scatter(ni, dst, 0)
+            # 3. its spikes in (e, node) order, QCH at a time -- one window, unless a burst in one time bin (equal
+            # times) fills the chunk past QCH -- and 4. appended in that order
+            for w0 in range(0, n_k, QCH):
+                if n_k <= QCH:
+                    _qrank(n_k, s_cp, s_st, s_ce, s_cn, s_se, s_sn, node_p, time_p, R_r, GP, NUM_WARPS)
+                else:
+                    _qmerge_path(n_k, w0, s_cp, s_st, s_se, s_sn, st_g, en_g, G_r, gv, node_p, time_p, R_r, GP,
+                                 NUM_WARPS)
                 gl.barrier()
                 if TRACE >= 2:
-                    n_ev = mark(trace, n_ev, 12, n_k, TRACE_CAP)  # ("found": a chunk merged)
-                # 4. in that order: appended
-                tail, held, tp, lack = _qappend(n_k, s_se, s_sn, c, cell, tail, held, tp, lack, pid, rec0,
-                                                table, stack, nb, dir_offs, dir_ent, dir_words, dwords_r,
-                                                lt32, LV, NUM_WARPS, GROUP_SIZE, N_SLOTS, BLOCK)
+                    n_ev = mark(trace, n_ev, 12, n_k, TRACE_CAP)  # ("found": a window ordered)
+                tail, held, tp, lack = _qappend(gl.minimum(n_k - w0, QCH), s_se, s_sn, c, cell, tail, held, tp,
+                                                lack, pid, rec0, table, stack, nb, dir_offs, dir_ent, dir_words,
+                                                dwords_r, lt32, LV, NUM_WARPS, GROUP_SIZE, N_SLOTS, BLOCK)
                 gl.barrier()
                 if TRACE >= 2:
-                    n_ev = mark(trace, n_ev, 13, pin_s(tail), TRACE_CAP)  # ("appended": the chunk's links)
-            else:
-                # a chunk past QCH (a burst in one time bin, equal times): each spike's rank by merge path -- its
-                # place in its region's range + the spikes of every other region's before it (each sorted) --,
-                # merged and appended QCH at a time (slow, rare)
-                for w0 in range(0, n_k, QCH):
-                    for f0 in range(0, n_k, L):
-                        f = f0 + lane
-                        m = f < n_k
-                        s, e, g, i = _qspike(f, s_cp, s_st, node_p, time_p, R_r, m, GP)
-                        rank = f - s_cp.gather(g, 0)
-                        for g2 in range(0, gl.maximum(G_r, 1)):
-                            st2 = gl.sum(gl.where(gv == g2, st_g, 0), axis=0)
-                            en2 = gl.sum(gl.where(gv == g2, en_g, 0), axis=0)
-                            nb2 = _qbefore(e, s, g2, st2, en2, node_p, time_p, R_r, m & (g != g2))
-                            rank += gl.where(g != g2, nb2, 0)
-                        inw = m & (rank >= w0) & (rank < w0 + QCH)
-                        dst = gl.where(inw, rank - w0, QCH + (f - f0))
-                        s_se.scatter(e, dst, 0)
-                        s_sn.scatter(s, dst, 0)
-                    gl.barrier()
-                    tail, held, tp, lack = _qappend(gl.minimum(n_k - w0, QCH), s_se, s_sn, c, cell, tail,
-                                                    held, tp, lack, pid, rec0, table, stack, nb, dir_offs,
-                                                    dir_ent, dir_words, dwords_r, lt32, LV, NUM_WARPS, GROUP_SIZE,
-                                                    N_SLOTS, BLOCK)
-                    gl.barrier()
+                    n_ev = mark(trace, n_ev, 13, pin_s(tail), TRACE_CAP)  # ("appended": the window's segments)
             st_g = en_g
         tails = gl.where(selc, tail, tails)
         helds = gl.where(selc, held, helds)
@@ -1876,8 +1867,8 @@ def _deliver(state, pid, n_groups, plan, n_conns, ring, k_lo, k_hi, offs, lane, 
         # each queue: its head on, its passed blocks back on the free stack, its table shifted down
         for c in gl.static_range(N_SLOTS):
             cell = pid * N_SLOTS + c
-            h = gl.sum(gl.where(cv == c, heads + cur, 0), axis=0)
-            n = gl.sum(gl.where(cv == c, tails, 0), axis=0)
+            h = _pick(cv == c, heads + cur)
+            n = _pick(cv == c, tails)
             held = gl.load(nblk + cell)
             freed = gl.minimum(h // BLOCK, held)
             if freed > 0:
@@ -1912,8 +1903,13 @@ def _deliver(state, pid, n_groups, plan, n_conns, ring, k_lo, k_hi, offs, lane, 
                 gl.barrier()
                 if TRACE >= 3:
                     n_ev = mark(trace, n_ev, 22, 0, TRACE_CAP)
-            # the delivered cell's blocks back on the group's free stack
-            tp = _release_cell(table, stack, tp, pid, cell, held, nblk, lost_v, keep_n, LV, nb, NUM_WARPS)
+            # the delivered cell's blocks back on the group's free stack but its first keep_n (Ring.keep: the
+            # slot's next run starts with them, no fix-up for what they hold; none once links were lost -- a table
+            # may hold missing blocks then, never to be kept)
+            keep = gl.where(lost_v != 0, 0, gl.minimum(held, keep_n))
+            tp = _free_blocks(table, stack, tp, pid, cell, keep, held, lost_v, LV, nb, NUM_WARPS)
+            if held > keep:
+                gl.store(nblk + cell, keep)
             if TRACE >= 3:
                 n_ev = mark(trace, n_ev, 23, pin_s(tp), TRACE_CAP)
             gl.store(run_count + cell, 0)

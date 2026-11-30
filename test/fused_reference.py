@@ -48,7 +48,7 @@ def pd14_neuron_kernel(
     log_ptr, log_cap, history, hist_cap, trace_ptr, seed,
     GROUP_SIZE: gl.constexpr, K: gl.constexpr, SK: gl.constexpr, KP: gl.constexpr,
     N_SLOTS: gl.constexpr, LOG: gl.constexpr, STREAM: gl.constexpr,
-    U: gl.constexpr, SPT: gl.constexpr, NUM_WARPS: gl.constexpr, MAX_CONNS: gl.constexpr, LOG_CJ: gl.constexpr,
+    U: gl.constexpr, SPT: gl.constexpr, NUM_WARPS: gl.constexpr, MAX_CONNS: gl.constexpr,
     NSP: gl.constexpr,
     TRACE: gl.constexpr, TRACE_CAP: gl.constexpr, BLOCK: gl.constexpr,
     T_MEM: gl.constexpr, T_SYN: gl.constexpr, R_MEM: gl.constexpr, T_REF: gl.constexpr, V_THRESH: gl.constexpr,
@@ -78,7 +78,7 @@ def pd14_neuron_kernel(
     fin = gl.to_tensor(0)
     if _run_gate(ring, ctl, pid, run_id) & ~skip:  # (see the generated kernels; gated skips: their branch)
         n_ev, ok = _pull(pid, n_groups, plan, n_conns, ring, wmark_ptr, oflags, ctl, k_lo, slot_width, round_id,
-                         parity, hdrs, trace, n_ev, SK, KP, MAX_CONNS, LOG_CJ, N_SLOTS, NSP, NUM_WARPS,
+                         parity, hdrs, trace, n_ev, SK, KP, MAX_CONNS, N_SLOTS, NSP, NUM_WARPS,
                          GROUP_SIZE, TRACE, TRACE_CAP, BLOCK)
         if ok:
             # receive touches current: the state through delivery
@@ -130,7 +130,7 @@ def pd14_poisson_kernel(
     log_ptr, log_cap, history, hist_cap, trace_ptr, seed,
     GROUP_SIZE: gl.constexpr, K: gl.constexpr, SK: gl.constexpr, KP: gl.constexpr,
     N_SLOTS: gl.constexpr, LOG: gl.constexpr, STREAM: gl.constexpr,
-    U: gl.constexpr, SPT: gl.constexpr, NUM_WARPS: gl.constexpr, MAX_CONNS: gl.constexpr, LOG_CJ: gl.constexpr,
+    U: gl.constexpr, SPT: gl.constexpr, NUM_WARPS: gl.constexpr, MAX_CONNS: gl.constexpr,
     NSP: gl.constexpr,
     TRACE: gl.constexpr, TRACE_CAP: gl.constexpr, BLOCK: gl.constexpr,
     P_RATE: gl.constexpr, P_START: gl.constexpr, P_STOP: gl.constexpr,
@@ -159,7 +159,7 @@ def pd14_poisson_kernel(
     fin = gl.to_tensor(0)
     if _run_gate(ring, ctl, pid, run_id) & ~skip:  # (see the generated kernels; gated skips: their branch)
         n_ev, ok = _pull(pid, n_groups, plan, n_conns, ring, wmark_ptr, oflags, ctl, k_lo, slot_width, round_id,
-                         parity, hdrs, trace, n_ev, SK, KP, MAX_CONNS, LOG_CJ, N_SLOTS, NSP, NUM_WARPS,
+                         parity, hdrs, trace, n_ev, SK, KP, MAX_CONNS, N_SLOTS, NSP, NUM_WARPS,
                          GROUP_SIZE, TRACE, TRACE_CAP, BLOCK)
         if ok:
             state = ()  # no receive

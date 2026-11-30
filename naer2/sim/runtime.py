@@ -265,7 +265,6 @@ class PopulationRuntime:
             N_SLOTS=self.ring.n_slots,
             LOG=self.log_cap > 0, STREAM=self.stream_block, U=self.unroll,
             SPT=max(self.group_size // lanes, 1), NUM_WARPS=num_warps, MAX_CONNS=p2(max(self.plan.n_conns, 1)),
-            LOG_CJ=(p2(max(self.plan.n_conns, 1)) * p2(self.plan.K)).bit_length() - 1,
             NSP=p2(self.ring.n_slots),
             TRACE=self.trace.level if self.trace is not None else 0,
             TRACE_CAP=self.trace.cap if self.trace is not None else 1,

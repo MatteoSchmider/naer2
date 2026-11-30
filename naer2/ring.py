@@ -86,7 +86,7 @@ _REGIONS = ("records", "run counts", "queue heads", "flags", "lost", "group stat
 # header words: the regions' offsets (Ring.header: addresses; but the log records'), then these sizes
 _H_FLAGS, _H_STATS, _H_DONE = 3, 5, 6
 _H_SIZES = len(_REGIONS) - 1  # log records (an index from the records), log cap, run cap, blocks per group, keep
-H_KEEP = _H_SIZES + 4  # (the blocks a delivered slot keeps: Ring.keep, fused.py _release_cell)
+H_KEEP = _H_SIZES + 4  # (the blocks a delivered slot keeps: Ring.keep, fused.py _deliver)
 # (flags, lost, the group stats and the groups done are contiguous: the run's status, Ring.status, one copy to the
 # host per run)
 _HEADER = 32
@@ -212,7 +212,7 @@ class Ring:
         self.top.fill_(nb)
 
     def set_keep(self, keep: int) -> None:
-        """The blocks a delivered slot keeps for its next run, from its next delivery on (fused.py _release_cell:
+        """The blocks a delivered slot keeps for its next run, from its next delivery on (fused.py _deliver:
         a slot holding more frees the rest then; one holding fewer keeps what it has) -- the header's word, read
         by every run (captured windows too), no resize."""
         self.keep = int(keep)

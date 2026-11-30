@@ -55,7 +55,7 @@ FIXED_ARGS = ("n_neurons", "plan", "n_conns", "ring", "wmark_ptr", "oflags", "ct
               "sched_i", "ev", "slot_width", "log_ptr", "log_cap", "history", "hist_cap",
               "trace_ptr", "seed")
 CONSTEXPRS = ("GROUP_SIZE", "K", "SK", "KP", "N_SLOTS", "LOG", "STREAM",
-              "U", "SPT", "NUM_WARPS", "MAX_CONNS", "LOG_CJ", "NSP", "TRACE",
+              "U", "SPT", "NUM_WARPS", "MAX_CONNS", "NSP", "TRACE",
               "TRACE_CAP", "BLOCK", "T_A", "T_C", "T_B", "QUEUES", "GP")
 DO_NOT_SPECIALIZE = ("n_neurons", "n_conns", "n_status", "sched_i", "log_cap", "hist_cap", "seed")
 
@@ -300,7 +300,7 @@ time = t_end
                             KP, MAX_CONNS, N_SLOTS, NUM_WARPS, GROUP_SIZE, TRACE, TRACE_CAP, BLOCK, GP)
 else:
     n_ev, ok = _pull(pid, n_groups, plan, n_conns, ring, wmark_ptr, oflags, ctl, k_lo, slot_width, round_id,
-                      parity, hdrs, trace, n_ev, SK, KP, MAX_CONNS, LOG_CJ, N_SLOTS, NSP, NUM_WARPS, GROUP_SIZE,
+                      parity, hdrs, trace, n_ev, SK, KP, MAX_CONNS, N_SLOTS, NSP, NUM_WARPS, GROUP_SIZE,
                       TRACE, TRACE_CAP, BLOCK)
 # (a gated run's due time, decided after its pull -- nothing it reads, the pull writes: the sources' headers,
 # this run's last-read row and event state; not live through the pull)

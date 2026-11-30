@@ -40,7 +40,7 @@ class RingSizer:
         groups' delivered slots filled, per group and run the most of its slots', Ledger.judge). Whether a
         resize is wanted now.
 
-        The blocks a delivered slot keeps (Ring.keep: fused.py _release_cell) settle on the median of the
+        The blocks a delivered slot keeps (Ring.keep: fused.py _deliver) settle on the median of the
         shrink window's filled slots (`need` past 0), set at each window's end: a slot that keeps what it
         filled starts its next run without popping more, one that fills more pops the rest. Not the most a
         slot filled: a rare slot's peak would raise every slot's keep -- the arena grown for blocks nobody fills
