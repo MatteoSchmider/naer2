@@ -91,9 +91,6 @@ class Population:
         # the spikes one run can emit (its history's cap); None: one per neuron -- more where neurons fire inside
         # delivery, any number of times a run (D-3); past it the run's spikes are lost and check() raises
         self.history_cap: int | None = None
-        # the runtime's receive counters (runtime.received / n_received: summed weight and links per neuron), a
-        # development aid -- off by default, a little work per delivered link
-        self.count_received: bool = False
         # receive's time where the incoming delays vary per link (D-1, BRUNEL.md): every link of a ring slot at
         # one time, its "center" (statistically unbiased) or its "end" (causal: never before an actual arrival)
         self.slot_time: str = "center"
@@ -470,13 +467,7 @@ class Population:
         every slot due by deliver_until (default t_end) delivered, update,
         send, emission into the history -- the direct one (a stepped round's:
         naer2/sim/executor.py)."""
-        self._prepared_runtime().run(t_start, t_end, deliver_until=deliver_until, round_id=round_id, stream=stream)
-
-    def _prepared_runtime(self):
-        """The runtime, built and connected, its settings this population's (before a run)."""
-        self._ensure_runtime()
-        self._runtime.count_received = self.count_received
-        return self._runtime
+        self.runtime.run(t_start, t_end, deliver_until=deliver_until, round_id=round_id, stream=stream)
 
     def check(self) -> None:
         """Raise on what the last runs flagged (ring overflow, far-future arrivals, history overrun)."""

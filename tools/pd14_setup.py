@@ -37,7 +37,7 @@ PD14_MAIN_CAP = dict(E_23=34048, I_23=39936, E_4=11520, I_4=24320, E_5=33024, I_
 
 class PD14:
     def __init__(self, G: int, unroll=None, stream=None, warps=4, run_cap: int | dict | None = None,
-                 count_received: bool = True, model: str = "standin", t0: float = 10.0):
+                 model: str = "standin", t0: float = 10.0):
         """unroll / stream: None = the walk default (naer2.transpiler.templates.fused.WALK);
         run_cap: ring run capacity, one for all or per population (default:
         8 * G for the stand-in, PD14_MAIN_CAP for "pd14") -- every group's arena that many records a slot."""
@@ -67,7 +67,6 @@ class PD14:
         for p in self.pops.values():
             p.unroll = unroll or p.unroll
             p.stream_block = stream or p.stream_block
-            p.count_received = count_received  # False: PD14's receive only (no stand-in counters)
         t0 = time.time()
         self.links = self.segments = 0
         for p, name in members.items():
@@ -132,5 +131,3 @@ class PD14:
         for p in self.pops.values():
             p.check()
 
-    def delivered(self) -> int:
-        return sum(int(p.n_received.sum()) for p in self.pops.values())

@@ -43,10 +43,8 @@ def _defaults(population):
 def _runtime(kernel, population, **state):
     """A runtime of `population`'s size running `kernel`, its state starting at the instance's values (or
     `state`)."""
-    rt = PopulationRuntime(kernel, len(population.shape), group_size=G, device=DEVICE,
-                           state={**_defaults(population), **state})
-    rt.count_received = True
-    return rt
+    return PopulationRuntime(kernel, len(population.shape), group_size=G, device=DEVICE,
+                             state={**_defaults(population), **state})
 
 
 def _connect(gen, dst_pop, conns, srcs, topos, log_cap=0):
@@ -82,24 +80,25 @@ def test_generated_pd14_neuron_matches_the_reference():
     gen = _runtime(gk, dst_pop, **init)
     for p in (ref, gen):  # ~2.7k links per (group, slot) here: above the default capacity
         p.connect([src], [topo], n_slots=8)
-    spiked = 0
+    spiked, fired = 0, []  # (per round: the sources commanded to fire)
     for r in range(10):
         t = round(1.0 + 0.1 * r, 6)
         ref.run(t, t + 0.1, round_id=r)
         gen.run(t, t + 0.1, round_id=r)
         ref.check()
         gen.check()
-        delivered = int(gen.n_received.sum()) > 0
+        delivered = sum(fired[:r - 1]) > 0  # (a command's links: 0.2 ms on, two rounds later)
         for name in init:
             if delivered:  # summation order of the inputs: the reference's own run-to-run spread
                 assert torch.allclose(ref.state[name], gen.state[name], rtol=1e-6, atol=1e-5), (r, name)
             else:
                 assert torch.equal(ref.state[name], gen.state[name]), (r, name)
-        assert torch.equal(ref.n_received, gen.n_received), r
         _same_spikes(ref, gen)
         spiked += len(gen.emitted())
-        command(src, t, t + 0.1, torch.where(torch.rand(300) < 0.3, t, math.inf), round_id=r)
-    assert spiked > 0 and int(gen.n_received.sum()) > 0
+        fires = torch.where(torch.rand(300) < 0.3, t, math.inf)
+        fired.append(int((fires < math.inf).sum()))
+        command(src, t, t + 0.1, fires, round_id=r)
+    assert spiked > 0 and sum(fired) > 0
 
 
 def test_generated_pd14_poisson_matches_the_reference():
@@ -681,7 +680,6 @@ def test_a_burst_past_a_chunk_arrives_in_order(uniform):
     if uniform:
         want = _expected(conn, torch.ones(n_src, dtype=torch.bool), 300, w_src.repeat_interleave(offs.diff()))
         assert torch.allclose(gen.state["acc"].cpu(), want, atol=1e-3)
-        assert int(gen.n_received.sum()) == len(conn.fabric.topology)
         return
     acc, cnt = torch.zeros(300, dtype=torch.float64), torch.zeros(300)
     for s in range(n_src):  # (one arrival for all: source order)

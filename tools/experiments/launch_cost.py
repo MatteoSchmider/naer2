@@ -119,7 +119,6 @@ gk = FusedKernelTemplate(PD14_commanded(K_cortical=1900) * (2 * G)).build()
 a, c = PopulationRuntime(gk, 2 * G, group_size=G), PopulationRuntime(gk, 2 * G, group_size=G)
 c.connect([a] * 8, [random_topology(2 * G, 2 * G, G, delay=0.2, k=8, seed=1 + i, weight=True) for i in range(8)],
           n_slots=8)
-c.count_received = False
 t = [1.0]
 
 

@@ -133,8 +133,8 @@ def _check_deliveries(consumer, expected_by_read, delivered_by_run, due_until, n
         if k <= due_until[-1]:
             sums[tg] += wt
             counts[tg] += 1
-    assert torch.equal(consumer.n_received.cpu().long(), counts)
-    assert torch.allclose(consumer.received.cpu().double(), sums, atol=1e-4)
+    assert torch.equal(consumer.state["n_received"].cpu().long(), counts)
+    assert torch.allclose(consumer.state["current"].cpu().double(), sums, atol=1e-4)
 
 
 # arena: the default (256-record blocks, grown from the smallest), or small blocks (8 records: the block tables, the
@@ -265,7 +265,7 @@ def test_tracing_changes_nothing():
             if traced:
                 runs.append(consumer.traced())
             command(a, t, t + 0.1, _fire_pattern(a.n, t, t + 0.1, 0.3, rng), round_id=r)
-        results.append((consumer.n_received.cpu(), consumer.received.cpu(), runs))
+        results.append((consumer.state["n_received"].cpu(), consumer.state["current"].cpu(), runs))
     assert torch.equal(results[0][0], results[1][0])
     assert torch.allclose(results[0][1], results[1][1], atol=1e-4)
     for run in results[1][2]:

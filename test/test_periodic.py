@@ -11,7 +11,7 @@ import torch
 
 import naer2.graph as graph
 from test.networks.mini_ei import build
-from test.test_fusion import _same_state
+from test.test_fusion import _delivered, _same_state
 
 _REPLAY = graph.WindowGraph.replay  # (the real one: each run records through its own wrapper)
 
@@ -22,9 +22,8 @@ pytestmark = pytest.mark.skipif(
 
 def _mini(periodic: bool):
     torch.manual_seed(0)
-    network, pops = build()
+    network, pops = build(counted=True)
     for pop in pops.values():
-        pop.count_received = True
         pop.potential = torch.normal(-52.0, 4.0, pop.potential.shape)
         for conn in pop.incoming:
             conn.delay = 0.5
@@ -49,8 +48,7 @@ def _windows(network, pops, n, between=None, monkeypatch=None):
     for pop in pops.values():
         pop.check()
     state = {(n_, a): t.detach().cpu().clone() for n_, p in pops.items() for a, t in p.runtime.state.items()}
-    received = {n_: p.runtime.n_received.detach().cpu().clone() for n_, p in pops.items()}
-    return rows, state, received
+    return rows, state
 
 
 def _same_rows(a: dict, b: dict) -> None:
@@ -63,14 +61,13 @@ def _same_rows(a: dict, b: dict) -> None:
 @pytest.mark.parametrize("between", [None, 4], ids=["windows only", "a step in between"])
 def test_periodic_windows_are_the_planned_ones(between, monkeypatch):
     planned_net, planned_pops = _mini(periodic=False)
-    rows_p, state_p, received_p = _windows(planned_net, planned_pops, 9, between, monkeypatch)
+    rows_p, state_p = _windows(planned_net, planned_pops, 9, between, monkeypatch)
     net, pops = _mini(periodic=True)
-    rows, state, received = _windows(net, pops, 9, between, monkeypatch)
+    rows, state = _windows(net, pops, 9, between, monkeypatch)
     assert net.executor.periodic._k > 0, "some windows were extrapolated"
     for a, b in zip(rows_p, rows):
         _same_rows(a, b)
-    for n in received:
-        assert torch.equal(received[n], received_p[n]), f"{n}: received counts differ"
+    assert _delivered(state)
     _same_state(state_p, state)
 
 

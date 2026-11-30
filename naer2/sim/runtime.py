@@ -106,11 +106,6 @@ class PopulationRuntime:
         self.history = EmissionHistory(n, depth, self.device, cap=history_cap, group_size=group_size,
                                        regions=not kernel.uniform_emission)
         self.run_id = 0
-        # dev aids: the template's receive counters (count_received: off by default, a little work per
-        # link), delivery log, trace
-        self.received = torch.zeros(n, device=self.device)
-        self.n_received = torch.zeros(n, device=self.device, dtype=torch.int32)
-        self.count_received = False
         self.stream_block, self.unroll = WALK["stream"], WALK["unroll"]
         self.waves_per_eu = 0
         self.max_warps: int | None = None  # a program's warps at most (None: the device's cap, _warp_cap)
@@ -244,13 +239,13 @@ class PopulationRuntime:
         args = list(params.state) + [
             self.n, self.plan.plan, self.plan.n_conns, self.ring.header, self.wmark, self.overrun, self.recovery.ctl,
             status, self.ledger.slots, params.sched, params.index,
-            self.ev, self.ring.slot_width, self.received, self.n_received, self.log, self.log_cap,
+            self.ev, self.ring.slot_width, self.log, self.log_cap,
             self.history.buf, self.history.R, self.trace.buf if self.trace is not None else self.log, self.seed]
         return args, all(not (t.data_ptr() & 15) for t in params.state)
 
     def _variant(self, num_warps) -> tuple:
         """What selects the compiled variant, besides the plan, ring and history (fixed between connect()s)."""
-        return (num_warps, self.waves_per_eu, self.maxnreg, self.count_received, self.stream_block,
+        return (num_warps, self.waves_per_eu, self.maxnreg, self.stream_block,
                 self.unroll, self.log_cap > 0)
 
     def constexpr_values(self, num_warps) -> tuple:
@@ -271,7 +266,7 @@ class PopulationRuntime:
             LOG=self.log_cap > 0, STREAM=self.stream_block, U=self.unroll,
             SPT=max(self.group_size // lanes, 1), NUM_WARPS=num_warps, MAX_CONNS=p2(max(self.plan.n_conns, 1)),
             LOG_CJ=(p2(max(self.plan.n_conns, 1)) * p2(self.plan.K)).bit_length() - 1,
-            COUNT=self.count_received, NSP=p2(self.ring.n_slots),
+            NSP=p2(self.ring.n_slots),
             TRACE=self.trace.level if self.trace is not None else 0,
             TRACE_CAP=self.trace.cap if self.trace is not None else 1,
             BLOCK=self.ring.block,

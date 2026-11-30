@@ -23,14 +23,15 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def _pair(n_src=300, n_dst=500, seed=0):
+def _pair(n_src=300, n_dst=500, seed=0, consumer=None):
+    """A commanded source into a consumer (commanded by default: it counts what it receives -- n_received, the
+    weights' sum in current)."""
     torch.manual_seed(seed)
-    src, dst = commanded() * n_src, PD14_neuron(K_cortical=2000) * n_dst
+    src, dst = commanded() * n_src, (consumer or commanded()) * n_dst
     conn = src >> PD14_connection(0.1) >> dst
     conn.weight = torch.rand(conn.shape)
     conn.delay = 0.2
     dst.resolution = 0.1
-    dst.count_received = True
     return src, dst, conn
 
 
@@ -61,17 +62,17 @@ def test_a_population_runs_its_generated_kernel():
             assert sorted(node for _, node in src.emitted()) == fires.nonzero().flatten().tolist()
             assert src._emission_summary() == (int(fires.sum()), pytest.approx(1.0))
         if r < 2:
-            assert int(dst.runtime.n_received.sum()) == 0, r
+            assert int(dst.runtime.state["n_received"].sum()) == 0, r
     count, total = _expected(conn, fires, 500)
     assert count.sum() > 0
-    assert torch.equal(dst.runtime.n_received.cpu().long(), count)
-    assert torch.allclose(dst.runtime.received.cpu().double(), total, atol=1e-4)
+    assert torch.equal(dst.runtime.state["n_received"].cpu().long(), count)
+    assert torch.allclose(dst.runtime.state["current"].cpu().double(), total, atol=1e-4)
 
 
 def test_the_state_is_the_population_s_own():
     """A dynamic attr is the runtime's state tensor -- what the kernel writes,
     the attr shows -- and assigning one afterwards swaps the runtime's too."""
-    src, dst, _ = _pair()
+    src, dst, _ = _pair(consumer=PD14_neuron(K_cortical=2000))
     dst.potential = torch.full((500,), -60.0)
     dst.run(1.0, 1.1, round_id=0)
     assert dst.potential is dst.runtime.state["potential"]
@@ -138,7 +139,7 @@ def _stop_and_rerun(src, dst, conn):
     assert rt.ring.n_blocks > start
     count = sum(_expected(conn, p, 500)[0] for p in pattern.values())
     assert int(count.sum()) > 0
-    assert torch.equal(rt.n_received.cpu().long(), count)
+    assert torch.equal(rt.state["n_received"].cpu().long(), count)
 
 
 def test_a_burst_over_several_slots_shares_its_group_s_log():
@@ -167,7 +168,7 @@ def test_a_burst_over_several_slots_shares_its_group_s_log():
     rt = dst.runtime
     assert not rt.sizer.stops and logged > 0
     count, _ = _expected(conn, burst, 500)
-    assert torch.equal(rt.n_received.cpu().long(), count)
+    assert torch.equal(rt.state["n_received"].cpu().long(), count)
 
 
 def test_delays_over_256_buckets_arrive_exactly():
@@ -195,13 +196,13 @@ def test_delays_over_256_buckets_arrive_exactly():
         dst.run(t, t + 0.1, round_id=r)
         if r == 200:  # (20 ms in: each link on time -- its bucket read right -- give or take the slot at hand)
             dst.runtime.settle()
-            mid = dst.runtime.n_received.cpu().long()
+            mid = dst.runtime.state["n_received"].cpu().long()
             assert bool((arrived_by(19.95) <= mid).all()) and bool((mid <= arrived_by(20.25)).all())
     dst.check()
     topo = dst.runtime.plan.topologies[0]
     assert topo.n_buckets > 256 and topo.bucket_bits == 16
     count, _ = _expected(conn, burst, 500)
-    assert torch.equal(dst.runtime.n_received.cpu().long(), count)
+    assert torch.equal(dst.runtime.state["n_received"].cpu().long(), count)
 
 
 def test_pairs_past_256_links_take_two_byte_offsets():
@@ -209,14 +210,13 @@ def test_pairs_past_256_links_take_two_byte_offsets():
     delay buckets a pair -- a segment's offset in its pair two bytes (SimulationTopology.seg_off; the pull
     reads the width off the plan) -- and every link of a burst arrives at its target in its round, exactly."""
     torch.manual_seed(0)
-    src, dst = commanded() * 300, PD14_neuron(K_cortical=2000) * 600
+    src, dst = commanded() * 300, commanded() * 600
     dst.group_size = 512
     conn = src >> PD14_connection(0.9) >> dst
     conn.weight = torch.rand(conn.shape)
     delay = 0.25 + 0.1 * torch.randint(0, 4, conn.shape, generator=torch.Generator().manual_seed(12)).float()
     conn.delay = delay
     dst.resolution = 0.1
-    dst.count_received = True
     burst = torch.rand(300, generator=torch.Generator().manual_seed(13)) < 0.1
     for r in range(8):
         t = round(1.0 + 0.1 * r, 6)
@@ -237,13 +237,13 @@ def test_pairs_past_256_links_take_two_byte_offsets():
             want = torch.zeros(600, dtype=torch.int64)
         for x in due.get(r, []):
             want[x] += 1
-        assert torch.equal(dst.runtime.n_received.cpu().long(), want), r
+        assert torch.equal(dst.runtime.state["n_received"].cpu().long(), want), r
     dst.check()
     topo = dst.runtime.plan.topologies[0]
     assert topo.group_size == 512 and topo.offset_bits == 16
     count, total = _expected(conn, burst, 600)
-    assert torch.equal(dst.runtime.n_received.cpu().long(), count)
-    assert torch.allclose(dst.runtime.received.cpu().double(), total, atol=1e-3)
+    assert torch.equal(dst.runtime.state["n_received"].cpu().long(), count)
+    assert torch.allclose(dst.runtime.state["current"].cpu().double(), total, atol=1e-3)
 
 
 def test_a_ring_arena_shrinks_back_and_keeps_what_it_holds():
@@ -271,7 +271,7 @@ def test_a_ring_arena_shrinks_back_and_keeps_what_it_holds():
     assert not [g for g in rt.sizer.growths if g[1] == "arena"]  # (the burst may outgrow the log: a stop, a rerun)
     count, _ = _expected(conn, burst, 500)
     assert int(count.sum()) > 0
-    assert torch.equal(rt.n_received.cpu().long(), count)
+    assert torch.equal(rt.state["n_received"].cpu().long(), count)
 
 
 @pytest.mark.parametrize("queues", [False, True], ids=["slotted", "queues"])
@@ -308,11 +308,11 @@ def test_a_shrink_below_the_blocks_in_use_loses_links_and_runs_on(queues):
             assert int(ring.lost[0]) == 1
         if r == 5:  # the burst delivered (or lost), the later one not fired yet
             rt.settle()
-            mid = rt.n_received.cpu().long()
+            mid = rt.state["n_received"].cpu().long()
     rt.settle()
     count, _ = _expected(conn, burst, 500)
     assert 0 < int(mid.sum()) < int(count.sum()) and bool((mid <= count).all())
-    assert torch.equal(rt.n_received.cpu().long() - mid, _expected(conn, later, 500)[0])
+    assert torch.equal(rt.state["n_received"].cpu().long() - mid, _expected(conn, later, 500)[0])
     with pytest.raises(RuntimeError, match="lost links"):
         dst.check()
 

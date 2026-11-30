@@ -37,12 +37,10 @@ if sys.argv[1] == "compare":
     sys.exit(0)
 
 mode, out = sys.argv[1], sys.argv[2]
-obj = P._network(G)
+obj = P._network(G, counted=True)  # (the links each population received: compared as activity)
 net = obj[0]
 net.executor.barrier = "--barrier" in sys.argv  # (graph mode: a barrier kernel between rounds, naer2/graph.py)
 pops = P._runtimes("network", obj)
-for p in pops.values():
-    p.count_received = True  # (the links each population received: compared as activity)
 for r in range(WARMUP):  # every runtime built (run_planned needs them)
     P._advance("network", obj, r)
 torch.cuda.synchronize()
@@ -72,6 +70,6 @@ us = (time.perf_counter() - t0) / ROUNDS * 1e6
 for p in pops.values():
     P._runtime("network", p).check()
 state = {n: {a: t.detach().cpu().clone() for a, t in P._runtime("network", p).state.items()} for n, p in pops.items()}
-received = {n: int(P._runtime("network", p).n_received.sum()) for n, p in pops.items()}
+received = {n: int(P._runtime("network", p).state["n_received"].sum()) for n, p in pops.items()}
 torch.save(dict(mode=mode, rounds=ROUNDS, us=us, state=state, received=received), out)
 print(f"{torch.cuda.get_device_name(0)} {mode}: {ROUNDS} rounds, {us:.0f} us/round (G={G}) -> {out}")

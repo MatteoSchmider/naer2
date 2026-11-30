@@ -37,14 +37,15 @@ import torch
 RES = 0.1
 
 
-def _network(G, block=None, in_flight=None):
+def _network(G, block=None, in_flight=None, counted=False):
     """PD14 at group size G (with its expert settings: test/networks/PD14/net.py, tune). Rings: the populations'
-    default arenas (Population.ring_block / ring_in_flight; block / in_flight override)."""
+    default arenas (Population.ring_block / ring_in_flight; block / in_flight override); counted: the neurons
+    count the links they receive (PD14_counted: n_received)."""
     from test.networks.PD14.net import build, description, tune
 
     torch.cuda.set_device(0)
     torch.manual_seed(0)
-    net = build()
+    net = build(counted=counted)
     names = dict(zip(description["populations"]["size"], description["populations"]["name"]))
     names[description["T"]["size"]] = "T"
     pops = {names[len(p.shape)]: p for p in net.populations}
@@ -69,7 +70,7 @@ def group_sizes(pops, spec: str | None) -> None:
 def _harness(G):
     from pd14_setup import PD14
 
-    return PD14(G, model="pd14", t0=0.0, count_received=False)
+    return PD14(G, model="pd14", t0=0.0)
 
 
 def _runtimes(path, obj):

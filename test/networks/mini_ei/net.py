@@ -21,6 +21,7 @@ per source neuron on average.
 import torch
 
 from test.networks.PD14.connection import PD14_connection
+from test.networks.PD14.counted import PD14_counted
 from test.networks.PD14.neuron import PD14_neuron
 
 _J_E =  0.08781   # nA — excitatory PSC amplitude
@@ -33,8 +34,9 @@ _P_IE = 0.20
 _P_II = 0.20
 
 
-def build():
-    """Build and return the two-population network.
+def build(counted: bool = False):
+    """Build and return the two-population network (counted: its neurons PD14_counted -- PD14_neuron counting the
+    links it receives, n_received).
 
     Returns
     -------
@@ -46,8 +48,9 @@ def build():
     N_E, N_I = 100, 25
 
     # ── populations ─────────────────────────────────────────────────────────
-    E_inst = PD14_neuron(K_cortical=125)   # K_cortical ≈ N_E + N_I scaled
-    I_inst = PD14_neuron(K_cortical=125)
+    neuron = PD14_counted if counted else PD14_neuron
+    E_inst = neuron(K_cortical=125)   # K_cortical ≈ N_E + N_I scaled
+    I_inst = neuron(K_cortical=125)
 
     E_pop = E_inst * N_E
     I_pop = I_inst * N_I

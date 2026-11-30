@@ -34,6 +34,4 @@ def build(n_src: int = 2000, n: int = 4000, rate: float = 0.02, p: float = 0.05,
         conn = A >> PD14_connection(p / 2) >> B
         conn.weight = torch.full(conn.shape, weight)
         conn.delay = d
-    for pop in (A, B):
-        pop.count_received = True
     return P.network, {"P": P, "A": A, "B": B}

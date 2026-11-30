@@ -788,13 +788,13 @@ def _pin_first(state):
 
 
 @gluon.jit
-def _walk(r_tgt, r_w, r_src, r_e, n_w, n_max, state, received, n_received, lane2, mask2, k, pid, log_ptr, log_e,
+def _walk(r_tgt, r_w, r_src, r_e, n_w, n_max, state, lane2, mask2, k, pid, log_ptr, log_e,
           log_cap, LW: gl.constexpr, RECEIVE: gl.constexpr, GROUP_SIZE: gl.constexpr, U: gl.constexpr,
-          NUM_WARPS: gl.constexpr, LOG: gl.constexpr, COUNT: gl.constexpr, STAGE_E: gl.constexpr, tk,
+          NUM_WARPS: gl.constexpr, LOG: gl.constexpr, STAGE_E: gl.constexpr, tk,
           T_A: gl.constexpr, ectx, node2):
     """The staged stream block (_stage_records): every warp its own list, the links to its own neurons in
     link order, U of them a broadcast LDS read ([NUM_WARPS, U]: each warp its row), received one by one by
-    their target lanes. state, received, n_received: [NUM_WARPS, GROUP_SIZE // NUM_WARPS], a row per warp
+    their target lanes. state: [NUM_WARPS, GROUP_SIZE // NUM_WARPS] tensors, a row per warp
     (_to_rows); n_w: each warp's links [NUM_WARPS] (LW), n_max the most; a list past its links: masked."""
     # GAP (D-7): one broadcast LDS read and one register select per staged attr slot (here: w);
     #   up to the most attrs any variant's receive reads (D-7)
@@ -827,9 +827,6 @@ def _walk(r_tgt, r_w, r_src, r_e, n_w, n_max, state, received, n_received, lane2
             # RECEIVE(state, hit, time, w, srcword) -> state: the transpiled receive (the contract: above), rooted at
             #   `hit`, each warp's one target lane -- elementwise, every warp's link's values along its row
             state = RECEIVE(state, hit, (e * T_A + tk)[:, None], w[:, None], srcword, ectx, node2)  # (the delivery time)
-            if COUNT:  # dev: the stand-in's bookkeeping (tests)
-                received = gl.where(hit, received + w[:, None], received)
-                n_received = n_received + hit.to(gl.int32)
             if LOG:  # each warp's link: its record in the delivery log (in delivery order per target)
                 lv = live & (t >= 0)
                 at_log = gl.atomic_add(log_ptr + gl.zeros_like(t), 1, mask=lv)
@@ -840,7 +837,7 @@ def _walk(r_tgt, r_w, r_src, r_e, n_w, n_max, state, received, n_received, lane2
                 gl.store(rec + 2, srcword & 0xFFFFFF, mask=lw)
                 gl.store(rec + 3, pid * GROUP_SIZE + t, mask=lw)
                 gl.store(log_e + at_log, e, mask=lw)
-    return state, received, n_received
+    return state
 
 
 @gluon.jit
@@ -1042,8 +1039,8 @@ def _unpack(f, m, base, n_take, s_off, m_t, m_lo, m_src, s_ltp, s_atp, STREAM: g
 
 @gluon.jit
 def _walk_batch(n_take, m_t, m_src, m_lo, m_n, s_off, ib_w, ib_a, b_cnt, b_start, b_run, b_tmp, s_atp, s_ltp, state,
-                received, n_received, lane, mask, pid, ectx, RECEIVE: gl.constexpr, GROUP_SIZE: gl.constexpr,
-                STREAM: gl.constexpr, NUM_WARPS: gl.constexpr, COUNT: gl.constexpr, STAGE_W: gl.constexpr,
+                lane, mask, pid, ectx, RECEIVE: gl.constexpr, GROUP_SIZE: gl.constexpr,
+                STREAM: gl.constexpr, NUM_WARPS: gl.constexpr, STAGE_W: gl.constexpr,
                 LOG: gl.constexpr = False, ib_s=0, log_ptr=0, log_e=0, log_cap=0, k_log=0,
                 SEND1: gl.constexpr = None, QL: gl.constexpr = QLC):
     """A block's n_take segment records (in arrival order: m_t their delivery times) delivered, a BATCH at a
@@ -1053,7 +1050,7 @@ def _walk_batch(n_take, m_t, m_src, m_lo, m_n, s_off, ib_w, ib_a, b_cnt, b_start
     a scan, each link's place its inbox's start + its neuron's earlier links in the batch), then BEATS: every
     neuron its inbox's next entry, the receive across the whole group at once, as many beats as the longest
     inbox (the batch's depth) -- no barrier between beats (a neuron's inbox and state its lane's alone).
-    state, received, n_received: the program's neuron layout (lane)."""
+    state: the program's neuron layout (lane)."""
     LV: gl.constexpr = gl.BlockedLayout([1], [32], [NUM_WARPS], [0])
     L: gl.constexpr = 32 * NUM_WARPS
     L2: gl.constexpr = gl.BlockedLayout([1, 32], [32, 1], [NUM_WARPS, 1], [1, 0])
@@ -1127,9 +1124,6 @@ def _walk_batch(n_take, m_t, m_src, m_lo, m_n, s_off, ib_w, ib_a, b_cnt, b_start
                 idx = gl.where(hit, st_l + pk, 0)
                 w = ib_w.gather(idx, 0)
                 state = RECEIVE(state, hit, a, w, 0, ectx, nodes)
-                if COUNT:  # dev: the stand-in's bookkeeping (tests)
-                    received = gl.where(hit, received + w, received)
-                    n_received = n_received + hit.to(gl.int32)
                 if LOG:  # every delivered link: its record in the delivery log (in delivery order per target)
                     srcword = ib_s.gather(idx, 0)
                     zl = gl.zeros_like(lane)
@@ -1147,7 +1141,7 @@ def _walk_batch(n_take, m_t, m_src, m_lo, m_n, s_off, ib_w, ib_a, b_cnt, b_start
                 state = SEND1(state, first, a, gl.zeros_like(a), 0, ectx, nodes)
         gl.barrier()
         r0 = r1
-    return state, received, n_received
+    return state
 
 
 @gluon.jit
@@ -1757,11 +1751,11 @@ def _pull_queues(pid, n_groups, plan, n_conns, ring, oflags, ctl, round_id, pari
 
 
 @gluon.jit
-def _deliver(state, pid, n_groups, plan, n_conns, ring, k_lo, k_hi, offs, lane, mask, received_ptr, n_received_ptr,
+def _deliver(state, pid, n_groups, plan, n_conns, ring, k_lo, k_hi, offs, lane, mask,
              log_ptr, log_cap, trace, n_ev, ectx, RECEIVE: gl.constexpr, GROUP_SIZE: gl.constexpr,
              N_SLOTS: gl.constexpr, STREAM: gl.constexpr, U: gl.constexpr,
              SPT: gl.constexpr, NUM_WARPS: gl.constexpr, MAX_CONNS: gl.constexpr, LOG: gl.constexpr,
-             COUNT: gl.constexpr, STAGE_E: gl.constexpr, TRACE: gl.constexpr, TRACE_CAP: gl.constexpr,
+             STAGE_E: gl.constexpr, TRACE: gl.constexpr, TRACE_CAP: gl.constexpr,
              BLOCK: gl.constexpr, STAGE_W: gl.constexpr = True,
              T_A: gl.constexpr = 1.0, T_C: gl.constexpr = 0.0, T_B: gl.constexpr = 0.0,
              QUEUES: gl.constexpr = False, t_cut=0.0, RECV1: gl.constexpr = None, SEND1: gl.constexpr = None):
@@ -1789,12 +1783,6 @@ def _deliver(state, pid, n_groups, plan, n_conns, ring, k_lo, k_hi, offs, lane, 
     (rec_time, rec_src, rec_lo, rec_n, run_count, head_p, _flags, table, stack, top, nblk, lost, _log_rec,
      _ovf_cap, run_cap, nb, stats) = _ring(ring, BLOCK)
     keep_n = gl.load(ring + H_KEEP).to(gl.int32)  # (the blocks a delivered slot keeps: Ring.keep)
-    if COUNT:  # dev
-        received = gl.load(received_ptr + offs, mask=mask, other=0.0)
-        n_received = gl.load(n_received_ptr + offs, mask=mask, other=0)
-    else:
-        received = gl.zeros([GROUP_SIZE], gl.float32, layout=LN)
-        n_received = gl.zeros_like(lane)
     log_e = (log_ptr + 4 * log_cap + 1).to(gl.pointer_type(gl.float32))
     # the stream block's fields, staged as each warp's list (_stage_records: [STREAM // U, NUM_WARPS, U], the
     # walk reads [NUM_WARPS, U] a step), and the connections' attribute pointers (weights by link index), a
@@ -1838,8 +1826,6 @@ def _deliver(state, pid, n_groups, plan, n_conns, ring, k_lo, k_hi, offs, lane, 
     node2 = pid * GROUP_SIZE + lane2  # (the rows' neurons: receive's n2.spike())
     mask2 = _to_rows(mask.to(gl.int32), NUM_WARPS, GROUP_SIZE, LWN) > 0
     state = _state_to_rows(state, NUM_WARPS, GROUP_SIZE, LWN)
-    received = _to_rows(received, NUM_WARPS, GROUP_SIZE, LWN)
-    n_received = _to_rows(n_received, NUM_WARPS, GROUP_SIZE, LWN)
     gl.barrier()
     # receive's time (D-1): T_A e + tk, tk the slot's term (receive's time: above _pin_first) -- a slot's records
     #   in emission order, so per target non-decreasing either way; queues: e + D_c, merged by arrival
@@ -1869,8 +1855,6 @@ def _deliver(state, pid, n_groups, plan, n_conns, ring, k_lo, k_hi, offs, lane, 
         tails = gl.load(run_count + cellv, mask=cvm, other=0)
         heads = gl.load(head_p + cellv, mask=cvm, other=0)
         qstate = _state_from_rows(state, GROUP_SIZE, LN)
-        qrec = _from_rows(received, GROUP_SIZE, LN)
-        qnrec = _from_rows(n_received, GROUP_SIZE, LN)
         gl.barrier()
         cur = gl.zeros_like(cv)
         more = gl.to_tensor(1)
@@ -1882,16 +1866,13 @@ def _deliver(state, pid, n_groups, plan, n_conns, ring, k_lo, k_hi, offs, lane, 
             more = nq
             if TRACE:
                 n_ev = mark(trace, n_ev, 5, nq, TRACE_CAP)
-            qstate, qrec, qnrec = _walk_batch(nq, m_t, m_src, m_lo, m_n, s_off, ib_w, ib_a, b_cnt, b_start, b_run,
-                                              b_tmp, s_atp, s_ltp, qstate, qrec, qnrec, lane, mask, pid, ectx, RECV1,
-                                              GROUP_SIZE, STREAM, NUM_WARPS, COUNT, STAGE_W, LOG, ib_s, log_ptr, log_e,
-                                              log_cap, k_lo, SEND1, QL)
+            qstate = _walk_batch(nq, m_t, m_src, m_lo, m_n, s_off, ib_w, ib_a, b_cnt, b_start, b_run, b_tmp, s_atp,
+                                 s_ltp, qstate, lane, mask, pid, ectx, RECV1, GROUP_SIZE, STREAM, NUM_WARPS, STAGE_W,
+                                 LOG, ib_s, log_ptr, log_e, log_cap, k_lo, SEND1, QL)
             if TRACE:
                 n_ev = mark(trace, n_ev, 6, nq, TRACE_CAP)
             gl.barrier()
         state = _state_to_rows(qstate, NUM_WARPS, GROUP_SIZE, LWN)
-        received = _to_rows(qrec, NUM_WARPS, GROUP_SIZE, LWN)
-        n_received = _to_rows(qnrec, NUM_WARPS, GROUP_SIZE, LWN)
         # each queue: its head on, its passed blocks back on the free stack, its table shifted down
         for c in gl.static_range(N_SLOTS):
             cell = pid * N_SLOTS + c
@@ -1923,10 +1904,8 @@ def _deliver(state, pid, n_groups, plan, n_conns, ring, k_lo, k_hi, offs, lane, 
                                                 run_cap, BLOCK, nb, STAGE_W)
                 if TRACE:
                     n_ev = mark(trace, n_ev, 5, nq, TRACE_CAP)
-                state, received, n_received = _walk(
-                    r_tgt, r_w, r_src, r_e, n_w, n_max, state, received, n_received, lane2, mask2, k, pid, log_ptr,
-                    log_e, log_cap, LW, RECEIVE, GROUP_SIZE, U, NUM_WARPS, LOG, COUNT, STAGE_E, tk, T_A, ectx,
-                    node2)
+                state = _walk(r_tgt, r_w, r_src, r_e, n_w, n_max, state, lane2, mask2, k, pid, log_ptr, log_e,
+                              log_cap, LW, RECEIVE, GROUP_SIZE, U, NUM_WARPS, LOG, STAGE_E, tk, T_A, ectx, node2)
                 if TRACE:
                     state = _pin_first(state)
                     n_ev = mark(trace, n_ev, 6, nq, TRACE_CAP)
@@ -1943,11 +1922,6 @@ def _deliver(state, pid, n_groups, plan, n_conns, ring, k_lo, k_hi, offs, lane, 
         gl.store(sw, (gl.load(sw) & 0xFFFFFF) | (gl.minimum(need, 127) << 24))
     gl.store(top + pid, tp)
     state = _state_from_rows(state, GROUP_SIZE, LN)
-    received = _from_rows(received, GROUP_SIZE, LN)
-    n_received = _from_rows(n_received, GROUP_SIZE, LN)
-    if COUNT:  # dev
-        gl.store(received_ptr + offs, received, mask=mask)
-        gl.store(n_received_ptr + offs, n_received, mask=mask)
     if TRACE:
         n_ev = mark(trace, n_ev, 7, 0, TRACE_CAP)
     return state, n_ev

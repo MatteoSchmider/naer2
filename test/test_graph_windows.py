@@ -13,7 +13,7 @@ import torch
 import naer2.sim.recovery as RC
 from naer2.sim.runtime import PopulationRuntime
 from test.networks.mini_ei import build
-from test.test_fusion import _same_state
+from test.test_fusion import _delivered, _same_state
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="needs a real GPU (CUDA/ROCm) to launch the kernels"
@@ -22,9 +22,8 @@ pytestmark = pytest.mark.skipif(
 
 def _run(small: bool, fuse: bool):
     torch.manual_seed(0)
-    network, pops = build()
+    network, pops = build(counted=True)
     for pop in pops.values():
-        pop.count_received = True
         pop.potential = torch.normal(-52.0, 4.0, pop.potential.shape)
         for conn in pop.incoming:
             conn.delay = 0.5
@@ -37,8 +36,7 @@ def _run(small: bool, fuse: bool):
     for pop in pops.values():
         pop.check()
     state = {(n, a): t.detach().cpu().clone() for n, p in pops.items() for a, t in p.runtime.state.items()}
-    received = {n: p.runtime.n_received.detach().cpu().clone() for n, p in pops.items()}
-    return state, received, pops["E"].runtime, network.executor.captures
+    return state, pops["E"].runtime, network.executor.captures
 
 
 @pytest.mark.parametrize("fuse", [False, True], ids=["unfused", "fused"])
@@ -47,7 +45,7 @@ def test_a_stop_inside_a_captured_window_is_rerun(fuse, monkeypatch):
     turn's buffers are the next window's -- rerun from a later window's entries, a stopped run made a
     consumer fall behind its source's history.) The resizes capture nothing again: the kernels reach a ring
     through its header (Ring.header), which never moves."""
-    state, received, _, captures = _run(small=False, fuse=fuse)
+    state, _, captures = _run(small=False, fuse=fuse)
     # the reruns as the window ran its rounds: fused, no population's own kernel (Window.launch_round)
     own, recovering, recover = [], [False], RC.Recovery._recover
     launch = PopulationRuntime.launch
@@ -62,13 +60,11 @@ def test_a_stop_inside_a_captured_window_is_rerun(fuse, monkeypatch):
             recovering[0] = False
 
     monkeypatch.setattr(RC.Recovery, "_recover", _recover)
-    state_s, received_s, rt, captures_s = _run(small=True, fuse=fuse)
+    state_s, rt, captures_s = _run(small=True, fuse=fuse)
     assert rt.recovery.recoveries and bool(own) != fuse, own
     assert rt.sizer.stops and rt.sizer.growths, "E's ring stopped a run and grew"
     assert captures_s == captures
-    assert sum(int(r.sum()) for r in received.values()) > 0
-    for n in received:
-        assert torch.equal(received[n], received_s[n]), f"{n}: received counts differ"
+    assert _delivered(state)
     _same_state(state, state_s)
 
 
@@ -77,9 +73,8 @@ def test_a_fresh_network_goes_straight_into_captured_windows():
     captured and replayed from t = 0 -- the links received and the state those of stepping it as long."""
     def run(graph: bool):
         torch.manual_seed(0)
-        network, pops = build()
+        network, pops = build(counted=True)
         for pop in pops.values():
-            pop.count_received = True
             pop.potential = torch.normal(-52.0, 4.0, pop.potential.shape)
             for conn in pop.incoming:
                 conn.delay = 0.5
@@ -90,9 +85,8 @@ def test_a_fresh_network_goes_straight_into_captured_windows():
         for pop in pops.values():
             pop.check()
             pop.runtime.settle()
-        return ({(n, a): t.detach().cpu().clone() for n, p in pops.items() for a, t in p.runtime.state.items()},
-                {n: p.runtime.n_received.detach().cpu().clone() for n, p in pops.items()})
+        return {(n, a): t.detach().cpu().clone() for n, p in pops.items() for a, t in p.runtime.state.items()}
 
-    (state_g, received_g), (state_s, received_s) = run(True), run(False)
-    assert all(torch.equal(received_g[n], received_s[n]) for n in received_s)
+    state_g, state_s = run(True), run(False)
+    assert _delivered(state_s)
     _same_state(state_g, state_s)

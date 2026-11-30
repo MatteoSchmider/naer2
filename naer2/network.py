@@ -186,4 +186,4 @@ class Network:
         if any(pop._runtime is None or not pop._connected for pop in self.populations):
             self._prepare()
             for pop in self.populations:
-                pop._prepared_runtime()
+                pop._ensure_runtime()  # (built and connected)

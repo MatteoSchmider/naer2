@@ -30,7 +30,6 @@ def _net(delay, n_src=40, n_dst=60, seed=0):
     torch.manual_seed(seed)
     A, B = commanded() * n_src, commanded() * n_dst
     A.timestep = 1.0
-    B.count_received = True
     conn = A >> PD14_connection(0.3) >> B
     conn.weight = torch.rand(conn.shape)
     conn.delay = delay(conn) if callable(delay) else delay
@@ -52,14 +51,14 @@ def _expected(conn, fires, n):
 def _delivered(B, conn, fires):
     count, total = _expected(conn, fires, 60)
     assert count.sum() > 0
-    assert torch.equal(B.runtime.n_received.cpu().long(), count)
+    assert torch.equal(B.runtime.state["n_received"].cpu().long(), count)
     assert torch.allclose(B.current.cpu().double(), total, atol=1e-4)
 
 
 def test_an_event_driven_consumer_runs_when_its_input_arrives():
     network, A, B, conn, fires = _net(0.5)
     network.step(0.4)
-    assert int(B.runtime.n_received.sum()) == 0  # the arrival (0.5) isn't due yet
+    assert int(B.runtime.state["n_received"].sum()) == 0  # the arrival (0.5) isn't due yet
     network.step(1.6)
     _delivered(B, conn, fires)
     A.check()
@@ -74,7 +73,7 @@ def test_later_per_link_arrivals_are_scheduled_from_the_ring():
     network, A, B, conn, fires = _net(lambda c: torch.where(torch.rand(c.shape) < 0.5, 0.5, 2.5))
     network.step(2.0)
     count, _ = _expected(conn, fires, 60)
-    assert 0 < int(B.runtime.n_received.sum()) < int(count.sum())  # the 0.5 links only, so far
+    assert 0 < int(B.runtime.state["n_received"].sum()) < int(count.sum())  # the 0.5 links only, so far
     network.step(2.0)
     _delivered(B, conn, fires)
 
@@ -105,7 +104,6 @@ def _two_delay_net(seed=0):
     torch.manual_seed(seed)
     A1, A2, B = commanded() * 40, commanded() * 30, commanded() * 60
     A1.timestep = A2.timestep = 1.0
-    B.count_received = True
     conns, fires = [], []
     for i, (A, d) in enumerate(((A1, 0.5), (A2, 2.5))):
         conn = A >> PD14_connection(0.3) >> B
@@ -128,7 +126,7 @@ def test_several_homogeneous_delays_through_the_network(mode):
         network.step(2.0)
         assert B.runtime.queues and B.runtime.ring.n_slots == 2  # (a queue per connection: SPIKES.md)
         first, _ = _expected(conns[0], fires[0], 60)
-        assert int(B.runtime.n_received.sum()) == int(first.sum())  # the 0.5 links only, so far
+        assert int(B.runtime.state["n_received"].sum()) == int(first.sum())  # the 0.5 links only, so far
         network.step(2.0)
     else:
         network.step(0.05)
@@ -136,7 +134,7 @@ def test_several_homogeneous_delays_through_the_network(mode):
     B.check()
     count = sum(_expected(c, f, 60)[0] for c, f in zip(conns, fires))
     total = sum(_expected(c, f, 60)[1] for c, f in zip(conns, fires))
-    assert torch.equal(B.runtime.n_received.cpu().long(), count)
+    assert torch.equal(B.runtime.state["n_received"].cpu().long(), count)
     assert torch.allclose(B.current.cpu().double(), total, atol=1e-4)
 
 
@@ -152,7 +150,6 @@ def _periodic_net(delays=(0.5,), period=0.7, seed=0):
     conns, Bs = [], []
     for d in delays:
         B = commanded() * 60
-        B.count_received = True
         conn = A >> PD14_connection(0.3) >> B
         conn.weight = torch.rand(conn.shape)
         conn.delay = d
@@ -193,7 +190,7 @@ def test_a_source_runs_every_smallest_outgoing_delay(mode):
         B.check()
         count, total = _periodic_expected(conn, phases, 0.7, d, network.scheduler.state(B).window[1])
         assert count.sum() > 1000
-        assert torch.equal(B.runtime.n_received.cpu().long(), count), (d, network.scheduler.state(B).window)
+        assert torch.equal(B.runtime.state["n_received"].cpu().long(), count), (d, network.scheduler.state(B).window)
         assert torch.allclose(B.current.cpu().double(), total, atol=1e-3)
 
 
@@ -221,7 +218,7 @@ def test_an_event_driven_consumer_idle_longer_than_its_ring(mode):
     assert B.runtime.ring.n_slots * B.runtime.ring.slot_width < 2.0
     count, total = _periodic_expected(conn, phases, 3.0, 0.5, network.scheduler.state(B).window[1])
     assert int(count.sum()) == 2 * len(conn.fabric.topology)  # (both spikes of every source)
-    assert torch.equal(B.runtime.n_received.cpu().long(), count)
+    assert torch.equal(B.runtime.state["n_received"].cpu().long(), count)
     assert torch.allclose(B.current.cpu().double(), total, atol=1e-3)
 
 
@@ -277,7 +274,6 @@ def _slow_consumer(monkeypatch, per_link: bool, depth: int, mode: str):
     torch.manual_seed(0)
     A, B = clock_source_until(t_stop=2.0) * 20, commanded() * 30
     A.timestep = 0.1
-    B.count_received = True
     conn = A >> PD14_connection(0.3) >> B
     conn.weight = torch.rand(conn.shape)
     conn.delay = 3.0 + (0.1 * torch.randint(0, 3, conn.shape, generator=torch.Generator().manual_seed(1)).float()
@@ -301,7 +297,7 @@ def _slow_consumer(monkeypatch, per_link: bool, depth: int, mode: str):
     A.check()
     B.check()
     assert B.runtime.queues != per_link
-    return B.runtime.n_received.cpu().long(), len(intake), A.runtime.history.K, len(conn.fabric.topology)
+    return B.runtime.state["n_received"].cpu().long(), len(intake), A.runtime.history.K, len(conn.fabric.topology)
 
 
 @pytest.mark.parametrize("mode", ["step", "planned", "graph"])

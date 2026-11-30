@@ -2,7 +2,7 @@
 (naer2/trace.py): every program of every population's fused kernel on one
 wall-clock axis.
 
-    python tools/trace_round.py G [--rounds 10] [--unroll 8] [--heat N] [--no-counters] [--level 1|2|3]
+    python tools/trace_round.py G [--rounds 10] [--unroll 8] [--heat N] [--level 1|2|3]
 
 Two modes, each over --rounds rounds after warm-up:
   concurrent  as in production (populations on their own streams): the
@@ -27,7 +27,6 @@ ap.add_argument("--run-cap", type=int, default=None)
 ap.add_argument("--heat", type=int, default=0,
                 help="untraced rounds before each mode, and HEAT // 20 between measured rounds, so power "
                      "management keeps the clock up (short bursty runs stay at the lowest DPM level)")
-ap.add_argument("--no-counters", action="store_true", help="compile the stand-in receive counters out (PD14's kernel)")
 ap.add_argument("--stream", type=int, default=None)
 ap.add_argument("--level", type=int, default=1, help="trace level: 2 also stamps inside the pull, 3 inside the append")
 args = ap.parse_args()
@@ -40,8 +39,7 @@ from pd14_setup import PD14
 
 US = 0.01  # REALTIME tick: 10 ns
 med = st.median
-b = PD14(args.G, unroll=args.unroll, stream=args.stream, run_cap=args.run_cap,
-         count_received=not args.no_counters)
+b = PD14(args.G, unroll=args.unroll, stream=args.stream, run_cap=args.run_cap)
 _masks = [b.fire_mask(r) for r in range(200)]
 
 

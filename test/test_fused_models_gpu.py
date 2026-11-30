@@ -31,7 +31,7 @@ G = 256
 
 def _neuron_reference(neuron, state, time, received=None):
     """One run of PD14_neuron: update(time), then send(time) (the final
-    pass; receive only adds to current, which the kernel's counters give)."""
+    pass; receive only adds to current: received, the run's input per neuron)."""
     potential, current, t_ref_end, last_time = (state[k].clone() for k in ("potential", "current", "t_ref_end",
                                                                            "last_time"))
     if received is not None:
@@ -56,9 +56,17 @@ def _state(pop):
 
 
 def _neuron_runtime(neuron, n, **state):
-    rt = PopulationRuntime(FusedKernelTemplate(neuron * n).build(), n, group_size=G, device=DEVICE, state=state)
-    rt.count_received = True
-    return rt
+    return PopulationRuntime(FusedKernelTemplate(neuron * n).build(), n, group_size=G, device=DEVICE, state=state)
+
+
+def _inputs(topo, fires, n):
+    """Per target: the summed weight of the firing sources' links (topo: a SimulationTopology)."""
+    offs, tgt = topo.source_offsets, topo.target_indices.long()
+    weight = topo.read("weight").cpu()
+    out = torch.zeros(n)
+    for s in fires.nonzero().flatten().tolist():
+        out.index_add_(0, tgt[offs[s]:offs[s + 1]], weight[offs[s]:offs[s + 1]])
+    return out.to(DEVICE)
 
 
 def _check_run(pop, ref, fires, t_start):
@@ -96,18 +104,22 @@ def test_pd14_neuron_integrates_this_runs_deliveries():
     neuron = PD14_neuron(K_cortical=2000)
     src = commanded_runtime(300, group_size=G, device=DEVICE)  # firing on command
     dst = _neuron_runtime(neuron, 500, potential=torch.normal(-60.0, 4.0, (500,)))
-    dst.connect([src], [random_topology(300, 500, G, delay=0.1, k=40, seed=3, weight=True)], n_slots=4)
+    topo = random_topology(300, 500, G, delay=0.1, k=40, seed=3, weight=True)
+    dst.connect([src], [topo], n_slots=4)
+    commanded_ = torch.zeros(300, dtype=torch.bool)  # (the last round's command: its links due this run, 0.1 on)
     delivered = 0
     for r in range(6):
         t = round(1.0 + 0.1 * r, 6)
-        before, received = _state(dst), dst.received.clone()
+        before = _state(dst)
         dst.run(t, t + 0.1, round_id=r)
         dst.settle()  # (judged first: a run its ring is too small for stops and reruns -- the arena starts small)
         ref, fires = _neuron_reference(neuron, before, torch.tensor(t + 0.1, dtype=torch.float32).item(),
-                                       dst.received - received)
+                                       _inputs(topo, commanded_, 500))
         _check_run(dst, ref, fires, t)
-        delivered += int(dst.n_received.sum())
-        command(src, t, t + 0.1, torch.where(torch.rand(300) < 0.3, t, math.inf), round_id=r)
+        delivered += int(commanded_.sum())
+        fire_time = torch.where(torch.rand(300) < 0.3, t, math.inf)
+        commanded_ = fire_time < math.inf
+        command(src, t, t + 0.1, fire_time, round_id=r)
     dst.check()
     assert delivered > 0
 

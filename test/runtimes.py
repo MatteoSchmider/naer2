@@ -1,6 +1,7 @@
 """PopulationRuntimes of the commanded test nodes (test/nodes/commanded.py)
 for the fused kernel's GPU tests: sources firing on command, consumers
-counting what they receive. Their kernels are generated once per node and
+counting what they receive (their state: current, the weights' sum;
+n_received, the links). Their kernels are generated once per node and
 reused (every generated module is a new JIT function, compiled on first
 use)."""
 
@@ -26,7 +27,6 @@ def commanded_runtime(n: int, uniform: bool = True, group_size: int = 32, depth:
     window's start) or commanded_timed nodes (emission at a given time)."""
     rt = PopulationRuntime(_kernel(commanded if uniform else commanded_timed), n, group_size=group_size,
                            depth=depth, device=device)
-    rt.count_received = True  # the tests check what each neuron received
     return rt
 
 

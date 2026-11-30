@@ -1,6 +1,7 @@
 import torch
 
 from .connection import PD14_connection
+from .counted import PD14_counted
 from .neuron import PD14_neuron
 from .poisson import PD14_poisson
 
@@ -62,11 +63,13 @@ description = {
 }
 
 
-def build(desc: dict = description):
+def build(desc: dict = description, counted: bool = False):
+    """PD14 (counted: its neurons PD14_counted -- PD14_neuron counting the links it receives, n_received)."""
     populations = {}
+    neuron = PD14_counted if counted else PD14_neuron
 
     for name, K_cortical, size, V_mean, V_std in zip(*desc["populations"].values()):
-        populations[name] = PD14_neuron(K_cortical=K_cortical) * size
+        populations[name] = neuron(K_cortical=K_cortical) * size
         populations[name].potential = torch.normal(V_mean, V_std, (size,))
 
     populations["T"] = (

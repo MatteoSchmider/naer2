@@ -52,10 +52,10 @@ _STMTS = lambda src: ast.parse(src).body
 # n_status: fused.py _status_slot)
 # (seed: the population's own, for random.*: RandomLoweringTransformer)
 FIXED_ARGS = ("n_neurons", "plan", "n_conns", "ring", "wmark_ptr", "oflags", "ctl", "status", "n_status", "sched",
-              "sched_i", "ev", "slot_width", "received_ptr", "n_received_ptr", "log_ptr", "log_cap", "history", "hist_cap",
+              "sched_i", "ev", "slot_width", "log_ptr", "log_cap", "history", "hist_cap",
               "trace_ptr", "seed")
 CONSTEXPRS = ("GROUP_SIZE", "K", "SK", "KP", "N_SLOTS", "LOG", "STREAM",
-              "U", "SPT", "NUM_WARPS", "MAX_CONNS", "LOG_CJ", "COUNT", "NSP", "TRACE",
+              "U", "SPT", "NUM_WARPS", "MAX_CONNS", "LOG_CJ", "NSP", "TRACE",
               "TRACE_CAP", "BLOCK", "T_A", "T_C", "T_B", "QUEUES", "GP")
 DO_NOT_SPECIALIZE = ("n_neurons", "n_conns", "n_status", "sched_i", "log_cap", "hist_cap", "seed")
 
@@ -279,9 +279,9 @@ state = {state_tuple}
 if TRACE:
     state = _pin_first(state)
     n_ev = mark(trace, n_ev, 1, 0, TRACE_CAP)
-state, n_ev = _deliver(state, pid, n_groups, plan, n_conns, ring, k_lo, k_hi, offs, lane, mask, received_ptr,
-                       n_received_ptr, log_ptr, log_cap, trace, n_ev, {ectx}, _receive, GROUP_SIZE, N_SLOTS,
-                       STREAM, U, SPT, NUM_WARPS, MAX_CONNS, LOG, COUNT, LOG or {stage_e}, TRACE,
+state, n_ev = _deliver(state, pid, n_groups, plan, n_conns, ring, k_lo, k_hi, offs, lane, mask, log_ptr,
+                       log_cap, trace, n_ev, {ectx}, _receive, GROUP_SIZE, N_SLOTS,
+                       STREAM, U, SPT, NUM_WARPS, MAX_CONNS, LOG, LOG or {stage_e}, TRACE,
                        TRACE_CAP, BLOCK, {stage_w}, T_A, T_C, T_B, QUEUES, t_end, _receive1, _send1)
 {textwrap.dedent(unpack)}t = t_end
 time = t_end

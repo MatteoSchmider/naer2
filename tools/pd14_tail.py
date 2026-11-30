@@ -1,5 +1,5 @@
 """PD14's round tail: what makes a round's slowest programs slow -- per program its duration (traced wall
-clock) against its group's work that round (links delivered to its neurons: count_received), over one-round
+clock) against its group's work that round (links delivered to its neurons: PD14_counted), over one-round
 graphs (all of a round's programs launched at once, as a captured window runs them).
 
     python tools/pd14_tail.py [--G=256] [--Gpop=I_4:128,...] [--rounds=40] [--warmup=1000] [--rdna2]
@@ -25,13 +25,11 @@ opts = {a.split("=")[0][2:]: int(a.split("=")[1]) for a in sys.argv
         if a.startswith("--") and "=" in a and not a.startswith("--Gpop=")}
 G, ROUNDS, WARMUP = opts.get("G", 256), opts.get("rounds", 40), opts.get("warmup", 1000)
 
-obj = P._network(G)
+obj = P._network(G, counted=True)
 net = obj[0]
 net.executor.barrier = True
 pops = P._runtimes("network", obj)
 P.group_sizes(pops, next((a.split("=", 1)[1] for a in sys.argv if a.startswith("--Gpop=")), None))
-for p in pops.values():
-    p.count_received = True  # (the links each neuron received: its runtime counts them)
 for r in range(WARMUP):
     P._advance("network", obj, r)
     if r % 500 == 0:
@@ -47,14 +45,14 @@ torch.cuda.synchronize()
 rows = collections.defaultdict(list)  # pop -> [(links, duration us)]
 last = collections.Counter()  # pop of each round's last-ending program
 ends = []
-prev = {n: P._runtime("network", p).n_received.clone() for n, p in pops.items()}
+prev = {n: P._runtime("network", p).state["n_received"].clone() for n, p in pops.items()}
 for _ in range(ROUNDS):
     net.run_graph(max_launches=1)
     torch.cuda.synchronize()
     t0, latest = None, (0, None)
     for name, p in pops.items():
         rt = P._runtime("network", p)
-        cur = rt.n_received.clone()
+        cur = rt.state["n_received"].clone()
         per_group = torch.nn.functional.pad(cur - prev[name], (0, rt.n_groups * rt.group_size - rt.n))
         links = per_group.view(rt.n_groups, rt.group_size).sum(1).tolist()
         prev[name] = cur
