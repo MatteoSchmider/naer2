@@ -1019,12 +1019,13 @@ QLC = gl.constexpr(2048)  # links a batch unpacks into its inboxes at once (_wal
 def _merge_segments(rec_time, rec0, cell0, cur, nmv, dcls, cv, s_arr, m_t, m_src, m_lo, m_n, table,
                     STREAM: gl.constexpr, NUM_WARPS: gl.constexpr, N_SLOTS: gl.constexpr, BLOCK: gl.constexpr, nb,
                     head, t_cut):
-    """The next STREAM segment records of a population's queues (one a connection: cells cell0 + c) in arrival
+    """The next STREAM - 32 segment records of a population's queues (one a connection: cells cell0 + c) in arrival
     order, each from its head + cursor, only what arrives before t_cut -- an exact merge a block at a time: each
     queue's next STREAM records the candidates (the merged next STREAM are among them), a candidate's rank its place
     in its queue + a binary search into each other queue's (their arrivals in LDS, s_arr: sorted, padded with inf;
     ties: the lower queue first); the records placed whole at their rank -- m_t (arrival), m_src, m_lo (first
-    link), m_n (links); past STREAM the untaken's dump. Returns (the records taken, each queue's taken count in
+    link), m_n (links); their last 32 entries the untaken's dump (a warp's lanes apart, never read: shared memory
+    is power-of-2 sized, and a dump past STREAM doubled it). Returns (the records taken, each queue's taken count in
     cv's layout). (A queue never holds a missing block: a shrink below its blocks in use drops them from its table,
     its head and tail moved down past them -- Ring.resize.)"""
     LR: gl.constexpr = gl.BlockedLayout([1, 4], [32, 1], [NUM_WARPS, 1], [1, 0])
@@ -1074,8 +1075,8 @@ def _merge_segments(rec_time, rec0, cell0, cur, nmv, dcls, cv, s_arr, m_t, m_src
                 else:
                     pos = gl.where(v < a, pos + 1, pos)
                 rank = rank + pos
-        take = qv & (rank < STREAM)
-        dst = gl.where(take, rank, STREAM + i)
+        take = qv & (rank < STREAM - 32)
+        dst = gl.where(take, rank, STREAM - 32 + i % 32)
         m_t.scatter(a, dst, 0)
         m_src.scatter(gl.convert_layout(srcw, LRQ), dst, 0)
         m_lo.scatter(gl.convert_layout(lo, LRQ), dst, 0)
@@ -1114,7 +1115,8 @@ def _walk_batch(n_take, m_t, m_src, m_lo, m_n, s_off, ib_w, ib_a, b_cnt, b_start
                 LOG: gl.constexpr = False, ib_s=0, log_ptr=0, log_e=0, log_cap=0, k_log=0,
                 SEND1: gl.constexpr = None, QL: gl.constexpr = QLC):
     """A block's n_take segment records (in arrival order: m_t their delivery times) delivered, a BATCH at a
-    time -- as many records as QL links hold: their links unpacked (each segment's contiguous in the topology),
+    time -- as many records as QL - 32 links hold (the inboxes' last 32 entries the unused lanes' dump, a warp's
+    lanes apart): their links unpacked (each segment's contiguous in the topology),
     sorted stably into one INBOX per neuron (arrival order, link order: a count per neuron, the inboxes' starts by
     a scan, each link's place its inbox's start + its neuron's earlier links in the batch), then BEATS: every
     neuron its inbox's next entry, the receive across the whole group at once, as many beats as the longest
@@ -1136,9 +1138,9 @@ def _walk_batch(n_take, m_t, m_src, m_lo, m_n, s_off, ib_w, ib_a, b_cnt, b_start
     r0 = gl.to_tensor(0)
     while r0 < n_take:
         base = gl.sum(gl.where(rq == r0, offv, 0), axis=0)
-        fits = (rq >= r0) & (rq < n_take) & (offv + nv - base <= QL)
+        fits = (rq >= r0) & (rq < n_take) & (offv + nv - base <= QL - 32)
         r1 = gl.maximum(gl.max(gl.where(fits, rq + 1, 0), axis=0), r0 + 1)
-        n_links = gl.minimum(gl.sum(gl.where((rq >= r0) & (rq < r1), nv, 0), axis=0), QL)
+        n_links = gl.minimum(gl.sum(gl.where((rq >= r0) & (rq < r1), nv, 0), axis=0), QL - 32)
         b_cnt.store(gl.zeros_like(gv))
         b_run.store(gl.zeros_like(gv))
         gl.barrier()
@@ -1170,7 +1172,7 @@ def _walk_batch(n_take, m_t, m_src, m_lo, m_n, s_off, ib_w, ib_a, b_cnt, b_start
                 within += gl.sum(((tj == ti[:, None]) & (jj[None, :] < ii[:, None])).to(gl.int32), axis=1)
             tq = gl.where(m, t, 0)
             slot = b_start.gather(tq, 0) + b_run.gather(tq, 0) + gl.convert_layout(within, LV)
-            dst = gl.where(m, slot, QL + fl)
+            dst = gl.where(m, slot, QL - 32 + fl % 32)
             ib_w.scatter(w, dst, 0)
             ib_a.scatter(a, dst, 0)
             if LOG:  # (each entry's source, for the delivery log)
@@ -1889,10 +1891,12 @@ def _deliver(state, pid, n_groups, plan, n_conns, ring, k_lo, k_hi, offs, lane, 
         else:  # placeholder, never touched
             f_e = f_w
     else:  # the queues' merged records (_merge_segments), each queue's candidates' arrivals, its delay
+        # (the dumps inside, their last 32 words: shared memory limits the programs per multiprocessor here --
+        # Brunel on the 4090, 48.7 -> 28.7 KiB with the inboxes', 2 -> 3, 2026-11-30)
         s_arr = gl.allocate_shared_memory(gl.float32, [MAX_CONNS * STREAM], SM)
-        m_n = gl.allocate_shared_memory(gl.int32, [2 * STREAM], SM)
-        m_src = gl.allocate_shared_memory(gl.int32, [2 * STREAM], SM)
-        m_t = gl.allocate_shared_memory(gl.float32, [2 * STREAM], SM)
+        m_n = gl.allocate_shared_memory(gl.int32, [STREAM], SM)
+        m_src = gl.allocate_shared_memory(gl.int32, [STREAM], SM)
+        m_t = gl.allocate_shared_memory(gl.float32, [STREAM], SM)
         cv = gl.arange(0, MAX_CONNS, layout=LV)
         # (a connection's one delay: its minimum)
         dcls = gl.load((plan + 20 * n_conns + cv).to(gl.pointer_type(gl.float32)), mask=cv < n_conns, other=0.0)
@@ -1917,16 +1921,16 @@ def _deliver(state, pid, n_groups, plan, n_conns, ring, k_lo, k_hi, offs, lane, 
     lost_v = gl.load(lost)
     if QUEUES:  # segment records: the walk's buffers (_walk_batch)
         QL: gl.constexpr = QLC  # a batch's links (Brunel: ~25 a segment)
-        m_lo = gl.allocate_shared_memory(gl.int32, [2 * STREAM], SM)
+        m_lo = gl.allocate_shared_memory(gl.int32, [STREAM], SM)
         s_off = gl.allocate_shared_memory(gl.int32, [STREAM], SM)
-        ib_w = gl.allocate_shared_memory(gl.float32, [2 * QL], SM)  # (a batch's inboxes; past QL: a dump)
-        ib_a = gl.allocate_shared_memory(gl.float32, [2 * QL], SM)
+        ib_w = gl.allocate_shared_memory(gl.float32, [QL], SM)  # (a batch's inboxes; their last 32: a dump)
+        ib_a = gl.allocate_shared_memory(gl.float32, [QL], SM)
         b_cnt = gl.allocate_shared_memory(gl.int32, [GROUP_SIZE], SM)
         b_start = gl.allocate_shared_memory(gl.int32, [GROUP_SIZE], SM)
         b_run = gl.allocate_shared_memory(gl.int32, [GROUP_SIZE], SM)
         b_tmp = gl.allocate_shared_memory(gl.int32, [32 * NUM_WARPS], SM)
         if LOG:
-            ib_s = gl.allocate_shared_memory(gl.int32, [2 * QL], SM)
+            ib_s = gl.allocate_shared_memory(gl.int32, [QL], SM)
         else:
             ib_s = b_tmp
         s_ltp = _table(gl.load(_link_target_addr + cq, mask=cq < n_conns, other=0), SM)

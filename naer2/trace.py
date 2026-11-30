@@ -7,8 +7,8 @@ and NVIDIA: the stamps are inline assembly per backend (_ASM).
 Per program, a header -- wall-clock start and end (10 ns ticks: AMD's 100
 MHz REALTIME counter, NVIDIA's %globaltimer / 10; comparable across programs
 and kernels), event count -- then (tag << 24 | aux, cycle) events; cycles
-are 20 bit (AMD: SHADER_CYCLES; NVIDIA: %clock, masked), decoded as deltas
-mod 2^20. A stamp taken after pin(x) / pin_s(x) is after x is computed or
+are AMD's 20-bit SHADER_CYCLES (a phase up to ~1M cycles) or NVIDIA's 32-bit
+%clock, decoded as deltas mod 2^CYCLE_BITS. A stamp taken after pin(x) / pin_s(x) is after x is computed or
 loaded. Tags are each kernel's own (decode() takes their names).
 
     trace = Trace(n_programs, cap)              # host
@@ -45,15 +45,13 @@ CYCLES_ASM, CYCLES_C = tl.constexpr(_ASM["cycles"][0]), tl.constexpr(_ASM["cycle
 REALTIME_ASM, REALTIME_C = tl.constexpr(_ASM["realtime"][0]), tl.constexpr(_ASM["realtime"][1])
 PIN_ASM, PIN_C = tl.constexpr(_ASM["pin"][0]), tl.constexpr(_ASM["pin"][1])
 PIN_S_ASM, PIN_S_C = tl.constexpr(_ASM["pin_s"][0]), tl.constexpr(_ASM["pin_s"][1])
-NV = tl.constexpr(not torch.version.hip)  # NVIDIA: %clock is 32 bit, %globaltimer in ns
+NV = tl.constexpr(not torch.version.hip)  # NVIDIA: %globaltimer in ns
+CYCLE_BITS = 20 if torch.version.hip else 32  # the cycle stamps' width (AMD: SHADER_CYCLES; NVIDIA: %clock)
 
 
 @triton.jit
 def cycles():
-    c = tl.inline_asm_elementwise(CYCLES_ASM, CYCLES_C, [], dtype=tl.int32, is_pure=False, pack=1)
-    if NV:
-        c = c & 0xFFFFF
-    return c
+    return tl.inline_asm_elementwise(CYCLES_ASM, CYCLES_C, [], dtype=tl.int32, is_pure=False, pack=1)
 
 
 @triton.jit
@@ -123,7 +121,7 @@ class Trace:
             events, prev, acc = [], None, 0
             for word, cyc in tr[g, TRACE_WORDS:TRACE_WORDS + 2 * n].view(n, 2).tolist():
                 if prev is not None:
-                    acc += (cyc - prev) % (1 << 20)
+                    acc += (cyc - prev) % (1 << CYCLE_BITS)
                 prev = cyc
                 events.append((tags[(word >> 24) & 0xFF], word & 0xFFFFFF, acc))
             out.append(dict(start=int(rt[g, 0]), end=int(rt[g, 1]), events=events, dropped=int(tr[g, 4]) - n))
