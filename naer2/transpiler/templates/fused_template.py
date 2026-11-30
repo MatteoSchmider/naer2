@@ -53,10 +53,10 @@ _STMTS = lambda src: ast.parse(src).body
 # (seed: the population's own, for random.*: RandomLoweringTransformer)
 FIXED_ARGS = ("n_neurons", "plan", "n_conns", "ring", "wmark_ptr", "oflags", "ctl", "status", "n_status", "sched",
               "sched_i", "ev", "slot_width", "received_ptr", "n_received_ptr", "log_ptr", "log_cap", "history", "hist_cap",
-              "trace_ptr", "seed", "check_ptr")
+              "trace_ptr", "seed")
 CONSTEXPRS = ("GROUP_SIZE", "K", "SK", "KP", "N_SLOTS", "LOG", "STREAM",
               "U", "SPT", "NUM_WARPS", "MAX_CONNS", "LOG_CJ", "COUNT", "NSP", "TRACE",
-              "TRACE_CAP", "BLOCK", "ARENA_CHECK", "T_A", "T_C", "T_B", "QUEUES", "GP")
+              "TRACE_CAP", "BLOCK", "T_A", "T_C", "T_B", "QUEUES", "GP")
 DO_NOT_SPECIALIZE = ("n_neurons", "n_conns", "n_status", "sched_i", "log_cap", "hist_cap", "seed")
 
 
@@ -282,8 +282,7 @@ if TRACE:
 state, n_ev = _deliver(state, pid, n_groups, plan, n_conns, ring, k_lo, k_hi, offs, lane, mask, received_ptr,
                        n_received_ptr, log_ptr, log_cap, trace, n_ev, {ectx}, _receive, GROUP_SIZE, N_SLOTS,
                        STREAM, U, SPT, NUM_WARPS, MAX_CONNS, LOG, COUNT, LOG or {stage_e}, TRACE,
-                       TRACE_CAP, BLOCK, check_ptr, ARENA_CHECK, {stage_w}, T_A, T_C, T_B, QUEUES, t_end, _receive1,
-                       _send1)
+                       TRACE_CAP, BLOCK, {stage_w}, T_A, T_C, T_B, QUEUES, t_end, _receive1, _send1)
 {textwrap.dedent(unpack)}t = t_end
 time = t_end
 # update, then send
@@ -294,12 +293,11 @@ time = t_end
 '''
         body = f'''if QUEUES:  # (every incoming connection one delay: a queue each, SPIKES.md)
     n_ev, ok = _pull_queues(pid, n_groups, plan, n_conns, ring, oflags, ctl, round_id, parity, hdrs, trace, n_ev, SK,
-                            KP, MAX_CONNS, N_SLOTS, NUM_WARPS, GROUP_SIZE, TRACE, TRACE_CAP, BLOCK, GP, check_ptr,
-                            ARENA_CHECK)
+                            KP, MAX_CONNS, N_SLOTS, NUM_WARPS, GROUP_SIZE, TRACE, TRACE_CAP, BLOCK, GP)
 else:
     n_ev, ok = _pull(pid, n_groups, plan, n_conns, ring, wmark_ptr, oflags, ctl, k_lo, slot_width, round_id,
                       parity, hdrs, trace, n_ev, SK, KP, MAX_CONNS, LOG_CJ, N_SLOTS, NSP, NUM_WARPS, GROUP_SIZE,
-                      TRACE, TRACE_CAP, BLOCK, check_ptr, ARENA_CHECK)
+                      TRACE, TRACE_CAP, BLOCK)
 # (a gated run's due time, decided after its pull -- nothing it reads, the pull writes: the sources' headers,
 # this run's last-read row and event state; not live through the pull)
 skip, t_start = _gate_skip(gated, plan, n_conns, ev, run_id, round_id, t_start, t_end, slot_width, n_groups, SK, KP,
@@ -368,7 +366,7 @@ def fused_run(
         if _REGIONS:  # (its region's count, before it emits: history.py)
             _region_reset(pid, n_groups, history, hist_cap, run_id, K)
 {textwrap.indent(body, "        ")}
-    _run_status(status_run, ring, pid, run_id, fin > 0, check_ptr, ARENA_CHECK)
+    _run_status(status_run, ring, pid, run_id, fin > 0)
 
 
 @gluon.jit(do_not_specialize={list(DO_NOT_SPECIALIZE)!r})

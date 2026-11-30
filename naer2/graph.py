@@ -105,10 +105,8 @@ class WindowGraph:
     @staticmethod
     def _addresses(rt) -> tuple:
         """What the graph holds of a runtime by address: its ring's header (Ring.header: the ring's for its life,
-        whatever its resizes), its state tensors and its arena check's counts (a state tensor replaced between
-        windows, the counts rebuilt after a resize: a new capture)."""
-        chk = (rt._arena_check_buf().data_ptr(),) if rt.arena_check else ()
-        return (rt.ring.header.data_ptr(),) + tuple(t.data_ptr() for t in rt.state.values()) + chk
+        whatever its resizes) and its state tensors (a state tensor replaced between windows: a new capture)."""
+        return (rt.ring.header.data_ptr(),) + tuple(t.data_ptr() for t in rt.state.values())
 
     @staticmethod
     def _runtimes(schedule) -> dict:

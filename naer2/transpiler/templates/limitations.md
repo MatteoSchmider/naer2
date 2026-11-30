@@ -233,9 +233,8 @@ what limits a round is the slowest of its ~309 programs running side by side, no
   (`Executor.concurrently`'s one event): without the second sync their kernels read the new rings before the
   resize's copies filled them -- free stacks of zeros, two slots in one block, staging reading a mixed record, an
   illegal address in PD14's volley (3/6-6/8 runs on the 4090). Everything that synchronized near a resize hid it
-  (the caching allocator off, a host-side invariant check, the device-side arena check's rebuild). The arena
-  check stays as a development aid (`PopulationRuntime.arena_check`, fused.py ARENA_CHECK: every block popped
-  and freed counted on the device, the first violation raised when its run is judged).
+  (the caching allocator off, a host-side invariant check, the device-side arena check's rebuild -- that check,
+  every block popped and freed counted on the device, removed 2026-11-30: kernel complexity; in git history).
 - **Reproducibility**: delivery order within a slot follows the pull's LDS atomic claims, so two runs can sum a
   neuron's inputs in a different order (last bits). In practice the runs are reproducible (planned windows:
   bitwise, 3 of 3; PD14 stayed spike-for-spike identical across two paths for 8000 rounds). A guaranteed order

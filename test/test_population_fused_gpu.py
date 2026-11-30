@@ -279,7 +279,7 @@ def test_a_shrink_below_the_blocks_in_use_loses_links_and_runs_on(queues):
     """The lost path (never asked for by the runtime: only a shrink below the blocks in use takes it): a burst
     taken in (in the ring for three runs and more), then the arena shrunk to half of them -- the blocks that don't
     fit marked missing, the lost flag up. Delivery skips the missing ones and frees the rest compacted (fused.py
-    _free_blocks: the free stacks never hold a -1; the arena check silent), part of the burst arrives, none
+    _free_blocks: the free stacks never hold a -1), part of the burst arrives, none
     twice; a later burst arrives exactly; check() reports the loss. The slotted ring (per-link delays 0.3 /
     0.4 ms), and a queue (one delay, 0.3 ms: the shrink drops its lost blocks from its table, its head and tail
     moved down past them -- Ring.resize: a queue is consumed in order, as a prefix, and never holds a hole)."""
@@ -297,7 +297,6 @@ def test_a_shrink_below_the_blocks_in_use_loses_links_and_runs_on(queues):
         rt = dst.runtime
         if r == 0:
             assert rt.queues == queues
-            rt.arena_check = True
             rt.sizer.shrink_window = 1 << 30
         if r == 1:  # the burst in the ring (round 1's pull), arriving at 1.3
             rt.settle()
@@ -311,7 +310,6 @@ def test_a_shrink_below_the_blocks_in_use_loses_links_and_runs_on(queues):
             rt.settle()
             mid = rt.n_received.cpu().long()
     rt.settle()
-    assert rt.arena_errors() is None
     count, _ = _expected(conn, burst, 500)
     assert 0 < int(mid.sum()) < int(count.sum()) and bool((mid <= count).all())
     assert torch.equal(rt.n_received.cpu().long() - mid, _expected(conn, later, 500)[0])

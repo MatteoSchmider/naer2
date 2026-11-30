@@ -331,42 +331,10 @@ def _blk_rec(cell, pos, blk, N_SLOTS: gl.constexpr, BLOCK: gl.constexpr, nb):
     return ((cell // N_SLOTS) * nb + gl.maximum(blk, 0)) * BLOCK + pos % BLOCK, blk >= 0
 
 
-# ARENA_CHECK (a development aid, PopulationRuntime.arena_check: compiled out by default): every block a pull's
-# fix-up pops and every block delivery frees, against a held count per (group, block) in device memory (chk:
-# words 16.. -- rebuilt from the tables after every allocation and resize, runtime._arena_check_buf): a pop finds
-# 0, a free 1, the id within the arena -- the first violation recorded (words 1..6: kind 1 pop / 2 free, group,
-# cell, block id, the count found, the round (pop) or slot (free); word 0 counts them), nothing synchronized
-ARENA_CHK_HDR = gl.constexpr(16)
-
-
-@gluon.jit
-def _arena_note(chk, bad, kind: gl.constexpr, g, cell, bid, old, when):
-    """The first arena violation among the lanes `bad`, recorded (see ARENA_CHECK)."""
-    z = gl.zeros_like(bid)
-    n = gl.atomic_add(chk + z, 1, mask=bad)
-    first = bad & (n == 0)
-    gl.store(chk + 1 + z, z + kind, mask=first)
-    gl.store(chk + 2 + z, z + g, mask=first)
-    gl.store(chk + 3 + z, z + cell, mask=first)
-    gl.store(chk + 4 + z, bid, mask=first)
-    gl.store(chk + 5 + z, old, mask=first)
-    gl.store(chk + 6 + z, z + when, mask=first)
-
-
-@gluon.jit
-def _arena_take(chk, v, g, cell, bid, nb, when, kind: gl.constexpr, delta: gl.constexpr, expect: gl.constexpr):
-    """A block popped (delta +1, the count expected 0) or freed (-1, expected 1) on lanes v (ARENA_CHECK)."""
-    ok_id = (bid >= 0) & (bid < nb)
-    old = gl.atomic_add(chk + ARENA_CHK_HDR + g * nb + gl.where(ok_id, bid, 0), gl.zeros_like(bid) + delta,
-                        mask=v & ok_id)
-    old = gl.where(v & ok_id, old, expect)
-    _arena_note(chk, v & (~ok_id | (old != expect)), kind, g, cell, bid, old, when)
-
-
 @gluon.jit
 def _arena_fixup(s_cnt, cnt0, rec0, table, stack, log_rec, log_tag, ovf_cap, top0, g, sl, LV: gl.constexpr,
                 N_SLOTS: gl.constexpr, run_cap, BLOCK: gl.constexpr, nb,
-                NUM_WARPS: gl.constexpr, chk, when, ARENA_CHECK: gl.constexpr):
+                NUM_WARPS: gl.constexpr):
     """After the pull's last barrier, only if some slot grew past its blocks (from the counts in LDS: the same
     answer in every warp). First the check: everything fits -- the group's log within ovf_cap, the blocks
     the slots lack within the free stack, every run within run_cap. If not, nothing is changed (the pull
@@ -404,8 +372,6 @@ def _arena_fixup(s_cnt, cnt0, rec0, table, stack, log_rec, log_tag, ovf_cap, top
             for i in range(0, gl.max(want, axis=0)):
                 bid = gl.load(stack + g * nb + gl.maximum(top0 - 1 - before - i, 0), mask=i < want, other=-1)
                 gl.store(table + cell * nb + held + i, bid, mask=live & (i < want))
-                if ARENA_CHECK:
-                    _arena_take(chk, live & (i < want), g, cell, bid, nb, when, 1, 1, 0)
             s_cnt.store((packed & MASK) | ((held + want) << CNT_BITS))
             gl.barrier()
             # the group's log into the slots' new blocks, in one pass over the lanes: entry f's tag says whose
@@ -430,7 +396,7 @@ def _arena_fixup(s_cnt, cnt0, rec0, table, stack, log_rec, log_tag, ovf_cap, top
 
 @gluon.jit
 def _free_blocks(table, stack, tp, g, cell, lo, hi, lost, LV: gl.constexpr, nb,
-                 NUM_WARPS: gl.constexpr, chk, when, ARENA_CHECK: gl.constexpr):
+                 NUM_WARPS: gl.constexpr):
     """A delivered run's blocks lo .. hi back on group g's free stack, above tp (delivery keeps the stack's
     top in a register and stores it once at its end: no barriers here). Once an arena ran out (lost: tables
     may hold missing blocks, -1), they are compacted on the way (a scan): the stack never holds a -1. Returns
@@ -441,16 +407,12 @@ def _free_blocks(table, stack, tp, g, cell, lo, hi, lost, LV: gl.constexpr, nb,
             m = i0 + bi < hi
             bid = gl.load(table + cell * nb + i0 + bi, mask=m, other=-1)
             gl.store(stack + g * nb + tp + i0 - lo + bi, bid, mask=m)
-            if ARENA_CHECK:
-                _arena_take(chk, m, g, cell, bid, nb, when, 2, -1, 1)
         tp = tp + gl.maximum(hi - lo, 0)
     else:
         for i0 in range(lo, hi, 32 * NUM_WARPS):
             bid = gl.load(table + cell * nb + i0 + bi, mask=i0 + bi < hi, other=-1)
             v = (bid >= 0).to(gl.int32)
             gl.store(stack + g * nb + tp + gl.cumsum(v, axis=0) - v, bid, mask=v > 0)
-            if ARENA_CHECK:
-                _arena_take(chk, v > 0, g, cell, bid, nb, when, 2, -1, 1)
             tp = tp + gl.sum(v, axis=0)
     return tp
 
@@ -782,13 +744,12 @@ def _run_done(ring, pid, run_id):
 
 
 @gluon.jit
-def _run_status(status, ring, pid, run_id, finished, chk, ARENA_CHECK: gl.constexpr):
+def _run_status(status, ring, pid, run_id, finished):
     """Program pid's last stores: its group's part of the run's status, straight into the run's pinned host
     slot (PopulationRuntime: no copy, no event) -- the blocks it holds and the most it logged (the pull's
     group stats), its ring's lost bit (1: links lost), and its done word: 2 run_id if it
     finished the run, 2 run_id + 1 if it stopped (or skipped: a run stopped before it) -- the host reads the
-    whole run from two reductions (lost bits: + 4 if the arena check found a violation, ARENA_CHECK):
-    landed once the least done word is >= 2 run_id (a slot's earlier runs
+    whole run from two reductions: landed once the least done word is >= 2 run_id (a slot's earlier runs
     wrote less), stopped if the largest is odd. Plain stores, done last: the host decides from the done
     words alone whether to rerun (and then reads the ring itself); the rest only sizes."""
     st = _ring_at(ring, 5) + 2 * pid
@@ -796,10 +757,7 @@ def _run_status(status, ring, pid, run_id, finished, chk, ARENA_CHECK: gl.conste
     at = status + 4 * pid
     gl.store(at, gl.load(st))
     gl.store(at + 1, gl.load(st + 1))
-    bits = gl.load(fl)
-    if ARENA_CHECK:  # (4: the arena check recorded a violation -- the host raises when it judges this run)
-        bits = bits | ((gl.load(chk) > 0).to(gl.int32) << 2)
-    gl.store(at + 2, bits)
+    gl.store(at + 2, gl.load(fl))
     gl.store(at + 3, 2 * run_id + gl.where(finished, 0, 1))
 
 
@@ -809,42 +767,16 @@ def _run_status(status, ring, pid, run_id, finished, chk, ARENA_CHECK: gl.conste
 # receive's time (D-1, BRUNEL.md): T_A e + T_C k + T_B for a record emitted at e delivered from slot k -- by the
 # population's incoming delays: one homogeneous delay D (1, 0, D: exact, e + D -- emission order is arrival order);
 # any per-link delays (0, w, w / 2 or w: the slot's center or end -- every link of a slot at one time, so the
-# times a target sees never step back); (1, 0, 0) the emission time itself (the reference kernels)
-@gluon.jit
-def _deliver_link(state, t, w, srcword, e, received, n_received, lane, mask, k, pid, log_ptr, log_e, log_cap,
-                  RECEIVE: gl.constexpr, GROUP_SIZE: gl.constexpr, LOG: gl.constexpr, COUNT: gl.constexpr, rtime,
-                  ectx):
-    """ONE link: t its target within the group (uniform over the program,
-    -1 for none), w its weight, e its time word. Every lane compares
-    against t and the target lane runs the receive. A multapse's weights
-    arrive one link at a time, in link order."""
-    hit = (lane == t) & mask
-    # RECEIVE(state, hit, time, w, srcword) -> state is the transpiled receive, rooted at
-    #   `hit` (MaskAliasTransformer's is_target: the one target lane); state: the node attrs it touches, as a
-    #   tuple; edge.x -> the link's staged value of x (here w); time = rtime (D-1: the arrival e + D, or the
-    #   slot's time -- see above); the code chosen by the link's receive variant, a scalar (warp-uniform) branch on its
-    #   connection id (D-6)
-    # send runs here too, after every delivery, rooted at `hit` (D-2) -- and once more after
-    #   update; only for connections whose receive writes a node attr send reads (fused_template's
-    #   per-delivery send: PD14_neuron has none). Its n2.spike() (and receive's) fires any number of times per
-    #   neuron and run (D-3): straight into the run's history (_emit_delivered; ectx: its slot, nodes: the lanes'
-    #   neurons)
-    # GAP (D-10): source.x is unsupported for now
-    state = RECEIVE(state, hit, rtime, w, srcword, ectx, pid * GROUP_SIZE + lane)  # (rtime: the delivery time)
-    if COUNT:  # dev: the stand-in's bookkeeping (tests)
-        received = gl.where(hit, received + w, received)
-        n_received = n_received + hit.to(gl.int32)
-    if LOG:
-        if t >= 0:
-            at_log = gl.atomic_add(log_ptr, 1)
-            if at_log < log_cap:
-                rec = log_ptr + 1 + 4 * at_log
-                gl.store(rec, k)
-                gl.store(rec + 1, srcword >> 24)
-                gl.store(rec + 2, srcword & 0xFFFFFF)
-                gl.store(rec + 3, pid * GROUP_SIZE + t)
-                gl.store(log_e + at_log, e)
-    return state, received, n_received
+# times a target sees never step back); (1, 0, 0) the emission time itself (the reference kernels).
+# RECEIVE(state, hit, time, w, srcword, ectx, nodes) -> state is the transpiled receive (_walk, _walk_batch), rooted
+#   at `hit` (MaskAliasTransformer's is_target: the target lanes); state: the node attrs it touches, as a tuple;
+#   edge.x -> the link's staged value of x (here w); time: the delivery time above; the code chosen by the link's
+#   receive variant, a scalar (warp-uniform) branch on its connection id (D-6)
+# send runs there too, after every delivery, rooted at `hit` (D-2) -- and once more after update; only for
+#   connections whose receive writes a node attr send reads (fused_template's per-delivery send: PD14_neuron has
+#   none). Its n2.spike() (and receive's) fires any number of times per neuron and run (D-3): straight into the
+#   run's history (_emit_delivered; ectx: its slot, nodes: the lanes' neurons)
+# GAP (D-10): source.x is unsupported for now
 
 
 @gluon.jit
@@ -892,7 +824,7 @@ def _walk(r_tgt, r_w, r_src, r_e, n_w, n_max, state, received, n_received, lane2
             else:
                 e = gl.zeros_like(w)
             hit = (lane2 == t[:, None]) & mask2 & live[:, None]
-            # RECEIVE(state, hit, time, w, srcword) -> state: the transpiled receive (_deliver_link), rooted at
+            # RECEIVE(state, hit, time, w, srcword) -> state: the transpiled receive (the contract: above), rooted at
             #   `hit`, each warp's one target lane -- elementwise, every warp's link's values along its row
             state = RECEIVE(state, hit, (e * T_A + tk)[:, None], w[:, None], srcword, ectx, node2)  # (the delivery time)
             if COUNT:  # dev: the stand-in's bookkeeping (tests)
@@ -1233,12 +1165,12 @@ def _shift_table(table, cell, nb, freed, held, LV: gl.constexpr, NUM_WARPS: gl.c
 
 @gluon.jit
 def _release_cell(table, stack, tp, pid, cell, held, nblk, lost_v, keep_n, LV: gl.constexpr, nb,
-                  NUM_WARPS: gl.constexpr, chk, k, ARENA_CHECK: gl.constexpr):
+                  NUM_WARPS: gl.constexpr):
     """A delivered cell's blocks back on the group's free stack but its first keep_n (the ring's: Ring.keep --
     the slot's next run starts with them, no fix-up for what they hold; none once links were lost: a table
     may hold missing blocks then, never to be kept). Returns the stack's new top."""
     keep = gl.where(lost_v != 0, 0, gl.minimum(held, keep_n))
-    tp = _free_blocks(table, stack, tp, pid, cell, keep, held, lost_v, LV, nb, NUM_WARPS, chk, k, ARENA_CHECK)
+    tp = _free_blocks(table, stack, tp, pid, cell, keep, held, lost_v, LV, nb, NUM_WARPS)
     if held > keep:
         gl.store(nblk + cell, keep)
     return tp
@@ -1319,7 +1251,7 @@ def _pull(pid, n_groups, plan, n_conns, ring, wmark_ptr, oflags, ctl, k_lo, slot
           trace, n_ev,
           SK: gl.constexpr, KP: gl.constexpr, MAX_CONNS: gl.constexpr, LOG_CJ: gl.constexpr,
           N_SLOTS: gl.constexpr, NSP: gl.constexpr, NUM_WARPS: gl.constexpr, GROUP_SIZE: gl.constexpr,
-          TRACE: gl.constexpr, TRACE_CAP: gl.constexpr, BLOCK: gl.constexpr, chk, ARENA_CHECK: gl.constexpr):
+          TRACE: gl.constexpr, TRACE_CAP: gl.constexpr, BLOCK: gl.constexpr):
     """Phase 1 of program pid, the slotted ring (uniform sources only: every source run's spikes share one e):
     what the sources emitted since this consumer last read them, into the program's group's ring; returns
     (n_ev (tracing), ok). Not ok: the ring is too small for the run -- nothing committed (counts, tables, free
@@ -1471,8 +1403,7 @@ def _pull(pid, n_groups, plan, n_conns, ring, wmark_ptr, oflags, ctl, k_lo, slot
     if TRACE >= 3:
         n_ev = mark(trace, n_ev, 19, 0, TRACE_CAP)
     ok, top0, used, most = _arena_fixup(s_cnt, cnt0, rec_src - 1, table, stack, log_rec, log_tag, ovf_cap, top0,
-                                       pid, sl, LV, N_SLOTS, run_cap, BLOCK, nb, NUM_WARPS, chk,
-                                       round_id, ARENA_CHECK)
+                                       pid, sl, LV, N_SLOTS, run_cap, BLOCK, nb, NUM_WARPS)
     if TRACE >= 3:
         n_ev = mark(trace, n_ev, 20, pin_s(most), TRACE_CAP)
     gl.store(stats + 2 * pid, used)  # the run's status: the blocks the group holds, the records it logged
@@ -1571,8 +1502,7 @@ def _qbefore(e, s, g2, start, end, node_p, time_p, R_r, m):
 @gluon.jit
 def _qappend(n_w, s_se, s_sn, c, cell, tail, held, tp, lack, pid, rec0, table, stack, nb,
              dir_offs, dir_ent, dir_words, dwords_r, lt32, LV: gl.constexpr, NUM_WARPS: gl.constexpr,
-             GROUP_SIZE: gl.constexpr, N_SLOTS: gl.constexpr, BLOCK: gl.constexpr, chk, when,
-             ARENA_CHECK: gl.constexpr):
+             GROUP_SIZE: gl.constexpr, N_SLOTS: gl.constexpr, BLOCK: gl.constexpr):
     """A merged window's n_w spikes (s_se, s_sn: in (e, node) order), a tile at a time: each spike's segment into
     the group (its links there: one delay, one segment) appended to the connection's queue (cell) in that
     order as one record -- positions by a scan, the queue's new blocks off the group's free stack (tp; none
@@ -1598,9 +1528,6 @@ def _qappend(n_w, s_se, s_sn, c, cell, tail, held, tp, lack, pid, rec0, table, s
                 bid = gl.load(stack + pid * nb + tp - 1)
                 gl.store(table + cell * nb + held, bid)
                 tp = tp - 1
-                if ARENA_CHECK:  # (the block now the queue's: _arena_take -- a 1-lane tensor)
-                    bid1 = bid + gl.arange(0, 1, layout=LV) * 0
-                    _arena_take(chk, bid1 >= 0, pid, cell, bid1, nb, when, 1, 1, 0)
             else:
                 lack = lack + 1
             held = held + 1
@@ -1615,7 +1542,7 @@ def _qappend(n_w, s_se, s_sn, c, cell, tail, held, tp, lack, pid, rec0, table, s
 def _pull_queues(pid, n_groups, plan, n_conns, ring, oflags, ctl, round_id, parity, hdrs, trace, n_ev,
                  SK: gl.constexpr, KP: gl.constexpr, MAX_CONNS: gl.constexpr, N_SLOTS: gl.constexpr,
                  NUM_WARPS: gl.constexpr, GROUP_SIZE: gl.constexpr, TRACE: gl.constexpr, TRACE_CAP: gl.constexpr,
-                 BLOCK: gl.constexpr, GP: gl.constexpr, chk=0, ARENA_CHECK: gl.constexpr = False):
+                 BLOCK: gl.constexpr, GP: gl.constexpr):
     """Phase 1 of program pid, queues (see above): every fresh source run, in (connection, run) order, into its
     connection's queue of the group -- its spikes in (e, node) order (a time histogram, chunks of whole bins, each
     merged by rank in LDS), every link of a spike one record, positions by a scan (no atomics: the program is
@@ -1777,8 +1704,7 @@ def _pull_queues(pid, n_groups, plan, n_conns, ring, oflags, ctl, round_id, pari
                 # 4. in that order: appended
                 tail, held, tp, lack = _qappend(n_k, s_se, s_sn, c, cell, tail, held, tp, lack, pid, rec0,
                                                 table, stack, nb, dir_offs, dir_ent, dir_words, dwords_r,
-                                                lt32, LV, NUM_WARPS, GROUP_SIZE, N_SLOTS, BLOCK, chk, round_id,
-                                                ARENA_CHECK)
+                                                lt32, LV, NUM_WARPS, GROUP_SIZE, N_SLOTS, BLOCK)
                 gl.barrier()
                 if TRACE >= 2:
                     n_ev = mark(trace, n_ev, 13, pin_s(tail), TRACE_CAP)  # ("appended": the chunk's links)
@@ -1805,7 +1731,7 @@ def _pull_queues(pid, n_groups, plan, n_conns, ring, oflags, ctl, round_id, pari
                     tail, held, tp, lack = _qappend(gl.minimum(n_k - w0, QCH), s_se, s_sn, c, cell, tail,
                                                     held, tp, lack, pid, rec0, table, stack, nb, dir_offs,
                                                     dir_ent, dir_words, dwords_r, lt32, LV, NUM_WARPS, GROUP_SIZE,
-                                                    N_SLOTS, BLOCK, chk, round_id, ARENA_CHECK)
+                                                    N_SLOTS, BLOCK)
                     gl.barrier()
             st_g = en_g
         tails = gl.where(selc, tail, tails)
@@ -1836,7 +1762,7 @@ def _deliver(state, pid, n_groups, plan, n_conns, ring, k_lo, k_hi, offs, lane, 
              N_SLOTS: gl.constexpr, STREAM: gl.constexpr, U: gl.constexpr,
              SPT: gl.constexpr, NUM_WARPS: gl.constexpr, MAX_CONNS: gl.constexpr, LOG: gl.constexpr,
              COUNT: gl.constexpr, STAGE_E: gl.constexpr, TRACE: gl.constexpr, TRACE_CAP: gl.constexpr,
-             BLOCK: gl.constexpr, chk, ARENA_CHECK: gl.constexpr, STAGE_W: gl.constexpr = True,
+             BLOCK: gl.constexpr, STAGE_W: gl.constexpr = True,
              T_A: gl.constexpr = 1.0, T_C: gl.constexpr = 0.0, T_B: gl.constexpr = 0.0,
              QUEUES: gl.constexpr = False, t_cut=0.0, RECV1: gl.constexpr = None, SEND1: gl.constexpr = None):
     """Phase 2 of program pid: its group's due slots k_lo..k_hi, every link
@@ -1915,8 +1841,8 @@ def _deliver(state, pid, n_groups, plan, n_conns, ring, k_lo, k_hi, offs, lane, 
     received = _to_rows(received, NUM_WARPS, GROUP_SIZE, LWN)
     n_received = _to_rows(n_received, NUM_WARPS, GROUP_SIZE, LWN)
     gl.barrier()
-    # receive's time (D-1): T_A e + tk, tk the slot's term (see _deliver_link) -- a slot's records in emission
-    #   order, so per target non-decreasing either way; queues: e + D_c, merged by arrival
+    # receive's time (D-1): T_A e + tk, tk the slot's term (receive's time: above _pin_first) -- a slot's records
+    #   in emission order, so per target non-decreasing either way; queues: e + D_c, merged by arrival
     tp = gl.load(top + pid)  # the group's free-stack top through the delivery, stored once at its end
     lost_v = gl.load(lost)
     if QUEUES:  # segment records: the walk's buffers (_walk_batch)
@@ -1974,8 +1900,7 @@ def _deliver(state, pid, n_groups, plan, n_conns, ring, k_lo, k_hi, offs, lane, 
             held = gl.load(nblk + cell)
             freed = gl.minimum(h // BLOCK, held)
             if freed > 0:
-                tp = _free_blocks(table, stack, tp, pid, cell, 0, freed, lost_v, LV, nb, NUM_WARPS, chk, k_lo,
-                                  ARENA_CHECK)
+                tp = _free_blocks(table, stack, tp, pid, cell, 0, freed, lost_v, LV, nb, NUM_WARPS)
                 _shift_table(table, cell, nb, freed, held, LV, NUM_WARPS)
                 gl.store(nblk + cell, held - freed)
             gl.store(run_count + cell, n - freed * BLOCK)
@@ -1984,7 +1909,7 @@ def _deliver(state, pid, n_groups, plan, n_conns, ring, k_lo, k_hi, offs, lane, 
         need = gl.to_tensor(0)  # (the most blocks a delivered slot's records fill: the sizer's keep, Ring.keep)
         for k in range(k_lo, k_hi + 1):
             cell = pid * N_SLOTS + k % N_SLOTS
-            tk = k.to(gl.float32) * T_C + T_B  # (the delivery time's per-slot term: _deliver_link)
+            tk = k.to(gl.float32) * T_C + T_B  # (the delivery time's per-slot term: receive's time, above _pin_first)
             nm = gl.minimum(gl.load(run_count + cell), run_cap)
             need = gl.maximum(need, (nm + BLOCK - 1) // BLOCK)
             held = gl.load(nblk + cell)  # (for freeing below: read with the counts, its latency hidden)
@@ -2009,8 +1934,7 @@ def _deliver(state, pid, n_groups, plan, n_conns, ring, k_lo, k_hi, offs, lane, 
                 if TRACE >= 3:
                     n_ev = mark(trace, n_ev, 22, 0, TRACE_CAP)
             # the delivered cell's blocks back on the group's free stack
-            tp = _release_cell(table, stack, tp, pid, cell, held, nblk, lost_v, keep_n, LV, nb, NUM_WARPS, chk,
-                               k, ARENA_CHECK)
+            tp = _release_cell(table, stack, tp, pid, cell, held, nblk, lost_v, keep_n, LV, nb, NUM_WARPS)
             if TRACE >= 3:
                 n_ev = mark(trace, n_ev, 23, pin_s(tp), TRACE_CAP)
             gl.store(run_count + cell, 0)

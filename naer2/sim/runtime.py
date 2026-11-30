@@ -116,10 +116,6 @@ class PopulationRuntime:
         self.max_warps: int | None = None  # a program's warps at most (None: the device's cap, _warp_cap)
         self.maxnreg: int | None = None  # NVIDIA: registers per thread at most (None: the compiler's choice)
         self.seed = 0  # random.*'s stream (the population's own seed: Population.seed)
-        # a development aid: every block the pull pops and delivery frees checked on the device (fused.py:
-        # ARENA_CHECK; arena_errors() the first violation); off: compiled out
-        self.arena_check = False
-        self._chk, self._chk_key = None, None
         self.trace = None
         self.overrun = torch.zeros(1, device=self.device, dtype=torch.int32)
         self.ring_pos_on_device = False  # (its delivery position the device's: after a planned window, a stepped
@@ -249,13 +245,12 @@ class PopulationRuntime:
             self.n, self.plan.plan, self.plan.n_conns, self.ring.header, self.wmark, self.overrun, self.recovery.ctl,
             status, self.ledger.slots, params.sched, params.index,
             self.ev, self.ring.slot_width, self.received, self.n_received, self.log, self.log_cap,
-            self.history.buf, self.history.R, self.trace.buf if self.trace is not None else self.log, self.seed,
-            self._arena_check_buf()]
+            self.history.buf, self.history.R, self.trace.buf if self.trace is not None else self.log, self.seed]
         return args, all(not (t.data_ptr() & 15) for t in params.state)
 
     def _variant(self, num_warps) -> tuple:
         """What selects the compiled variant, besides the plan, ring and history (fixed between connect()s)."""
-        return (num_warps, self.waves_per_eu, self.maxnreg, self.arena_check, self.count_received, self.stream_block,
+        return (num_warps, self.waves_per_eu, self.maxnreg, self.count_received, self.stream_block,
                 self.unroll, self.log_cap > 0)
 
     def constexpr_values(self, num_warps) -> tuple:
@@ -280,7 +275,7 @@ class PopulationRuntime:
             TRACE=self.trace.level if self.trace is not None else 0,
             TRACE_CAP=self.trace.cap if self.trace is not None else 1,
             BLOCK=self.ring.block,
-            ARENA_CHECK=bool(self.arena_check), QUEUES=self.queues,
+            QUEUES=self.queues,
             GP=p2(max([max(h.G if h.regions else 1, 1) for h in self.plan.histories], default=1)),
             **self.kernel.consts)
         return {c: consts[c] for c in self._constexpr_names if c in consts}
@@ -364,50 +359,6 @@ class PopulationRuntime:
                                f"Set the population's history_cap: the spikes one run can emit{limit}")
 
     # ---- inspection
-
-    def _arena_check_buf(self) -> torch.Tensor:
-        """The arena check's buffer (fused.py: ARENA_CHECK): 16 words of the first violation, then a held count
-        per (group, block) -- rebuilt from the ring's tables whenever the ring is new or resized (the device
-        idle then; a new buffer: a captured window holding the old one is captured again -- naer2/graph.py), the
-        violation kept. Unchecked: a dummy word."""
-        if not (self.arena_check and self.ring is not None):
-            if self._chk is None or self._chk.numel() != 16:
-                self._chk = torch.zeros(16, dtype=torch.int32, device=self.device)
-            return self._chk
-        ring = self.ring
-        key = (id(ring), ring.version)
-        if self._chk_key != key:
-            g, S, nb = ring.n_groups, ring.n_slots, ring.n_blocks
-            dev = self.device
-            held = torch.zeros(g * nb, dtype=torch.int32, device=dev)
-            group = torch.arange(g * S, device=dev) // S
-            col = torch.arange(nb, device=dev)
-            used = (col[None, :] < ring.nblk.long()[:, None]) & (ring.table[:, :nb] >= 0)
-            idx = (group[:, None] * nb + ring.table[:, :nb].long().clamp(min=0))[used]
-            held.index_add_(0, idx, torch.ones_like(idx, dtype=torch.int32))
-            errors = self._chk[:16] if self._chk is not None else torch.zeros(16, dtype=torch.int32, device=dev)
-            self._chk = torch.cat([errors, held])  # (on the current stream: the next launches after it)
-            self._chk_key = key
-        return self._chk
-
-    def raise_on_arena_check(self, bits: int) -> None:
-        """(Ledger.judge) A judged run's lost bits with the arena check's (4): raise with the violation it
-        recorded -- before the device faults on what the broken arena does next (the host still reads it then)."""
-        if bits & 4:
-            raise RuntimeError(f"the arena check found a violation in a ring ({self.n} neurons, run "
-                               f"{self.run_id}): {self.arena_errors()}")
-
-    def arena_errors(self) -> dict | None:
-        """The arena check's first violation (arena_check): its kind (pop: a popped block already held, or out
-        of the arena; free: a freed block not held), group, cell, block id, the count found, the round (pop) or
-        slot (free), and how many there were -- None if none."""
-        if self._chk is None:
-            return None
-        v = self._chk[:7].tolist()
-        if not v[0]:
-            return None
-        return dict(count=v[0], kind={1: "pop", 2: "free"}.get(v[1], v[1]), group=v[2], cell=v[3], block=v[4],
-                    found=v[5], when=v[6])
 
     def set_trace(self, cap: int | None = 1024, level: int = 1):
         """Stamp the following runs (naer2/trace.py); level 2 also inside the pull, 3 inside the append; None: stop."""

@@ -146,7 +146,6 @@ class Ring:
         if self.block <= 0 or self.block % 4 or self.n_blocks < 1:
             raise ValueError("a block is a positive multiple of 4 records, and an arena at least one block")
         self.log_cap = log_cap if log_cap is not None else default_log_cap(self.block, self.n_blocks, n_slots)
-        self.version = 0  # resizes so far (what was built from the tables -- the arena check's counts -- follows it)
         # what the kernels take: every region's address and the sizes (_ring), here for the ring's life
         self.header = torch.zeros(_HEADER, device=device, dtype=torch.int64)
         self._allocate(device)
@@ -306,7 +305,6 @@ class Ring:
             getattr(self, name).copy_(v)
         self.lost.copy_(torch.maximum(self.lost, dropped.to(torch.int32)))
         self.flags[0] = torch.maximum(self.flags[0], dropped.to(torch.int32))
-        self.version += 1
         _hold_until_done(old_buf)
 
     def _compact_queues(self, ids, keep):
@@ -352,7 +350,6 @@ class Ring:
         self.top.copy_(old_top + extra)
         for name, v in old.items():
             getattr(self, name).copy_(v)
-        self.version += 1
         _hold_until_done(old_buf)
 
     def cell(self, group: int, slot: int) -> int:

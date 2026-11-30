@@ -328,7 +328,7 @@ class Population:
 
     def _delivery_time(self) -> tuple[float, float, float]:
         """receive's time (T_A, T_C, T_B: T_A e + T_C k + T_B for a record emitted at e, delivered from slot k;
-        D-1, BRUNEL.md, fused.py _deliver_link) by the incoming delays: one homogeneous delay D over every
+        D-1, BRUNEL.md, fused.py: receive's time) by the incoming delays: one homogeneous delay D over every
         incoming link -- exact, e + D (emission order is arrival order); otherwise the slot's center or end
         (slot_time), every link of a slot at one time. (Queues: each connection's delay added by delivery
         itself, exact -- these constants unused.)"""

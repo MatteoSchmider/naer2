@@ -94,9 +94,8 @@ def test_the_kernels_header_follows_the_buffer_through_resizes():
     ring = _ring_in_use()
     header = ring.header
     for n_blocks in (16, 9):
-        version = ring.version
         ring.resize(n_blocks=n_blocks, log_cap=6)
-        assert ring.header is header and ring.version == version + 1
+        assert ring.header is header
         offsets, base = ring.buf[:15].tolist(), ring.buf.data_ptr()
         assert header[:11].tolist() == [base + 4 * o for o in offsets[:11]]
         assert header[11:15].tolist() == offsets[11:15] == [offsets[11], 6, ring.run_cap, n_blocks]

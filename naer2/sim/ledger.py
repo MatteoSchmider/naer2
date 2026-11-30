@@ -161,7 +161,7 @@ class Ledger:
         together -- the most of each column over all of them). Not every group finished -- this run stopped
         (its ring too small), or another one before it did: a recovery. Finished: the run's launch is
         complete, and its need goes to the owner (PopulationRuntime.ran). A run that can't be judged (its
-        kernels wrote no status, the arena check found a violation) raises -- once: the runtime's other runs
+        kernels wrote no status) raises -- once: the runtime's other runs
         are dropped with it (abandon), not left for whoever settles the device next (another network's runs:
         the recovery is the device's)."""
         try:
@@ -181,7 +181,6 @@ class Ledger:
             most = int((logged & 0xFFFFFF).max())
             need = None if self.owner.queues else np.bincount((logged >> 24).ravel(), minlength=NEED_BINS)
             lost = int(np.bitwise_or.reduce(rows[..., 2], axis=None))
-            self.owner.raise_on_arena_check(lost)
         except RuntimeError:
             self.abandon()
             raise
