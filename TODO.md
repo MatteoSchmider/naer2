@@ -152,13 +152,14 @@ Open points by priority. Sizes: **S** hours, **M** a day or two, **L** a project
 - **D-3 any number of spikes per neuron and run** (n2.spike() in receive,
   in the per-delivery send, at several send sites) -- revised 2026-11-22:
   inside delivery each spike goes straight into the run's history (one
-  masked atomic per firing lane, at most one per warp and link step:
-  fused.py `_emit_delivered`), not through a per-program buffer -- the
-  history is a flat list in no order, and spikes are rare next to links.
-  The history's cap per population (`Population.history_cap`, default one
-  spike per neuron and run); a run beyond it loses the rest and check()
-  raises. Open: the cost in the walk (three warp reductions per site and
-  link step), measured with Brunel.
+  masked atomic per firing lane: fused.py `_emit_delivered`), not through
+  a per-program buffer -- the history is a flat list in no order, and
+  spikes are rare next to links. The history's cap per population
+  (`Population.history_cap`, default one spike per neuron and run); a run
+  beyond it loses the rest and check() raises. Queues only (every incoming
+  connection one delay, the batch walk): the slotted walk's variant (a row
+  per warp) was never used and is gone (2026-11-30, kernel complexity); the
+  template rejects a receive that spikes on a slotted ring.
 - **D-4 bare n2.spike() emits at the window's start, t_start** -- inside
   delivery at exactly the delivery time (BRUNEL.md).
 - **D-5 `uniform_emission`** (this population's own spikes, every

@@ -14,9 +14,18 @@ from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
 from naer2.trace import mark, trace_begin
-from naer2.transpiler.templates.fused import (_deliver, _emit, _pin_first, _pull, _pull_headers, _rand, _run_done,
-                                              _run_entry, _status_slot, _run_gate, _run_status, _gate_skip, _ev_close)
+from naer2.transpiler.templates.fused import (_deliver, _emit_close, _emit_spikes, _pin_first, _pull, _pull_headers,
+                                              _rand, _run_done, _run_entry, _status_slot, _run_gate, _run_status,
+                                              _gate_skip, _ev_close)
 from naer2.transpiler.templates.fused_template import DO_NOT_SPECIALIZE, FusedKernel
+
+
+@gluon.jit
+def _emit(fires, e, offs, pid, n_groups, history, hist_cap, run_id, round_id, t_end, trace, n_ev, K: gl.constexpr,
+          SPT: gl.constexpr, NUM_WARPS: gl.constexpr, TRACE: gl.constexpr, TRACE_CAP: gl.constexpr):
+    """A run with one n2.spike() site: _emit_spikes, then _emit_close."""
+    _emit_spikes(fires, e, offs, pid, n_groups, history, hist_cap, run_id, K, SPT, NUM_WARPS)
+    return _emit_close(pid, n_groups, history, hist_cap, run_id, round_id, t_end, trace, n_ev, K, TRACE, TRACE_CAP)
 
 
 @gluon.jit

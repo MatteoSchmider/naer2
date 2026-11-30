@@ -15,7 +15,7 @@ test/fused_reference.py, the reference) calls
                               n2.spike() (_emit_delivered, D-3)
   (update, send: the entry's own code, then)
   _emit_spikes(fires, e)      one n2.spike() site's spikes into the history,
-                              then _emit_close() once (_emit: both, one site)
+                              then _emit_close() once
 
  Intake is PULLED: every program takes in its own group's entries
 itself, so no program depends on another within the launch (a push intake
@@ -1990,39 +1990,24 @@ def _emit_ctx(pid, n_groups, history, hist_cap, run_id, K: gl.constexpr):
 def _emit_delivered(fire, t, nodes, ectx):
     """An n2.spike() site inside delivery (D-3: in receive, or a send after every delivery): the lanes in fire
     spike at t, straight into the program's region of the run's history (ectx: _emit_ctx) -- a run's slot is
-    read only after the run. One link a step: at most one lane fires per row of
-    fire (the walk: a row per warp, each its own target lane; a merge: the one lane), so per row one masked
-    atomic, none where nothing fires. nodes: the lanes' neurons; t: the spike time (broadcast to fire)."""
+    read only after the run. The queues' batch walk only (_walk_batch: fire over the program's neurons, any
+    number of lanes; the template rejects it for a slotted ring, whose walk has a row per warp). Each firing lane
+    its place by an atomic -- the region is ordered at the run's end, _sort_region. nodes: the lanes' neurons;
+    t: the spike time (broadcast to fire)."""
+    gl.static_assert(len(fire.shape) == 1, "spikes inside delivery: the queues' batch walk only")
     p_count, h_count, h_min, h_node, h_time, h_overflow, hist_cap = ectx
-    if len(fire.shape) == 1:  # (the program's neurons: any number of lanes -- a segment's targets, _walk_batch)
-        # (each firing lane its place by an atomic -- the region is ordered at the run's end, _sort_region)
-        f = fire.to(gl.int32)
-        n1 = gl.sum(f, axis=0)
-        if n1 > 0:
-            zero1 = gl.zeros_like(f)
-            pos1 = gl.atomic_add(p_count + zero1, 1, mask=fire)
-            gl.atomic_add(h_count, n1)
-            put1 = fire & (pos1 < hist_cap)
-            tt1 = t + gl.zeros_like(f.to(gl.float32))
-            gl.store(h_node + pos1, nodes, mask=put1)
-            gl.store(h_time + pos1, tt1, mask=put1)
-            gl.atomic_min(h_min, gl.min(gl.where(put1, tt1, float("inf")), axis=0))
-            gl.atomic_max(h_overflow + zero1, 1, mask=fire & (pos1 >= hist_cap))
-    else:
-        AX: gl.constexpr = len(fire.shape) - 1
-        tt = t + gl.zeros_like(fire.to(gl.float32))
-        n = gl.sum(fire.to(gl.int32), axis=AX)
-        node = gl.sum(gl.where(fire, nodes, 0), axis=AX)
-        tm = gl.sum(gl.where(fire, tt, 0.0), axis=AX)
-        m = n > 0
-        zero = n * 0  # (n: a row per warp, or a scalar -- zeros_like takes no scalar)
-        pos = gl.atomic_add(p_count + zero, 1, mask=m)  # (GAP, SPIKES.md: the warps' order within the region)
-        gl.atomic_add(h_count + zero, 1, mask=m)
-        put = m & (pos < hist_cap)
-        gl.store(h_node + pos, node, mask=put)
-        gl.store(h_time + pos, tm, mask=put)
-        gl.atomic_min(h_min + zero, tm, mask=put)
-        gl.atomic_max(h_overflow + zero, 1, mask=m & (pos >= hist_cap))
+    f = fire.to(gl.int32)
+    n1 = gl.sum(f, axis=0)
+    if n1 > 0:
+        zero1 = gl.zeros_like(f)
+        pos1 = gl.atomic_add(p_count + zero1, 1, mask=fire)
+        gl.atomic_add(h_count, n1)
+        put1 = fire & (pos1 < hist_cap)
+        tt1 = t + gl.zeros_like(f.to(gl.float32))
+        gl.store(h_node + pos1, nodes, mask=put1)
+        gl.store(h_time + pos1, tt1, mask=put1)
+        gl.atomic_min(h_min, gl.min(gl.where(put1, tt1, float("inf")), axis=0))
+        gl.atomic_max(h_overflow + zero1, 1, mask=fire & (pos1 >= hist_cap))
 
 
 @gluon.jit
@@ -2105,11 +2090,3 @@ def _emit_close(pid, n_groups, history, hist_cap, run_id, round_id, t_end, trace
         n_ev = mark(trace, n_ev, 9, 0, TRACE_CAP)
         trace_end(trace, n_ev)
     return n_ev
-
-
-@gluon.jit
-def _emit(fires, e, offs, pid, n_groups, history, hist_cap, run_id, round_id, t_end, trace, n_ev, K: gl.constexpr,
-          SPT: gl.constexpr, NUM_WARPS: gl.constexpr, TRACE: gl.constexpr, TRACE_CAP: gl.constexpr):
-    """A run with one n2.spike() site: _emit_spikes, then _emit_close."""
-    _emit_spikes(fires, e, offs, pid, n_groups, history, hist_cap, run_id, K, SPT, NUM_WARPS)
-    return _emit_close(pid, n_groups, history, hist_cap, run_id, round_id, t_end, trace, n_ev, K, TRACE, TRACE_CAP)

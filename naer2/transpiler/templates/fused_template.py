@@ -224,6 +224,10 @@ class FusedKernelTemplate:
                     + "\n\n" + self._receive_source("_receive1", u(state_attrs), recv_body, edge_attr, hook)
                     + "\n\n" + self._receive_source("_send1", u(state_attrs), send_body, edge_attr,
                                                      hook if send_body else None))
+        if delivery_sites.sites and not pop._queues():
+            raise ValueError(f"{type(pop.instance).__name__}: n2.spike() inside delivery (in receive, or a send after "
+                             f"every delivery: D-3) needs every incoming connection to have one delay (the queues: "
+                             f"Population._queues) -- this population has per-link delays or no incoming connection")
         # the history: a region per program where the spikes need ordering (any non-bare site: history.py)
         uniform = all(sites.sites) and all(sites.loop_sites) and not delivery_sites.sites
         source = self._module_source(u(attrs), u(state_attrs), u(later), recv_src, final, sites.sites, stage_e,
