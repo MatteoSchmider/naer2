@@ -29,10 +29,6 @@ description = {
     "D": 1.5,  # ms, the delay of every connection
     "neuron": {"tau": 20.0, "theta": 20.0, "V_r": 10.0, "t_ref": 2.0},
     "group_size": 256,
-    # the rings' arenas from the start at this fraction of a group's incoming links: the general pull (precise
-    # spike times) can't stop a run that outgrows them -- its links would be lost -- and the start's transient
-    # (potentials uniform below threshold) is a burst; steady state needs ~rate x (D + a window) ~ 0.1
-    "ring_in_flight": 0.25,
 }
 
 
@@ -43,8 +39,15 @@ def _connect(source, target, C: int, weight: float, delay: float):
     return conn
 
 
-def build(N: int | None = None, K: int | None = None, eta: float | None = None, g: float | None = None,
-          desc: dict = description, seed: int = 0, neuron=Brunel_neuron):
+def build(
+    N: int | None = None,
+    K: int | None = None,
+    eta: float | None = None,
+    g: float | None = None,
+    desc: dict = description,
+    seed: int = 0,
+    neuron=Brunel_neuron,
+):
     """Brunel's model A: (network, {"E", "I", "P": populations}). N: neurons (N_E + N_I); K: a fixed in-degree
     C_E (None: epsilon N_E); eta, g: the regime (default A's AI state: eta 2, g 5). Initial potentials uniform
     in [0, theta); the sources draw their first spikes themselves. neuron: the node class (Brunel_neuron; a
@@ -68,7 +71,6 @@ def build(N: int | None = None, K: int | None = None, eta: float | None = None, 
     E.V = torch.rand(N_E, generator=gen) * nrn["theta"]
     I.V = torch.rand(N_I, generator=gen) * nrn["theta"]
     E.group_size = I.group_size = P.group_size = desc["group_size"]
-    E.ring_in_flight = I.ring_in_flight = desc["ring_in_flight"]
 
     for target in (E, I):
         _connect(E, target, C_E, J, D)
@@ -77,12 +79,21 @@ def build(N: int | None = None, K: int | None = None, eta: float | None = None, 
     return E.network, {"E": E, "I": I, "P": P}
 
 
-def theory(N: int | None = None, K: int | None = None, eta: float | None = None, desc: dict = description) -> dict:
+def theory(
+    N: int | None = None,
+    K: int | None = None,
+    eta: float | None = None,
+    desc: dict = description,
+) -> dict:
     """Reference numbers: C_E, C_I, nu_thr and the external rate per source (Hz)."""
     N = N or desc["N"]
     eta = desc["eta"] if eta is None else eta
     N_E = round(desc["f_E"] * N)
     C_E = K if K is not None else round(desc["epsilon"] * N_E)
     nu_thr = desc["neuron"]["theta"] / (desc["J"] * C_E * desc["neuron"]["tau"])
-    return {"C_E": C_E, "C_I": max(round(desc["gamma"] * C_E), 1), "nu_thr_Hz": 1000 * nu_thr,
-            "rate_ext_Hz": 1000 * eta * nu_thr}
+    return {
+        "C_E": C_E,
+        "C_I": max(round(desc["gamma"] * C_E), 1),
+        "nu_thr_Hz": 1000 * nu_thr,
+        "rate_ext_Hz": 1000 * eta * nu_thr,
+    }

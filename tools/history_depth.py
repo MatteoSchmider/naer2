@@ -38,7 +38,7 @@ def build(depth: int):
     torch.manual_seed(0)
     dst = commanded() * N_DST
     dst.group_size = 256
-    dst.ring_in_flight = 1.0  # (every link: the arena never grows)
+    dst.ring_in_flight = 4.0  # (4x every segment once: the arena never grows)
     srcs = []
     for rate in RATES:
         src = PD14_poisson(rate=rate, t_start=0.0, t_stop=1e9) * N_SRC

@@ -15,7 +15,9 @@ class Fabric:
 
     Fabric owns everything that belongs to one directed connection:
       - edge       : hook ASTs and type annotations (from the @n2.edge decorator)
-      - topology   : CSR layout (source_offsets [N+1], target_indices [M])
+      - topology   : CSR layout (source_offsets [N+1], target_indices [M]) -- the canonical
+                     Topology until simulation() builds the simulation form from it, then
+                     that SimulationTopology (the same interface, its canonical order rebuilt)
       - state      : per-link tensors, e.g. state['weight'] has shape [M]
       - dynamic_attrs / static_attrs : which edge attributes are per-link vs constant
 
@@ -38,7 +40,8 @@ class Fabric:
     The connection's SimulationTopology (built once by simulation(), for
     its consumer) holds the per-link attrs the consumer's kernel reads: from
     then on they live there only, on the device in simulation order, and
-    fabric.<attr> reads / assigns them in canonical order through its perm.
+    fabric.<attr> reads / assigns them in canonical order (rebuilt at each
+    access: SimulationTopology._canonical).
     """
 
     def __init__(self, instance=None):
@@ -134,10 +137,17 @@ class Fabric:
                 values[name] = torch.full((n_links,), float(getattr(self.instance, name)))
             else:
                 raise ValueError(f"per-link attr '{name}' has no value on {self!r}")
+        reorder = {"delay": self.state["delay"]} if isinstance(delay, torch.Tensor) else None
         sim = SimulationTopology(self.topology, n_targets, group_size, device, delay=delay,
-                                 resolution=resolution if isinstance(delay, torch.Tensor) else None, attrs=values)
+                                 resolution=resolution if isinstance(delay, torch.Tensor) else None, attrs=values,
+                                 reorder=reorder)
         for name in values:
             self.state.pop(name, None)  # it lives in the simulation topology from now on
+        if reorder:  # (a per-link delay: its values in the simulation topology's canonical order)
+            self.state["delay"] = reorder["delay"]
+        # the connection's topology from now on: the simulation form, standing in for the canonical one it was
+        # built from (which nothing keeps)
+        object.__setattr__(self, 'topology', sim)
         object.__setattr__(self, 'sim', sim)
         object.__setattr__(self, '_sim_key', key)
         return sim

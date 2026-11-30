@@ -25,9 +25,37 @@ def test_attrs_move_into_the_simulation_topology_and_read_back_canonical():
     sim = conn.fabric.simulation(90, 16, "cpu", attrs=["weight"])
     assert "weight" not in conn.fabric.state  # one home: the simulation topology
     assert list(sim.attrs) == ["weight"]
-    assert torch.equal(conn.fabric.weight, weight)  # canonical order, through perm
-    assert torch.equal(sim.attrs["weight"], weight[sim.perm.long()])  # simulation order inside
+    assert torch.equal(conn.fabric.weight, weight)  # canonical order (one bucket: the topology's)
+    assert sorted(sim.attrs["weight"].tolist()) == sorted(weight.tolist())  # simulation order inside
     assert "weight" in conn.fabric.tensor_attrs
+
+
+def test_the_simulation_form_replaces_the_canonical_topology():
+    """Built, the connection's topology is the simulation form (the canonical one not kept), answering
+    the same: its links, their sources and targets."""
+    conn = _connection()
+    canonical = conn.fabric.topology
+    offsets, targets = canonical.source_offsets.clone(), canonical.target_indices.clone()
+    sim = conn.fabric.simulation(90, 16, "cpu")
+    del canonical
+    assert conn.fabric.topology is sim and conn.shape == (len(targets),)
+    assert torch.equal(conn.fabric.topology.source_offsets, offsets)
+    assert torch.equal(conn.fabric.topology.target_indices, targets)
+
+
+def test_the_connection_keeps_no_pattern():
+    """The pattern is the topology build's input only: nothing keeps it once the connection exists (a
+    pattern holding a whole draw: freed with it)."""
+    import gc
+    import weakref
+    torch.manual_seed(0)
+    src, dst = PD14_neuron(K_cortical=2000) * 20, PD14_neuron(K_cortical=2000) * 30
+    pattern = PD14_connection(0.2)
+    ref = weakref.ref(pattern)
+    conn = src >> pattern >> dst
+    del pattern
+    gc.collect()
+    assert ref() is None and len(conn.fabric.topology) > 0
 
 
 def test_assigning_writes_through_and_checks_the_shape():

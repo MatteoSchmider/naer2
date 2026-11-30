@@ -73,7 +73,8 @@ class Population:
         # connections.
         # The ring (naer2/ring.py): every group's runs in one arena of
         # ring_block-record blocks, starting at ring_in_flight of the group's
-        # incoming links (the largest group's) + a block per slot and one
+        # incoming segments (the largest group's: the records it holds if
+        # every source fired once) + a block per slot and one
         # more -- by default the latter alone: the runtime sizes the arenas
         # from what the runs need (naer2/sim/sizing.py; a delivered slot
         # keeping Ring.keep blocks for its next run -- PD14's quiet activity
@@ -419,8 +420,9 @@ class Population:
     def _ring_arena(self, topologies, n_slots: int) -> tuple[int, int]:
         """(block, blocks per group) of the ring's arenas (see __init__)."""
         n_groups = -(-len(self.shape) // self.group_size)
-        links = sum((t.links_per_group() for t in topologies), torch.zeros(n_groups, dtype=torch.int64))
-        records = math.ceil(self.ring_in_flight * int(links.max())) if len(links) else 0
+        # (a record: one spike's segment -- Brunel's ~25 links; counted in links, its arena started ~25x over)
+        segs = sum((t.segments_per_group() for t in topologies), torch.zeros(n_groups, dtype=torch.int64))
+        records = math.ceil(self.ring_in_flight * int(segs.max())) if len(segs) else 0
         # + per slot a partly used block (its kept ones, Ring.keep, start at 0: the sizer settles them)
         return self.ring_block, -(-records // self.ring_block) + n_slots + 1
 

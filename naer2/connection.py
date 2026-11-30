@@ -72,14 +72,15 @@ class ConnectionBuilder:
     # ------------------------------------------------------------------ builder API
 
     def target(self, target: Population) -> "Connection":
+        # the pattern is the build's input only: handed over here, the connection keeps the topology it makes
+        # (whatever the pattern holds -- a whole draw -- goes with it once the build returns)
+        pattern, self._pattern = self._pattern, None
         if not isinstance(target, Population):
             if target.__class__ in node_types:
-                if self._pattern is None:
+                if pattern is None:
                     self._target = Population(target, 1)
                 else:
-                    topology, inferred_region = Topology.build(
-                        self._pattern, self._source.shape
-                    )
+                    topology, inferred_region = Topology.build(pattern, self._source.shape)
                     self._ensure_fabric().topology = topology
                     self._target = Population(target, inferred_region)
             else:
@@ -88,10 +89,8 @@ class ConnectionBuilder:
                 )
         else:
             self._target = target
-            if self._pattern is not None:
-                self._ensure_fabric().topology = Topology.build(
-                    self._pattern, self._source.shape, target.shape
-                )
+            if pattern is not None:
+                self._ensure_fabric().topology = Topology.build(pattern, self._source.shape, target.shape)
         if (
             self._target_port is not None
             and self._target_port not in self._target.ports

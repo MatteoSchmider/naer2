@@ -87,9 +87,19 @@ Open points by priority. Sizes: **S** hours, **M** a day or two, **L** a project
   (a chunk past QCH, a burst at one time) keeps a flat list's append order where its fast path ranks by
   (e, node) (`test_a_burst_past_a_chunk_arrives_in_order[uniform]` checks sums only). fp32 time merges distinct
   events on long runs (~1 us at 10 s).
-- **[L] Construction and compile time**, against the baseline (PLAN.md, phase 1): the host keeps ~20 B a link
-  through the simulation (the canonical topologies, once on the device); PD14's first captured window ~10 s (the
-  fused compile); Brunel's start arenas (~4 B a link at the device's peak); Brunel's construction ~N^2 on the host.
+- **[L] Construction and compile time**, against the baseline (PLAN.md, phase 1). The host keeps ~3.5 B a link
+  past the first step (0.4 once malloc_trim'd: the rest is the allocator's), the canonical topologies (int32, 4 B
+  a link) until it -- each build phase keeps its result only (2026-11-30: the pattern goes with the topology
+  build, the canonical topology with the simulation one, no perm: canonical order rebuilt at access). Left: the
+  topology build -- a pattern called per source from Python (Brunel 100k: 36 s), a pattern drawing a whole
+  connection at once (Brunel's fixed in-degree: its sort, ~20 B per link of its largest connection at the
+  host's peak). PD14's first captured window ~10 s (the fused compile); Brunel's start arenas (~4 B a link at
+  the device's peak). Design direction -- one pattern interface, batched: `pattern(rows, source_region,
+  target_region, rng) -> (counts, flat indices)` for a batch of rows (per source; `rows = "target"` where a
+  pattern is per target, e.g. a fixed in-degree: the builder turns it around, a count and a scatter), the batch
+  size and device the builder's (bounded memory, built on the GPU the same way), `rng` counter-based by row (a
+  row's links whatever the batching or device); today's per-position patterns looped over as the fallback. The
+  canonical topology could stay chunked by source ranges (the simulation build is already).
 - **[L] Autotuning per device**: the group size (`SimulationTopology.locality`; default 32, PD14 measured at 256
   only), the warps per program (4 everywhere for now, `runtime._warp_cap` -- the RX 6600 was faster at 8 when
   stepped), the walk split by target warp (slower on the 780M, limitations.md) -- measured at startup.

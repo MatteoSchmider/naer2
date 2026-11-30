@@ -80,6 +80,42 @@ def _result_coords(result) -> torch.Tensor:
     return torch.zeros((0, 1), dtype=torch.int64)
 
 
+class _Rows:
+    """A pattern's rows (targets, int32) as Topology.build gets them, one per source: copied into blocks that
+    grow from 64 Ki entries to BLOCK (64 MiB), not kept a tensor each -- a block is one allocation, the large
+    ones mmap'd by the allocator and returned to the system when freed (a tensor per row: tens of KiB each,
+    from its heap -- kept by the process after the concatenation freed them: Brunel 100k ~5 GB a 640 M-link
+    connection, 2026-11-30); concatenated once, at the end."""
+
+    BLOCK = 1 << 24
+
+    def __init__(self):
+        self.blocks: list[torch.Tensor] = []
+        self.fill = 0
+        self.off = [0]
+
+    def append(self, row: torch.Tensor) -> None:
+        done, k = 0, len(row)
+        while done < k:
+            if not self.blocks or self.fill == len(self.blocks[-1]):
+                size = min(self.BLOCK, 2 * len(self.blocks[-1]) if self.blocks else 1 << 16)
+                self.blocks.append(torch.empty(size, dtype=torch.int32))
+                self.fill = 0
+            take = min(k - done, len(self.blocks[-1]) - self.fill)
+            self.blocks[-1][self.fill:self.fill + take] = row[done:done + take]
+            self.fill += take
+            done += take
+        self.off.append(self.off[-1] + k)
+
+    def topology(self) -> "Topology":
+        """The rows as a Topology (Topology._of_rows); the blocks given up."""
+        if self.blocks:
+            self.blocks[-1] = self.blocks[-1][:self.fill]
+        targets = torch.cat(self.blocks) if self.blocks else torch.zeros(0, dtype=torch.int32)
+        self.blocks = []
+        return Topology._of_rows(targets, self.off)
+
+
 def _infer_region(coord_rows: list[torch.Tensor]) -> Region:
     """
     Derive the smallest IndexBox covering all coordinates in coord_rows.
@@ -105,12 +141,18 @@ class Topology:
     a pre-built dict lookup (Points targets).
 
     source_offsets  [N_src + 1] int64 — CSR row pointers
-    target_indices  [n_links]   int64 — flat target node indices
+    target_indices  [n_links]   int32 — flat target node indices, each row sorted
+                                (build() sorts a pattern's rows that aren't: stable)
 
     Multapses -- the same target more than once in a row -- are kept as separate
     links: each its own per-link values (weight, delay), delivered one by one, in
     link order (an edge forward would run once per link; two of them in one
-    delivery stream block: D-8, TODO.md). Nothing merges or rejects them.
+    delivery stream block: D-8, TODO.md). Nothing merges or rejects them; a row's
+    multapses keep the pattern's order.
+
+    The canonical form, until the connection's consumer builds its simulation form
+    from it (Fabric.simulation): from then on the SimulationTopology stands in for
+    it, its canonical order (source, target, delay bucket) rebuilt when asked.
 
     TODO: parallelize build (multiprocessing → GPU); support Points source regions
     """
@@ -153,17 +195,10 @@ class Topology:
 
         if target_region is not None:
             to_index = _make_index_fn(target_region)
-            rows: list[torch.Tensor] = []
-            off = [0]
+            rows = _Rows()
             for pos in source_region:
-                row = to_index(_result_coords(call(pos)))
-                rows.append(row)
-                off.append(off[-1] + len(row))
-            target_indices = (
-                torch.cat(rows) if off[-1] > 0
-                else torch.zeros(0, dtype=torch.int64)
-            )
-            return Topology(torch.tensor(off, dtype=torch.int64), target_indices)
+                rows.append(to_index(_result_coords(call(pos))))
+            return rows.topology()
 
         # Infer path: collect coords in one pass, derive target, convert.
         coord_rows: list[torch.Tensor] = []
@@ -172,15 +207,40 @@ class Topology:
 
         inferred = _infer_region(coord_rows)
         to_index = _make_index_fn(inferred)
-        rows = [to_index(r) for r in coord_rows]
-        off = [0]
-        for row in rows:
-            off.append(off[-1] + len(row))
-        target_indices = (
-            torch.cat(rows) if off[-1] > 0
-            else torch.zeros(0, dtype=torch.int64)
-        )
-        return Topology(torch.tensor(off, dtype=torch.int64), target_indices), inferred
+        rows = _Rows()
+        for r in coord_rows:
+            rows.append(to_index(r))
+        del coord_rows
+        return rows.topology(), inferred
+
+    SORT_LINKS = 1 << 24  # links per chunk where rows are sorted (_of_rows)
+
+    @staticmethod
+    def _of_rows(targets: torch.Tensor, off: list) -> "Topology":
+        """The CSR topology of a pattern's rows (int32 targets, the rows' offsets off), every row sorted by
+        target (stable: a row's multapses in the pattern's order) -- a chunk of rows at a time, only where one
+        isn't."""
+        offsets = torch.tensor(off, dtype=torch.int64)
+        if len(targets) > 1:
+            down = targets[1:] < targets[:-1]
+            starts = offsets[1:-1]
+            down[starts[(starts > 0) & (starts < len(targets))] - 1] = False  # (a row's start may go down)
+            bad = down.nonzero().flatten()
+            del down
+            if len(bad):
+                n_src, s = len(offsets) - 1, 0
+                bad_src = torch.searchsorted(offsets, bad + 1, right=True) - 1
+                while s < n_src:  # the chunks of rows holding an unsorted one
+                    s1 = int(torch.searchsorted(offsets, offsets[s] + Topology.SORT_LINKS, right=True)) - 1
+                    s1 = min(max(s1, s + 1), n_src)
+                    if bool(((bad_src >= s) & (bad_src < s1)).any()):
+                        l0, l1 = int(offsets[s]), int(offsets[s1])
+                        src = torch.repeat_interleave(torch.arange(s1 - s), offsets[s:s1 + 1].diff())
+                        seg = targets[l0:l1]
+                        order = torch.argsort(src * (int(seg.max()) + 1) + seg, stable=True)
+                        targets[l0:l1] = seg[order]
+                    s = s1
+        return Topology(offsets, targets)
 
 
 class DelayBuckets:
@@ -323,9 +383,16 @@ class SimulationTopology:
                                     group size up to 256 (target_bits 8), else uint16, two per word
       attrs       [n_attrs, n_links] per-link attributes in simulation order (float32)
     Everything is linear in sources, segments and links -- nothing dense over
-    (source, group, bucket). `perm` (simulation position -> canonical link) is
-    kept separately, on the host: only reading and writing attributes in
-    canonical order needs it.
+    (source, group, bucket).
+
+    Built, it stands in for the canonical topology it was made from (which its
+    connection no longer keeps): its canonical order is (source, target, delay
+    bucket), a target's links in one bucket in the build's order -- the build's
+    order itself unless a multapse's links lie in different buckets. Nothing maps
+    the two orders: per-link attributes read and written in canonical order, and
+    source_offsets / target_indices, rebuild it from the directory a chunk of
+    sources at a time (_canonical: a sort where there are several buckets) --
+    a cost at access, not memory.
 
     topology      the canonical Topology (CSR, rows sorted by target)
     n_targets     target population size
@@ -334,6 +401,9 @@ class SimulationTopology:
                   tensor in canonical order, quantized with exactly one of
                   resolution / num_buckets (see delay_buckets)
     attrs         per-link tensors in canonical order (e.g. weight)
+    reorder       per-link host tensors in canonical order (a per-link delay: the
+                  connection keeps it) -- replaced by the same values in the built
+                  topology's canonical order, where that differs
     """
 
     def __init__(
@@ -346,6 +416,7 @@ class SimulationTopology:
         resolution: float | None = None,
         num_buckets: int | None = None,
         attrs: dict[str, torch.Tensor] | None = None,
+        reorder: dict[str, torch.Tensor] | None = None,
     ):
         attrs = attrs or {}
         device = torch.device(device)
@@ -364,7 +435,6 @@ class SimulationTopology:
         # the build's link-sized temporaries (~90 bytes per link) stay bounded by the chunk, not the connection.
         offsets = topology.source_offsets.cpu()
         self._chunks = self._source_chunks(offsets)
-        self._link_chunks = [(int(offsets[s0]), int(offsets[s1])) for s0, s1 in self._chunks]
         if isinstance(delay, torch.Tensor):
             delay = delay.reshape(-1)
             grid = _DelayGrid(delay, resolution, num_buckets)
@@ -382,12 +452,12 @@ class SimulationTopology:
             used = counts > 0
             remap = torch.cumsum(used, 0) - 1  # grid bucket -> bucket id, empty buckets dropped
             mean = (sums[used] / counts[used]).to(torch.float32)
-            self.d_min, self.resolution = grid.d_min, grid.reported_resolution(len(mean))
+            self.d_min, self.d_max, self.resolution = grid.d_min, grid.d_max, grid.reported_resolution(len(mean))
             bucket_of = lambda l0, l1: remap[grid.raw(delay[l0:l1].to(device))]
         else:
             d = float(delay) if delay is not None else 0.0
             mean = torch.tensor([d], device=device, dtype=torch.float32)
-            self.d_min, self.resolution = d, 0.0
+            self.d_min, self.d_max, self.resolution = d, d, 0.0
             bucket_of = lambda l0, l1: torch.zeros(l1 - l0, device=device, dtype=torch.int64)
         self.n_buckets = len(mean)
         if self.n_buckets > 65536:
@@ -459,12 +529,25 @@ class SimulationTopology:
             self.seg_off.copy_(seg_off)
         del seg_offsets, seg_off
         self.bucket_mean.copy_(mean)
-        self.perm = torch.cat(perms) if perms else torch.zeros(0, dtype=torch.int32)  # host side
-        del seg_buckets, link_targets, perms
+        del seg_buckets, link_targets
+        # the build's order (perms: simulation position -> the topology's link, per chunk) places what comes in
+        # in the topology's order; nothing keeps it -- canonical access later rebuilds its own (_canonical)
         self.attrs = {}
         for i, (name, values) in enumerate(attrs.items()):
             self.attrs[name] = attr_block[i]
-            self.write(name, values)
+            values = torch.as_tensor(values)
+            for (s0, s1), perm in zip(self._chunks, perms):
+                l0, l1 = int(offsets[s0]), int(offsets[s1])
+                idx = (perm - l0).long().to(values.device)
+                attr_block[i, l0:l1] = values[l0:l1][idx].to(device=device, dtype=torch.float32)
+        if reorder and self.n_buckets > 1:  # (one bucket: the canonical order is the topology's)
+            for name, values in reorder.items():
+                out = torch.empty_like(values)
+                for (s0, s1), perm in zip(self._chunks, perms):
+                    l0, l1, order = self._canonical(s0, s1)[:3]
+                    idx = (perm - l0).long()
+                    out[l0:l1] = values[l0:l1][idx if order is None else idx[order.cpu()]]
+                reorder[name] = out
 
     def directory(self) -> tuple[torch.Tensor, int, int]:
         """Per source, which groups it reaches and where their segments
@@ -519,6 +602,7 @@ class SimulationTopology:
             seg_off = seg_off.to(torch.int16)  # (a uint16's bits: read & 0xFFFF)
         del first, pair_of, seg_start
         links_per_group = torch.bincount(pair_group, weights=pair_links.double(), minlength=self.n_groups).long().cpu()
+        self._segments_per_group = torch.bincount(seg_group, minlength=self.n_groups).cpu()
         W = -(-self.n_groups // 32)
         bits = torch.zeros(self.n_sources * W, device=dev, dtype=torch.int64)
         word = pair_source * W + pair_group // 32
@@ -543,6 +627,11 @@ class SimulationTopology:
         """[n_groups] int64 (host): the links into every target group (counted at the build)."""
         return self._links_per_group
 
+    def segments_per_group(self) -> torch.Tensor:
+        """[n_groups] int64 (host): the segments into every target group -- the records a ring holds for them
+        if every source fired once (a record: one spike's segment)."""
+        return self._segments_per_group
+
     def link_addresses(self) -> tuple[int, int]:
         """Device addresses of link_target and the attribute block (attribute
         i of link l at attrs + 4 * (i * n_links + l)), for kernels that keep
@@ -566,20 +655,89 @@ class SimulationTopology:
         return chunks
 
     def write(self, name: str, canonical: torch.Tensor) -> None:
-        """Set a per-link attribute from canonical link order (a chunk at a time)."""
+        """Set a per-link attribute from canonical link order (a chunk of sources at a time: _canonical)."""
         view = self.attrs[name]
         canonical = torch.as_tensor(canonical)
-        for l0, l1 in self._link_chunks:  # the same link range in both orders
-            idx = (self.perm[l0:l1] - l0).long().to(canonical.device)
-            view[l0:l1] = canonical[l0:l1][idx].to(device=view.device, dtype=torch.float32)
+        for s0, s1 in self._chunks:  # (the same link range in both orders: both source-major)
+            l0, l1, order = self._canonical(s0, s1)[:3]
+            values = canonical[l0:l1].to(device=view.device, dtype=torch.float32)
+            if order is None:
+                view[l0:l1] = values
+            else:
+                view[l0:l1][order] = values
 
     def read(self, name: str) -> torch.Tensor:
-        """A per-link attribute in canonical link order (a device gather, a chunk at a time)."""
+        """A per-link attribute in canonical link order (a device gather, a chunk of sources at a time)."""
         view = self.attrs[name]
         out = torch.empty_like(view)
-        for l0, l1 in self._link_chunks:
-            out[l0:l1][(self.perm[l0:l1] - l0).long().to(view.device)] = view[l0:l1]
+        for s0, s1 in self._chunks:
+            l0, l1, order = self._canonical(s0, s1)[:3]
+            out[l0:l1] = view[l0:l1] if order is None else view[l0:l1][order]
         return out
+
+    # ---- the canonical topology it stands in for (rebuilt when asked)
+
+    def __len__(self) -> int:
+        return self.n_links
+
+    @property
+    def shape(self) -> tuple[int, ...]:
+        return (self.n_links,)
+
+    @property
+    def source_offsets(self) -> torch.Tensor:
+        """[n_sources + 1] int64 (host): CSR row pointers -- every source's first link (its first pair's)."""
+        buf, n_pairs, _ = self._directory
+        entries = buf[:2 * (n_pairs + 1)].view(torch.int64)
+        dir_offs = buf[2 * (n_pairs + 1):2 * (n_pairs + 1) + self.n_sources + 1].long()
+        return (entries[dir_offs] >> 32).cpu()
+
+    @property
+    def target_indices(self) -> torch.Tensor:
+        """[n_links] int32 (host): every link's target, in canonical order (rebuilt: _canonical)."""
+        out = torch.empty(self.n_links, dtype=torch.int32)
+        for s0, s1 in self._chunks:
+            l0, l1, order, target = self._canonical(s0, s1)
+            out[l0:l1] = (target if order is None else target[order]).to(torch.int32).cpu()
+        return out
+
+    def _canonical(self, s0: int, s1: int):
+        """Sources s0..s1's links (l0, l1: the same range in both orders), their canonical order -- `order`:
+        canonical position i holds simulation link l0 + order[i]; None: the simulation's own (one bucket) --
+        and every link's target in simulation order. From the directory: each pair's source, its group (the
+        sources' bitmap words, decoded), its links; each segment's bucket where there are several."""
+        buf, n_pairs, W = self._directory
+        dev = buf.device
+        entries = buf[:2 * (n_pairs + 1)].view(torch.int64)
+        o = 2 * (n_pairs + 1)
+        dir_offs = buf[o:o + self.n_sources + 1]
+        words = buf[o + self.n_sources + 1:].view(self.n_sources, W, 2)
+        p0, p1 = int(dir_offs[s0]), int(dir_offs[s1])
+        e = entries[p0:p1 + 1]
+        pair_seg, pair_link = e & 0xFFFFFFFF, e >> 32
+        l0, l1 = int(pair_link[0]), int(pair_link[-1])
+        # the pairs' groups: every set bit of the sources' words, in (source, word, bit) order -- the pairs'
+        # (a range of sources at a time: its bits expanded, ~64 M at most)
+        srcs, groups, step = [], [], max(1, (1 << 26) // (W * 32))
+        for a in range(s0, s1, step):
+            bits = words[a:min(a + step, s1), :, 0].to(torch.int64) & 0xFFFFFFFF
+            hit = ((bits.unsqueeze(-1) >> torch.arange(32, device=dev)) & 1).bool()
+            s, w, b = hit.nonzero(as_tuple=True)
+            srcs.append(s + (a - s0))
+            groups.append(w * 32 + b)
+        pair_src, pair_group = torch.cat(srcs), torch.cat(groups)
+        del srcs, groups
+        link_pair = torch.repeat_interleave(torch.arange(p1 - p0, device=dev), pair_link.diff())
+        target = pair_group[link_pair] * self.group_size + (self.link_target[l0:l1].long() & 0xFFFF)
+        if self.n_buckets == 1:  # (the simulation order: (source, group), targets in order -- canonical)
+            return l0, l1, None, target
+        seg_pair = torch.repeat_interleave(torch.arange(p1 - p0, device=dev), pair_seg.diff())
+        g0, g1 = int(pair_seg[0]), int(pair_seg[-1])
+        seg_start = pair_link[seg_pair] + (self.seg_off[g0:g1].long() & 0xFFFF)
+        seg = torch.searchsorted(seg_start, torch.arange(l0, l1, device=dev), right=True) - 1
+        bucket = (self.seg_bucket[g0:g1].long() & 0xFFFF)[seg]
+        key = (pair_src[link_pair] * (self.n_groups * self.group_size) + target) * self.n_buckets + bucket
+        return l0, l1, torch.argsort(key, stable=True), target
 
     def segments(self) -> list[tuple[int, int, int, int, int]]:
         """(source, group, bucket, link start, link end) of every segment,

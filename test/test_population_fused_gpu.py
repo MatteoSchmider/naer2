@@ -149,7 +149,7 @@ def test_a_burst_over_several_slots_shares_its_group_s_log():
     one cell could have (it reports the group's total: the sizer sizes the log per group)."""
     src, dst, conn = _pair()
     conn.delay = 0.2 + 0.1 * torch.randint(0, 4, conn.shape, generator=torch.Generator().manual_seed(8)).float()
-    dst.ring_block, dst.ring_in_flight = 4, 1.0
+    dst.ring_block, dst.ring_in_flight = 4, 4.0  # (4x every segment once: a large arena)
     burst = torch.rand(300, generator=torch.Generator().manual_seed(9)) < 0.3
     logged = 0
     for r in range(8):
@@ -254,7 +254,7 @@ def test_a_ring_arena_shrinks_back_and_keeps_what_it_holds():
     delivered after it arrives exactly."""
     src, dst, conn = _pair()
     conn.delay = 2.0
-    dst.ring_block, dst.ring_in_flight = 4, 1.0
+    dst.ring_block, dst.ring_in_flight = 4, 4.0  # (4x every segment once: a large arena)
     burst = torch.rand(300, generator=torch.Generator().manual_seed(3)) < 0.05
     for r in range(30):
         t = round(1.0 + 0.1 * r, 6)
@@ -286,7 +286,7 @@ def test_a_shrink_below_the_blocks_in_use_loses_links_and_runs_on(queues):
     src, dst, conn = _pair()
     conn.delay = 0.3 if queues else \
         0.3 + 0.1 * (torch.rand(conn.shape, generator=torch.Generator().manual_seed(7)) < 0.5).float()
-    dst.ring_block, dst.ring_in_flight = 4, 1.0
+    dst.ring_block, dst.ring_in_flight = 4, 4.0  # (4x every segment once: a large arena)
     burst = torch.rand(300, generator=torch.Generator().manual_seed(5)) < 0.3
     later = torch.rand(300, generator=torch.Generator().manual_seed(6)) < 0.05
     for r in range(12):

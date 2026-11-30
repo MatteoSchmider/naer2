@@ -3,7 +3,8 @@ naer2.topology.SimulationTopology: canonical topology -> simulation layout
 (source, group, bucket segments). Pure torch on the CPU: every segment must
 be exactly one non-empty (source, group, bucket) piece of the canonical
 links, in that order, with target order kept inside; attributes must round
-trip through the simulation order.
+trip through the simulation order. Built, it stands in for the canonical
+topology: its canonical order (source, target, bucket) rebuilt when asked.
 """
 
 import torch
@@ -21,6 +22,20 @@ def _random_topology(n_src, n_tgt, k, seed=0):
     return Topology(offsets, torch.cat(rows) if rows else torch.zeros(0, dtype=torch.int64))
 
 
+def _sim_order(topo, group_size, bucket):
+    """The simulation order (what SimulationTopology builds): position -> the topology's link, a stable sort
+    by (source, group, bucket)."""
+    src = torch.repeat_interleave(torch.arange(len(topo.source_offsets) - 1), topo.source_offsets.diff())
+    n_groups = int(topo.target_indices.max()) // group_size + 1 if len(topo) else 1
+    key = (src * n_groups + topo.target_indices.long() // group_size) * (int(bucket.max()) + 1 if len(bucket) else 1)
+    return torch.argsort(key + bucket, stable=True)
+
+
+def _grid_buckets(delay, resolution):
+    bucket = torch.floor((delay.double() - delay.double().min()) / resolution + 1e-9).long()
+    return torch.unique(bucket, return_inverse=True)[1]
+
+
 def _expected_segments(topo, n_groups_size, bucket):
     """Canonical links grouped into (source, group, bucket) pieces."""
     src = torch.repeat_interleave(torch.arange(len(topo.source_offsets) - 1), topo.source_offsets.diff())
@@ -35,14 +50,13 @@ def test_segments_are_exactly_the_non_empty_source_group_bucket_pieces(group_siz
     topo = _random_topology(30, 100, 20)
     delay = torch.rand(len(topo), generator=torch.Generator().manual_seed(1)) * 1.0 + 0.1
     t = SimulationTopology(topo, 100, group_size, "cpu", delay=delay, resolution=0.2)
-    bucket = torch.floor((delay.double() - delay.double().min()) / 0.2 + 1e-9).long()
-    _, bucket = torch.unique(bucket, return_inverse=True)
+    bucket = _grid_buckets(delay, 0.2)
     want = _expected_segments(topo, group_size, bucket)
 
     segs = t.segments()
     assert len(segs) == t.n_segments == len(want)
     assert [s[:3] for s in segs] == sorted(want)  # ordered by (source, group, bucket)
-    perm = t.perm.tolist()
+    perm = _sim_order(topo, group_size, bucket).tolist()
     for s, g, b, lo, hi in segs:
         assert perm[lo:hi] == want[(s, g, b)]  # exactly its links, target order kept
         assert t.link_target[lo:hi].tolist() == [topo.target_indices[i].item() % group_size for i in perm[lo:hi]]
@@ -85,7 +99,7 @@ def test_a_segment_s_link_offset_in_its_pair_fits_the_longest_pair(group_size, b
     assert (t.seg_off is None) == (bits == 0) and (bits == 0 or t.seg_off.element_size() * 8 == bits)
     segs = t.segments()
     assert len(segs) == 2 * (n // group_size) * buckets
-    perm = t.perm.tolist()
+    perm = _sim_order(topo, group_size, (torch.arange(2 * n) % buckets)).tolist()
     for s, g, b, lo, hi in segs:  # exactly the source's links into the group with that delay
         assert sorted(perm[lo:hi]) == [s * n + i for i in range(g * group_size, (g + 1) * group_size)
                                        if i % buckets == b]
@@ -100,7 +114,8 @@ def test_no_or_homogeneous_delay_is_one_segment_per_source_and_group(delay):
     assert t.d_min == (delay or 0.0)
     want = _expected_segments(topo, 16, torch.zeros(len(topo), dtype=torch.long))
     assert [s[:3] for s in t.segments()] == sorted(want)
-    assert t.perm.tolist() == list(range(len(topo)))  # already in (source, group) order
+    assert [lo for *_, lo, _hi in t.segments()] == sorted(lo for *_, lo, _hi in t.segments())  # (source, group)
+    assert torch.equal(t.link_target.long() & 0xFFFF, topo.target_indices.long() % 16)  # the topology's order
 
 
 def test_attributes_round_trip_through_simulation_order():
@@ -109,7 +124,9 @@ def test_attributes_round_trip_through_simulation_order():
     weight = torch.randn(len(topo))
     t = SimulationTopology(topo, 80, 8, "cpu", delay=delay, num_buckets=4, attrs={"weight": weight})
     assert torch.equal(t.read("weight"), weight)
-    assert torch.equal(t.attrs["weight"], weight[t.perm.long()])  # simulation order
+    order = _sim_order(topo, 8, torch.tensor([b for *_, b, lo, hi in t.segments() for _ in range(hi - lo)]))
+    assert sorted(t.attrs["weight"].tolist()) == sorted(weight.tolist())
+    assert not torch.equal(t.attrs["weight"], weight) or torch.equal(order, torch.arange(len(order)))
     t.write("weight", weight * 2)
     assert torch.equal(t.read("weight"), weight * 2)
 
@@ -175,9 +192,58 @@ def test_a_build_in_chunks_is_the_one_piece_build(monkeypatch, chunk, quantile):
     monkeypatch.setattr(SimulationTopology, "CHUNK_LINKS", chunk)
     parts = SimulationTopology(topo, 90, 16, "cpu", delay=delay, attrs={"weight": weight}, **q)
     assert len(parts._chunks) > 1
-    assert torch.equal(parts.buf, whole.buf) and torch.equal(parts.perm, whole.perm)
+    assert torch.equal(parts.buf, whole.buf)
     assert (parts.n_segments, parts.n_buckets, parts.d_min, parts.resolution) == \
         (whole.n_segments, whole.n_buckets, whole.d_min, whole.resolution)
     assert torch.equal(parts.read("weight"), weight)
     parts.write("weight", weight * 2)
     assert torch.equal(parts.read("weight"), weight * 2)
+
+
+@pytest.mark.parametrize("delay", [None, "grid"])
+def test_built_it_stands_in_for_the_canonical_topology(delay):
+    """source_offsets, target_indices and the link count from the simulation form alone (the canonical
+    topology not kept): the topology's own, without multapses across buckets."""
+    topo = _random_topology(30, 100, 20, seed=5)
+    d = torch.rand(len(topo), generator=torch.Generator().manual_seed(6)) + 0.1 if delay else None
+    t = SimulationTopology(topo, 100, 16, "cpu", delay=d, resolution=0.2 if delay else None)
+    assert len(t) == len(topo) and t.shape == topo.shape
+    assert torch.equal(t.source_offsets, topo.source_offsets)
+    assert torch.equal(t.target_indices, topo.target_indices.to(torch.int32))
+
+
+def test_a_multapse_across_buckets_reads_back_in_target_bucket_order_its_links_whole():
+    """Canonical order once built: (source, target, bucket) -- a multapse whose links have different delays
+    comes back in bucket order, each link's target, delay and weight together (the delay handed back
+    reordered: `reorder`)."""
+    targets = torch.tensor([3, 3, 1, 7, 3, 1, 5, 5])  # (source 0: 3 3 | source 1: 1 7 3 1 5 5 -- unsorted)
+    topo = Topology._of_rows(targets.int(), [0, 2, 8])
+    assert topo.target_indices.tolist() == [3, 3, 1, 1, 3, 5, 5, 7]
+    delay = torch.tensor([0.5, 0.2, 0.4, 0.1, 0.3, 0.2, 0.2, 0.6])
+    weight = torch.arange(8).float()
+    reorder = {"delay": delay.clone()}
+    t = SimulationTopology(topo, 8, 4, "cpu", delay=delay, resolution=0.1, attrs={"weight": weight},
+                           reorder=reorder)
+    links = sorted(zip(topo.target_indices.tolist(), delay.tolist(), weight.tolist()))
+    got = list(zip(t.target_indices.tolist(), reorder["delay"].tolist(), t.read("weight").tolist()))
+    assert sorted(got) == links  # every link whole
+    assert [(x[0], round(x[1], 6)) for x in got] == [(3, 0.2), (3, 0.5), (1, 0.1), (1, 0.4), (3, 0.3), (5, 0.2),
+                                                     (5, 0.2), (7, 0.6)]  # (source, target, bucket)
+    assert torch.equal(t.source_offsets, topo.source_offsets)
+
+
+@pytest.mark.parametrize("block", [5, 1 << 24])
+def test_a_pattern_s_rows_build_the_same_topology_in_any_blocks(monkeypatch, block):
+    """Topology.build copies each source's row into blocks (naer2/topology.py: _Rows) -- rows across block
+    boundaries, empty rows, unsorted rows (sorted, a multapse's links in the pattern's order) all as one
+    concatenation of the rows gives."""
+    import naer2.topology as T
+    from naer2.types import Points
+    monkeypatch.setattr(T._Rows, "BLOCK", block)
+    g = torch.Generator().manual_seed(9)
+    want = [torch.randint(0, 50, (int(torch.randint(0, 12, (1,), generator=g)),), generator=g) for _ in range(40)]
+    pattern = lambda pos, src, tgt: Points(want[int(pos[0])].unsqueeze(1))
+    topo = Topology.build(pattern, T.Region(40), T.Region(50))
+    assert topo.source_offsets.tolist() == [0] + torch.tensor([len(r) for r in want]).cumsum(0).tolist()
+    assert topo.target_indices.dtype == torch.int32
+    assert topo.target_indices.tolist() == torch.cat([r.sort(stable=True).values for r in want]).tolist()
