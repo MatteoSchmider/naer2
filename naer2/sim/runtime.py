@@ -107,6 +107,9 @@ class PopulationRuntime:
                                        regions=not kernel.uniform_emission)
         self.run_id = 0
         self.stream_block, self.unroll = WALK["stream"], WALK["unroll"]
+        # delivery's owner lists (fused.py _walk_batch, SPIKES.md: one delivery): the neurons sharing one list, a
+        # power of 2 up to a warp's; None: the layout's default (_owner_width)
+        self.owner_width: int | None = None
         self.waves_per_eu = 0
         self.max_warps: int | None = None  # a program's warps at most (None: the device's cap, _warp_cap)
         self.maxnreg: int | None = None  # NVIDIA: registers per thread at most (None: the compiler's choice)
@@ -246,7 +249,7 @@ class PopulationRuntime:
     def _variant(self, num_warps) -> tuple:
         """What selects the compiled variant, besides the plan, ring and history (fixed between connect()s)."""
         return (num_warps, self.waves_per_eu, self.maxnreg, self.stream_block,
-                self.unroll, self.log_cap > 0)
+                self.unroll, self.log_cap > 0, self.owner_width)
 
     def constexpr_values(self, num_warps) -> tuple:
         """constexprs() as values, in the kernel's order -- kept with the compiled launchers (cleared with them:
@@ -271,8 +274,18 @@ class PopulationRuntime:
             BLOCK=self.ring.block,
             QUEUES=self.queues,
             GP=p2(max([max(h.G if h.regions else 1, 1) for h in self.plan.histories], default=1)),
+            OW=self._owner_width(num_warps),
             **self.kernel.consts)
         return {c: consts[c] for c in self._constexpr_names if c in consts}
+
+    def _owner_width(self, num_warps: int) -> int:
+        """Delivery's owner width (fused.py _walk_batch): owner_width, else the layout's default -- queues a
+        neuron's inbox (1), a slotted ring a warp's list (its neurons: the per-warp walk it had)."""
+        npw = max(self.group_size // num_warps, 1)
+        ow = self.owner_width if self.owner_width is not None else (1 if self.queues else npw)
+        if ow < 1 or ow & (ow - 1) or ow > npw:
+            raise ValueError(f"owner_width {ow}: a power of 2 up to a warp's neurons ({npw})")
+        return ow
 
     def _warps(self, num_warps: int | None) -> int:
         """A program's warps: one lane per neuron of its group, up to max_warps (None: the device's cap,

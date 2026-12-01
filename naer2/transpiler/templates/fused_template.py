@@ -56,7 +56,7 @@ FIXED_ARGS = ("n_neurons", "plan", "n_conns", "ring", "wmark_ptr", "oflags", "ct
               "trace_ptr", "seed")
 CONSTEXPRS = ("GROUP_SIZE", "K", "SK", "KP", "N_SLOTS", "LOG", "STREAM",
               "U", "SPT", "NUM_WARPS", "MAX_CONNS", "NSP", "TRACE",
-              "TRACE_CAP", "BLOCK", "T_A", "T_C", "T_B", "QUEUES", "GP")
+              "TRACE_CAP", "BLOCK", "T_A", "T_C", "T_B", "QUEUES", "GP", "OW")
 DO_NOT_SPECIALIZE = ("n_neurons", "n_conns", "n_status", "sched_i", "log_cap", "hist_cap", "seed")
 
 
@@ -91,10 +91,10 @@ class FusedKernel:
     whether its emission is uniform."""
 
     def __init__(self, source: str | None, kernel, attrs: list[str], state_attrs: list[str], edge_attr: str | None,
-                 uniform_emission: bool, stage_e: bool, consts: dict | None = None):
+                 uniform_emission: bool, consts: dict | None = None):
         self.source, self.kernel = source, kernel
         self.attrs, self.state_attrs, self.edge_attr = attrs, state_attrs, edge_attr
-        self.uniform_emission, self.stage_e = uniform_emission, stage_e
+        self.uniform_emission = uniform_emission
         self.consts = dict(consts or {})  # constexprs of the kernel's own, beyond the template's
 
 
@@ -185,7 +185,6 @@ class FusedKernelTemplate:
         # ---- receive (and the per-delivery send), rooted at hit; a bare n2.spike() there: at the delivery time
         recv_body: list[ast.stmt] = []
         send_body: list[ast.stmt] = []
-        stage_e = False
         delivery_sites = _SpikeSites("delivery")
         if hook is not None:
             recv_body = HookTranspiler(hook, ctx, spike_lowering=delivery_sites,
@@ -200,7 +199,6 @@ class FusedKernelTemplate:
                 send_body = GluonTransformer().transform(
                     TargetMaskTransformer(set(pop.dynamic_attrs)).transform(send_d))
             recv_body = GluonTransformer().transform(recv_body)
-            stage_e = _uses_time(hook) or bool(delivery_sites.sites)  # (a spike there: at the delivery time)
 
         # ---- update, then send, once per run (time = t = t_end), rooted at the group's mask
         sites = _SpikeSites("final")
@@ -218,8 +216,8 @@ class FusedKernelTemplate:
         user = _user_names(pop, attrs, [h for h in (pop.node.update, send, hook) if h is not None])
         recv_body, send_body, final = (_prefixed(b, user) for b in (recv_body, send_body, final))
         u = lambda names: [user[a] for a in names]
-        # receive and the per-delivery send as one (the link walks: send after every link), and apart (the batch
-        # walk: receive every input, send once a neuron's inputs at one time are in -- fused.py _walk_batch)
+        # receive and the per-delivery send as one (owner lists past one neuron: send after every link), and apart
+        # (inboxes: receive every input, send once a neuron's inputs at one time are in -- fused.py _walk_batch)
         recv_src = (self._receive_source("_receive", u(state_attrs), recv_body + send_body, edge_attr, hook)
                     + "\n\n" + self._receive_source("_receive1", u(state_attrs), recv_body, edge_attr, hook)
                     + "\n\n" + self._receive_source("_send1", u(state_attrs), send_body, edge_attr,
@@ -230,14 +228,14 @@ class FusedKernelTemplate:
                              f"Population._queues) -- this population has per-link delays or no incoming connection")
         # the history: a region per program where the spikes need ordering (any non-bare site: history.py)
         uniform = all(sites.sites) and all(sites.loop_sites) and not delivery_sites.sites
-        source = self._module_source(u(attrs), u(state_attrs), u(later), recv_src, final, sites.sites, stage_e,
+        source = self._module_source(u(attrs), u(state_attrs), u(later), recv_src, final, sites.sites,
                                      stage_w=edge_attr is not None, emit_delivered=bool(delivery_sites.sites),
                                      regions=not uniform)
         kernel = _load(source, f"naer2_fused_{type(pop.instance).__name__}_{id(pop)}")
         # receive's time (D-1): its map from a record's emission time and slot, by the incoming delays
         t_a, t_c, t_b = pop._delivery_time()
         return FusedKernel(source, kernel, attrs, state_attrs, edge_attr,
-                           uniform_emission=uniform, stage_e=stage_e,
+                           uniform_emission=uniform,
                            consts=dict(T_A=float(t_a), T_C=float(t_c), T_B=float(t_b)))
 
     @staticmethod
@@ -260,7 +258,7 @@ class FusedKernelTemplate:
                 + "".join(lines) + body_src + pack)
 
     @staticmethod
-    def _module_source(attrs, state_attrs, later, recv_src, final, sites, stage_e, stage_w=True,
+    def _module_source(attrs, state_attrs, later, recv_src, final, sites, stage_w=True,
                        emit_delivered=False, regions=False) -> str:
         args = ",\n    ".join([f"{a}_ptr" for a in attrs] + list(FIXED_ARGS)
                               + [f"{c}: gl.constexpr" for c in CONSTEXPRS])
@@ -285,8 +283,8 @@ if TRACE:
     n_ev = mark(trace, n_ev, 1, 0, TRACE_CAP)
 state, n_ev = _deliver(state, pid, n_groups, plan, n_conns, ring, k_lo, k_hi, offs, lane, mask, log_ptr,
                        log_cap, trace, n_ev, {ectx}, _receive, GROUP_SIZE, N_SLOTS,
-                       STREAM, U, SPT, NUM_WARPS, MAX_CONNS, LOG, LOG or {stage_e}, TRACE,
-                       TRACE_CAP, BLOCK, {stage_w}, T_A, T_C, T_B, QUEUES, t_end, _receive1, _send1)
+                       STREAM, U, SPT, NUM_WARPS, MAX_CONNS, LOG, TRACE,
+                       TRACE_CAP, BLOCK, {stage_w}, T_A, T_C, T_B, QUEUES, t_end, _receive1, _send1, OW)
 {textwrap.dedent(unpack)}t = t_end
 time = t_end
 # update, then send
@@ -464,13 +462,6 @@ def _prefixed(body: list, names: dict) -> list:
 def _time_type():
     from ...receives import time
     return time
-
-
-def _uses_time(hook) -> bool:
-    """Whether a hook body reads its time parameter (not just declares it)."""
-    name = hook.parameter_type_to_name.get(_time_type())
-    return name is not None and any(isinstance(n, ast.Name) and n.id == name and isinstance(n.ctx, ast.Load)
-                                    for stmt in hook.ast.body for n in ast.walk(stmt))
 
 
 _MODULE_DIR: pathlib.Path | None = None

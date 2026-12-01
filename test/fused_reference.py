@@ -50,7 +50,7 @@ def pd14_neuron_kernel(
     N_SLOTS: gl.constexpr, LOG: gl.constexpr, STREAM: gl.constexpr,
     U: gl.constexpr, SPT: gl.constexpr, NUM_WARPS: gl.constexpr, MAX_CONNS: gl.constexpr,
     NSP: gl.constexpr,
-    TRACE: gl.constexpr, TRACE_CAP: gl.constexpr, BLOCK: gl.constexpr,
+    TRACE: gl.constexpr, TRACE_CAP: gl.constexpr, BLOCK: gl.constexpr, OW: gl.constexpr,
     T_MEM: gl.constexpr, T_SYN: gl.constexpr, R_MEM: gl.constexpr, T_REF: gl.constexpr, V_THRESH: gl.constexpr,
     V_RESET: gl.constexpr, V_REST: gl.constexpr,
 ):
@@ -88,8 +88,8 @@ def pd14_neuron_kernel(
                 n_ev = mark(trace, n_ev, 1, 0, TRACE_CAP)
             state, n_ev = _deliver(state, pid, n_groups, plan, n_conns, ring, k_lo, k_hi, offs, lane, mask, log_ptr,
                                    log_cap, trace, n_ev, (), _receive_current, GROUP_SIZE, N_SLOTS,
-                                   STREAM, U, SPT, NUM_WARPS, MAX_CONNS, LOG, LOG, TRACE,
-                                   TRACE_CAP, BLOCK)
+                                   STREAM, U, SPT, NUM_WARPS, MAX_CONNS, LOG, TRACE,
+                                   TRACE_CAP, BLOCK, True, 1.0, 0.0, 0.0, False, 0.0, _receive_current, None, OW)
             (current,) = state
 
             # update(): exact propagator integration over dt
@@ -132,7 +132,7 @@ def pd14_poisson_kernel(
     N_SLOTS: gl.constexpr, LOG: gl.constexpr, STREAM: gl.constexpr,
     U: gl.constexpr, SPT: gl.constexpr, NUM_WARPS: gl.constexpr, MAX_CONNS: gl.constexpr,
     NSP: gl.constexpr,
-    TRACE: gl.constexpr, TRACE_CAP: gl.constexpr, BLOCK: gl.constexpr,
+    TRACE: gl.constexpr, TRACE_CAP: gl.constexpr, BLOCK: gl.constexpr, OW: gl.constexpr,
     P_RATE: gl.constexpr, P_START: gl.constexpr, P_STOP: gl.constexpr,
 ):
     LT: gl.constexpr = gl.BlockedLayout([SPT, U], [32, 1], [NUM_WARPS, 1], [1, 0])
@@ -167,8 +167,8 @@ def pd14_poisson_kernel(
                 n_ev = mark(trace, n_ev, 1, 0, TRACE_CAP)
             state, n_ev = _deliver(state, pid, n_groups, plan, n_conns, ring, k_lo, k_hi, offs, lane, mask, log_ptr,
                                    log_cap, trace, n_ev, (), _receive_none, GROUP_SIZE, N_SLOTS,
-                                   STREAM, U, SPT, NUM_WARPS, MAX_CONNS, LOG, LOG, TRACE,
-                                   TRACE_CAP, BLOCK)
+                                   STREAM, U, SPT, NUM_WARPS, MAX_CONNS, LOG, TRACE,
+                                   TRACE_CAP, BLOCK, True, 1.0, 0.0, 0.0, False, 0.0, _receive_none, None, OW)
 
             # update() is a no-op; send():
             #   if t_start <= time <= t_stop: if next_spike <= time: spike(); next_spike += -log(random()) / rate
@@ -196,7 +196,7 @@ def pd14_neuron_reference(neuron) -> FusedKernel:
                   T_REF=float(neuron.t_ref), V_THRESH=float(neuron.V_thresh), V_RESET=float(neuron.V_reset),
                   V_REST=float(neuron.V_rest))
     return FusedKernel(None, pd14_neuron_kernel, attrs=["t_ref_end", "potential", "current", "last_time"],
-                       state_attrs=["current"], edge_attr="weight", uniform_emission=True, stage_e=False,
+                       state_attrs=["current"], edge_attr="weight", uniform_emission=True,
                        consts=consts)
 
 
@@ -204,4 +204,4 @@ def pd14_poisson_reference(poisson) -> FusedKernel:
     """The hand-written kernel for a PD14_poisson instance."""
     consts = dict(P_RATE=float(poisson.rate), P_START=float(poisson.t_start), P_STOP=float(poisson.t_stop))
     return FusedKernel(None, pd14_poisson_kernel, attrs=["next_spike"], state_attrs=[], edge_attr=None,
-                       uniform_emission=True, stage_e=False, consts=consts)
+                       uniform_emission=True, consts=consts)

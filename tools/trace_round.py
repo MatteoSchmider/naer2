@@ -29,6 +29,7 @@ ap.add_argument("--heat", type=int, default=0,
                      "management keeps the clock up (short bursty runs stay at the lowest DPM level)")
 ap.add_argument("--stream", type=int, default=None)
 ap.add_argument("--level", type=int, default=1, help="trace level: 2 also stamps inside the pull, 3 inside the append")
+ap.add_argument("--owner", type=int, default=None, help="delivery's owner width (PopulationRuntime.owner_width)")
 args = ap.parse_args()
 if args.rdna2:
     import rdna2  # noqa: F401
@@ -40,6 +41,9 @@ from pd14_setup import PD14
 US = 0.01  # REALTIME tick: 10 ns
 med = st.median
 b = PD14(args.G, unroll=args.unroll, stream=args.stream, run_cap=args.run_cap)
+if args.owner is not None:
+    for p in b.pops.values():
+        p.owner_width = args.owner
 _masks = [b.fire_mask(r) for r in range(200)]
 
 

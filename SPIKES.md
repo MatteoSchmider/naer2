@@ -83,3 +83,54 @@ No program ever waits on another (no decoupled look-back: PD14's kernel latency 
    pull for non-uniform sources still to come).
 5. Brunel against its numbers (rates, CV, the reference), speed on the 780M and the 4090; PD14 unchanged
    (speed, accuracy), its summation order now reproducible.
+
+## One delivery: records, cells, owner lists (2026-12-01)
+
+The slotted ring and the queues share their storage already and differ in their records' last word and in
+everything after: two pulls, two appends, two stagings, two walks (fused.py: ~380 statements slotted-only,
+~400 queues-only). They merge around one interface.
+
+**A record is a virtual block of links** sharing an emission time and a source: four words, (e, first link,
+(connection << 24) | source, n links) -- the links contiguous in the connection's topology (a segment: a spike's
+links into one group, one delay bucket), delivery loading what each link needs by its index (target, weight,
+later any per-link attr). A single link is n = 1; a record may carry its target instead of n (one link, its
+target decoded at append: today's slotted record), so delivery skips the target's load.
+
+**A cell is an ordered list of records** in the group's arena (block table, count; a queue's head): a slot's cell
+or a connection's queue -- the arena, its blocks, free stack and sizing the same for both.
+
+**Delivery takes records**, in three layers:
+
+1. *A record source*: records in delivery order, each with its time, a batch at a time -- a slot: its cell in
+   order, every record at the slot's time (T_A e + T_C k + T_B); queues: the connections' cells merged by
+   arrival (e + D_c). The only place the two layouts differ.
+2. *Expansion*: a record into its links (`_unpack`).
+3. *The walk*, over owner lists: every link to its target's OWNER (owner(t) = t >> log2 OW), a stable partition
+   of the batch's links by owner; then the owners' lists walked in lockstep -- step s, every neuron reads entry s
+   of its owner's list, hit where the entry's target is that neuron. OW (a constexpr) spans the walks there are:
+   OW = 1 a neuron's inbox (the batch walk: G links a receive; the partition counts G owners); OW = SPT the
+   neurons one thread holds; OW = NPW a warp's list (the per-warp walk: an entry read by the whole warp, a
+   broadcast; one link a warp a step; the partition a one-hot over the warps). Past OW = 1 an entry carries its
+   target. A neuron's inputs at one time: OW = 1 receives them one by one, then sends once (D-2); OW > 1 receives
+   and sends per entry.
+
+**The pull side**: a segment per (spike, group, delay bucket) -- a queue population one bucket per connection --
+appended to its cell (a queue: its connection's; a slot: its arrival's slot) at the cell's tail + its rank
+among the tile's segments for that cell (a scan in stream order: reproducible), blocks off the free stack as
+cells fill, a stop where they run out. Queues need their cells in e order (the stream sorted: `_qrank`); slots
+take the stream as it comes.
+
+Steps, each measured on PD14 and Brunel:
+
+1. Delivery through the interface: one walk over owner lists (OW per population), the slotted delivery a record
+   source (its records as they are: one link, its target in the record). `_stage_records`, `_walk`, the rows
+   layout go.
+2. Segment records in slots: one record per (spike, bucket), targets loaded at delivery (PD14: 1.59 links a
+   segment -- ~37% fewer records).
+3. One append (a scan per cell, blocks inline, a stop): `_append_links`, `_link_record`, `_arena_fixup`, the
+   overflow log go; slots reproducible.
+4. One pull (one spike stream, sorted for queues only): `_pull`, `_spike_block` go; non-uniform sources into
+   slots.
+
+Behaviour that changes: a slotted population's per-delivery send runs per owner entry (OW > 1) or once per
+neuron and time (OW = 1) -- a slot's links share one time; spikes inside delivery work on slots again.

@@ -1,8 +1,10 @@
 """Construction, steady-state and resizing costs of one network, the baseline refactors A and B are measured
 against (PLAN.md, phase 1): time and memory, host and device, per phase -- totals, per link and per node.
 
-    python tools/baseline.py pd14 [--T=1000] [--window=100] [--G=256]
-    python tools/baseline.py brunel [--N=50000] [--K=...] [--T=200] [--window=100]
+    python tools/baseline.py pd14 [--T=1000] [--window=100] [--G=256] [--owner=OW]
+    python tools/baseline.py brunel [--N=50000] [--K=...] [--T=200] [--window=100] [--owner=OW]
+
+--owner: delivery's owner width for every population (PopulationRuntime.owner_width; default: the layout's).
 
 One network per process. Phases:
   build   the model (its populations, connections, canonical topologies: the host)
@@ -145,6 +147,9 @@ recurrent = sum(len(c.fabric.topology) for p in net.populations for c in p.incom
 t0 = time.perf_counter()
 net.step(dt)
 phase("first step", time.perf_counter() - t0)
+if "owner" in opts:  # (delivery's owner width, every population: compiled for the windows from here)
+    for p in net.populations:
+        p.runtime.owner_width = int(opts["owner"])
 t0 = time.perf_counter()
 net.run_graph(max_launches=WINDOW)
 phase("first window", time.perf_counter() - t0)

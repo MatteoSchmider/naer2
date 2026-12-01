@@ -78,7 +78,7 @@ def test_signature_attr_pointers_then_fixed_args_then_constexprs(kernel_E, src_E
 def test_the_kernel_s_contract(kernel_E):
     assert kernel_E.edge_attr == "weight", "receive reads edge.weight: the staged per-link attr"
     assert kernel_E.state_attrs == ["current"]
-    assert kernel_E.uniform_emission and not kernel_E.stage_e
+    assert kernel_E.uniform_emission
 
 
 def test_receive_reads_the_staged_weight_on_the_delivered_lanes(src_E):
