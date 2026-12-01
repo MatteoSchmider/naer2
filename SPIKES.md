@@ -151,7 +151,11 @@ Steps, each measured on PD14 and Brunel:
    19.8 us GPU a round against 20.0; the rank shared with the inboxes' partition (_place): Brunel 391 / 606 us
    (10k / 50k) against 484 / 741.
 4. One pull (one spike stream, sorted for queues only): `_pull`, `_spike_block` go; non-uniform sources into
-   slots.
+   slots. Revised 2026-12-01: as planned, the slotted pull would take on the queue pull's run-by-run work (~15
+   block-wide reductions a run picking its values; PD14 ~9 fresh runs a program and round, against a ~7 us
+   pull) -- and the queue pull's sort can't go into the slotted stream (a non-uniform run is G separately
+   sorted regions). The step is instead: a source run sorted ONCE (below) -- the queue source then streams
+   runs in order as the slotted one does, and the pulls merge.
 
 Behaviour that changes: a slotted population's per-delivery send runs per owner entry (OW > 1) or once per
 neuron and time (OW = 1) -- a slot's links share one time; spikes inside delivery work on slots again.
@@ -167,3 +171,62 @@ four warps waiting on ~25 busy lanes. Per batch, the inboxes pay that once for u
 records walked without a block barrier (a warp each, with an order between warps sharing targets; or a warp a
 program). Also learned there: multapses racing within a record don't just lose an input -- a neuron spiked in
 one lane's copy and not reset in another's fires again at the next record (Brunel ran away to ~1/t_ref).
+
+## A source run sorted once (2026-12-01, a design)
+
+**Why.** A queue consumer needs each connection's records in arrival order, so every program of every consumer
+sorts every fresh run of a non-uniform source by (e, node) -- the run's G sorted regions merged by a time
+histogram, chunks of whole bins, a pairwise rank per chunk (`_pull_queues`, `_qrank`; bursts by merge path,
+`_qmerge_path`). Brunel 50k on the 4090 (trace, 2026-11-30): ~130 us of a program's ~550 us its pull, ~70 of
+them the rank, in all 197 E and I programs alike -- the same sort, every program. Done once per run instead: the queue pull
+streams the run as it stands, as the slotted pull streams a uniform run; the histogram, the rank, the merge
+path and the per-run picking go (`_qrank`, `_qmerge_path`, `_qbound`, `_qbefore`, `_qspike`, `_qbin`, most of
+`_pull_queues`: ~150 statements); a slotted ring takes non-uniform sources (their sorted list a flat list like
+a uniform one's); the two pulls become one stream with a cell per connection or per slot (step 4).
+
+**Who.** No program waits on another (above: PD14's latency can't spare it), and a run's spikes are complete
+only once its last program has emitted. So: **the run's last program merges it**, right after its own
+emission. Each producer program, once its region is written and sorted (`_sort_region`), increments the run's
+done count -- an atomic in its slot's header (a pad word; acquire-release at GPU scope: every region written
+before it is visible to the program that reads the count back) -- and the program that brings it to G merges
+all G regions into the slot's MERGED list. Nothing else changes for the others: one atomic each.
+
+**The merge** (one program, the run's spikes N; Brunel 50k: ~1,400-1,500 spikes a round over E, I and P
+together -- each population's run merged by its own last program, in parallel): the regions' counts and their starts (a scan over G); a histogram of the N
+spikes over fine time bins in LDS (B ~1024 over [earliest e, window end]: ~1 spike a bin at these rates); a scan
+over the bins; each spike its bin's start + its rank within its bin by (e, node) -- the bin's members a few,
+compared pairwise in LDS -- its node and e stored at that place in the merged list. Whole bins in chunks where N
+exceeds LDS (as `_pull_queues` chunks now). Fine bins make the rank nearly free: the consumer's rank compares
+within chunks of up to 512 spikes (QCH) because it has no room for fine bins per run and connection; one
+program per run has. Estimate (to be measured): ~5-15 us for the largest run at 50k -- loads of N spikes, an
+LDS histogram, ~N small ranks.
+
+**Where it costs.** The merge extends the run's last program, and so a fused round's end: the round's tail
+grows by the merge (one program per non-uniform population, running alongside each other). Against it, every
+consumer program's pull loses the rank and the histogram (~70-90 us of ~130 at 50k), on the critical path of
+every program. Net per round, estimated: Brunel 50k ~550 -> ~470-480 us; to be measured, the tail by the trace
+(the last program's phases), the round by `brunel_run`.
+
+**Layout.** Per history slot a merged list -- node and e, the run's cap (G R) -- next to the regions: the
+history's spike storage doubles for non-uniform producers (Brunel 50k: E's cap one spike a neuron, 40k x 8 B
+a slot, K slots: a few MiB). The slot's header: the done count (its pad word), cleared with the header when the slot is cleared ahead
+(run r clears slot (r + 1) % K: `_emit_close`). A consumer reads the merged list and the header's count; it
+reads no region and no region count. A uniform producer is unchanged: its flat list is its order (atomics:
+not reproducible, TODO.md).
+
+**Reruns and visibility.** A program counts only in its emission's close (`_emit_close`, after `_sort_region`)
+-- a stopped program doesn't, and its rerun does (recovery reruns a run's unfinished programs only), so the
+count reaches G exactly once, whatever the stops; the last program -- in a launch or its rerun -- merges.
+Consumers read a run from the next round on (its tag; SPIKES.md above), after the round's kernels and any
+reruns: the merged list complete.
+
+**Risks, to measure first.** The tail: if the merge costs more than estimated, it lands on every round
+(mitigation: B larger, the program's warps all on it; the merge could also start from the region sorts'
+bins). The count's atomic and the merged list's visibility across programs (acquire-release; the merge's loads
+after it). A producer whose last program is also a consumer program in the same fused round: the merge after
+its own work, as any program's.
+
+**Steps.** (a) The count and the merge, the merged list next to the regions; `_pull_queues` reading it (no
+histogram, no rank) -- Brunel against now: the tail, the round. (b) The pulls merged: one stream over fresh
+runs (flat or merged lists alike), a cell per slot or per connection, one append. (c) Non-uniform sources into
+slots (the slotted pull's NotImplementedError gone).
