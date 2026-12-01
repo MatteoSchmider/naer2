@@ -124,7 +124,14 @@ Steps, each measured on PD14 and Brunel:
 
 1. Delivery through the interface: one walk over owner lists (OW per population), the slotted delivery a record
    source (its records as they are: one link, its target in the record). `_stage_records`, `_walk`, the rows
-   layout go.
+   layout go. Done 2026-12-01 (4090, one instance): the partition is a stable counting sort by owner -- a
+   link's place its list's start + its RANK, its owner's earlier links in the batch (reproducible: no
+   completion order) -- in two forms by the owners' number: few (<= 16, a warp's lists) a one-pass one-hot
+   rank in registers, the lists interleaved in blocks of U (a place needs no other owner's count), the steps
+   reading U entries of a thread's owner at once (the per-warp walk's reads); many (inboxes) counts, a scan,
+   a pairwise rank per chunk. Records of one link skip the batch's offsets, slots with T_A = 0 the time words.
+   PD14 (slots, OW a warp's) 21.0 us GPU a round against 20.7 before (the generic walk first: 30.6; the
+   one-pass rank 24.7; the U-wide reads 21.0); Brunel (queues, inboxes) unchanged, 473 / 753 us (10k / 50k).
 2. Segment records in slots: one record per (spike, bucket), targets loaded at delivery (PD14: 1.59 links a
    segment -- ~37% fewer records).
 3. One append (a scan per cell, blocks inline, a stop): `_append_links`, `_link_record`, `_arena_fixup`, the
@@ -134,3 +141,15 @@ Steps, each measured on PD14 and Brunel:
 
 Behaviour that changes: a slotted population's per-delivery send runs per owner entry (OW > 1) or once per
 neuron and time (OW = 1) -- a slot's links share one time; spikes inside delivery work on slots again.
+
+**Tried and dropped: delivery record by record** (2026-12-01, Brunel 10k on the 4090). Each record's links in
+parallel, one a lane -- a record's targets distinct (a multapse's links adjacent: sub-steps by their place in
+it) -- the neurons' state in LDS, no partition at all. Exact (a commanded consumer: every link, every weight),
+but the walk 617-627 us a program against the inboxes' 373-416 (rounds ~1.6x): ~950 records a program, each
+~0.66 us (~1700 cycles), the same with every lookup batched over the whole batch first (record, place, time,
+multapse ranks) -- what's left per record is synchronizing the program: a block-wide reduction for its loop
+bounds, another in the delivered spikes' count (`_emit_delivered`), a barrier after the state's write-back,
+four warps waiting on ~25 busy lanes. Per batch, the inboxes pay that once for up to QL links. It would need
+records walked without a block barrier (a warp each, with an order between warps sharing targets; or a warp a
+program). Also learned there: multapses racing within a record don't just lose an input -- a neuron spiked in
+one lane's copy and not reset in another's fires again at the next record (Brunel ran away to ~1/t_ref).

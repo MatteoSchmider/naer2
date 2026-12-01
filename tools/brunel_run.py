@@ -1,9 +1,10 @@
 """Brunel (2000) model A (test/networks/Brunel): a run's rates, ISI irregularity and synchrony, and its speed.
 
-    python tools/brunel_run.py [--N=12500] [--K=...] [--T=400] [--flight=0.25] [--graph [--window=100]] [--unfused]
+    python tools/brunel_run.py [--N=12500] [--K=...] [--T=400] [--flight=0.25] [--graph [--window=100] [--owner=OW]]
+                               [--unfused]
 
---graph: captured windows of --window rounds (Network.run_graph) after the first step, nothing read back -- the
-speed alone: T in windows twice, the first a warm-up, so the timed pass replays its windows' graphs (a window's
+--owner: delivery's owner width for the queue populations (PopulationRuntime.owner_width). --graph: captured
+windows of --window rounds (Network.run_graph) after the first step, nothing read back -- the speed alone: T in windows twice, the first a warm-up, so the timed pass replays its windows' graphs (a window's
 shape captured anew costs ~6 ms a round -- a 532-round window ~3.4 s, Brunel 10k on the 4090: timed, it hid a
 ~300 us round, 2026-11-30); the timed pass's captures reported; --unfused: a round's populations each its own kernel (build's default: fused,
 Network.fuse_rounds).
@@ -55,6 +56,11 @@ print(f"build {t_build:.1f} s (topologies), first {'window' if GRAPH else 'step'
       f"topologies, runtimes, compile); "
       f"{links / 1e9:.3f} G links ({recurrent / 1e9:.3f} G recurrent); "
       f"GPU memory {torch.cuda.max_memory_allocated() / 2**30:.1f} GiB")
+if GRAPH and "owner" in opts:  # (delivery's owner width for the queue populations: compiled in the warm-up)
+    for p in pops.values():
+        if p.runtime.queues:
+            p.runtime.owner_width = int(opts["owner"])
+    network.executor.fused, network.executor.graphs = None, {}
 if GRAPH:
     def windows(t_end):
         while network.t < t_end - 1e-6 and network.run_graph(max_launches=WINDOW):

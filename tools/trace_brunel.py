@@ -1,7 +1,7 @@
 """Where a fused Brunel round's GPU time goes, from the kernels' own stamps (naer2/trace.py): every program of
 the round's fused kernel -- each population's share -- on one wall-clock axis, and each program's phases.
 
-    python tools/trace_brunel.py [--N=12500] [--rounds=60] [--warm=100] [--level=1|2] [--cap=4096] [--G=256] [--maxnreg=R]
+    python tools/trace_brunel.py [--N=12500] [--rounds=60] [--warm=100] [--level=1|2] [--cap=4096] [--G=256] [--maxnreg=R] [--owner=OW]
 
 Brunel (test/networks/Brunel) runs in captured windows from its start (Network.run_graph: one fused kernel a
 round), --warm rounds untraced past the transient; then traced, one round a window (a 1-round window's graph:
@@ -33,6 +33,7 @@ N, ROUNDS, WARM = int(opts.get("N", 12500)), int(opts.get("rounds", 60)), int(op
 LEVEL, CAP = int(opts.get("level", 1)), int(opts.get("cap", 4096))
 G = int(opts["G"]) if "G" in opts else None
 MAXNREG = int(opts["maxnreg"]) if "maxnreg" in opts else None  # (NVIDIA: registers a thread at most)
+OWNER = int(opts["owner"]) if "owner" in opts else None  # (the queue populations' delivery owner width)
 US = 0.01  # the wall-clock stamps' tick: 10 ns
 med = st.median
 
@@ -43,6 +44,8 @@ for p in pops.values():
     p.runtime.set_trace(CAP, level=LEVEL)
     if MAXNREG:
         p.runtime.maxnreg = MAXNREG
+    if OWNER is not None and p.runtime.queues:
+        p.runtime.owner_width = OWNER
 if MAXNREG:
     network.executor.fused = None  # (the fused round rebuilt: it takes the runtimes' compile options)
 network.executor.graphs = {}  # (the windows captured anew: the traced kernel)
