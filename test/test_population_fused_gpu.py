@@ -142,17 +142,15 @@ def _stop_and_rerun(src, dst, conn):
     assert torch.equal(rt.state["n_received"].cpu().long(), count)
 
 
-def test_a_burst_over_several_slots_shares_its_group_s_log():
+def test_a_burst_over_several_slots_takes_blocks_as_its_cells_fill():
     """A burst past every cell's blocks (4-record blocks, a large arena: no stop), its links over four delays
-    (0.2-0.5 ms: two slots a group and more): the run writes what its cells don't hold into the group's one overflow
-    log -- the slots' entries interleaved, each tagged with its slot and position -- and moves them into the
-    cells' new blocks (fused.py _arena_fixup). Every link arrives, exactly; the group logged more than any
-    one cell could have (it reports the group's total: the sizer sizes the log per group)."""
+    (0.2-0.5 ms: two slots a group and more): the pull takes each cell's new blocks off its group's free stack as
+    the cell fills (fused.py _append_segments), several cells of a group in one run. Every link arrives, exactly;
+    nothing stopped."""
     src, dst, conn = _pair()
     conn.delay = 0.2 + 0.1 * torch.randint(0, 4, conn.shape, generator=torch.Generator().manual_seed(8)).float()
     dst.ring_block, dst.ring_in_flight = 4, 4.0  # (4x every segment once: a large arena)
     burst = torch.rand(300, generator=torch.Generator().manual_seed(9)) < 0.3
-    logged = 0
     for r in range(8):
         t = round(1.0 + 0.1 * r, 6)
         src.fire_now = (burst if r == 0 else torch.zeros(300, dtype=torch.bool)).float()
@@ -161,12 +159,11 @@ def test_a_burst_over_several_slots_shares_its_group_s_log():
         dst.runtime.settle()
         if r == 1:  # (the burst's intake)
             ring = dst.runtime.ring
-            logged = int((ring.stats[:, 1] & 0xFFFFFF).max())  # (bits 24 on: a need)
-            per_cell = ring.nblk.view(ring.n_groups, ring.n_slots)  # (the cells' blocks after the fix-up)
+            per_cell = ring.nblk.view(ring.n_groups, ring.n_slots)  # (the cells' blocks after the pull)
             assert int((per_cell > 2).sum(1).max()) >= 2, "the burst outgrew several cells of a group"
     dst.check()
     rt = dst.runtime
-    assert not rt.sizer.stops and logged > 0
+    assert not rt.sizer.stops
     count, _ = _expected(conn, burst, 500)
     assert torch.equal(rt.state["n_received"].cpu().long(), count)
 

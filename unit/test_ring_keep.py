@@ -12,7 +12,7 @@ from naer2.sim.sizing import NEED_BINS, RingSizer
 
 
 def _ring(**kw):
-    ring = types.SimpleNamespace(**{**dict(queues=False, n_blocks=1000, log_cap=1 << 20, n_slots=8, block=4,
+    ring = types.SimpleNamespace(**{**dict(queues=False, n_blocks=1000, n_slots=8, block=4,
                                            keep=0), **kw})
     ring.set_keep = lambda k: setattr(ring, "keep", k)
     return ring
@@ -24,7 +24,7 @@ def _hist(values):
 
 def _window(sizer, ring, values, run0=0):
     for r in range(sizer.shrink_window):
-        sizer.follow(ring, 100, 10, run0 + r, 1, _hist(values[r % len(values)]))
+        sizer.follow(ring, 100, run0 + r, 1, _hist(values[r % len(values)]))
 
 
 def test_keep_settles_on_the_median_not_the_peak():
@@ -48,5 +48,5 @@ def test_a_sparse_ring_keeps_one_and_a_quiet_one_none():
 def test_a_queue_ring_has_no_keep():
     sizer, ring = RingSizer(), _ring(queues=True)
     for r in range(sizer.shrink_window):
-        sizer.follow(ring, 100, 10, r, 1, None)
+        sizer.follow(ring, 100, r, 1, None)
     assert ring.keep == 0

@@ -25,8 +25,7 @@ before the refactors.
   its own function in the same file.
 - **What it tests**: event-driven populations and gated launches at scale (planned and captured windows; not
   clock-only: no periodic windows), the general pull, receive with time math (an exp per delivered link), spikes
-  inside delivery, one delay class (one segment per source and group), a size to turn up (rings, arenas, the
-  2047-block limit). Its STDP variant (Morrison et al. 2007, NEST's hpc_benchmark; naer1's main benchmark) after
+  inside delivery, one delay class (one segment per source and group), a size to turn up (rings, arenas). Its STDP variant (Morrison et al. 2007, NEST's hpc_benchmark; naer1's main benchmark) after
   refactor B, with the edge hooks.
 
 ## Delivery times (D-1, decided 2026-11-22)

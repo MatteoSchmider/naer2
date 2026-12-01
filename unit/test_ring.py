@@ -3,7 +3,7 @@
 import pytest
 import torch
 
-from naer2.ring import H_KEEP, Ring, default_log_cap
+from naer2.ring import H_KEEP, Ring
 
 
 def test_blocks_are_multiples_of_4_and_an_arena_one_block_at_least():
@@ -69,22 +69,21 @@ def _free_stacks_are_the_unused_ids(ring):
 
 @pytest.mark.parametrize("n_blocks", [16, 9], ids=["grow", "shrink"])
 def test_resizing_keeps_every_run(n_blocks):
-    """Growing or shrinking the arenas (and the logs) keeps every run's records where its table points, the
+    """Growing or shrinking the arenas keeps every run's records where its table points, the
     reserve in place, the free stacks exactly the unused ids."""
     ring = _ring_in_use()
     before = _runs(ring)
     nblk, top_used = ring.nblk.clone(), [8 - int(t) for t in ring.top]
     table = ring.table.clone()
-    ring.resize(n_blocks=n_blocks, log_cap=6)
+    ring.resize(n_blocks=n_blocks)
     if n_blocks > 8:  # growing: every block keeps its id
         assert torch.equal(ring.table[:, :8], table) and bool((ring.table[:, 8:] == -1).all())
-    assert (ring.n_blocks, ring.log_cap, ring.arena) == (n_blocks, 6, 4 * n_blocks)
+    assert (ring.n_blocks, ring.arena, ring.run_cap) == (n_blocks, 4 * n_blocks, 4 * n_blocks)
     assert _runs(ring) == before
     assert torch.equal(ring.nblk, nblk) and int(ring.lost[0]) == 0 and int(ring.flags[0]) == 0
     assert ring.table[:, :2].flatten().tolist() == list(range(6)) * 2  # (renumbered in order: as they were)
     assert [n_blocks - int(t) for t in ring.top] == top_used
     _free_stacks_are_the_unused_ids(ring)
-    assert len(ring.log_rec) == len(ring.log_tag) == 2 * 6  # (per group)
 
 
 def test_the_kernels_header_follows_the_buffer_through_resizes():
@@ -94,11 +93,11 @@ def test_the_kernels_header_follows_the_buffer_through_resizes():
     ring = _ring_in_use()
     header = ring.header
     for n_blocks in (16, 9):
-        ring.resize(n_blocks=n_blocks, log_cap=6)
+        ring.resize(n_blocks=n_blocks)
         assert ring.header is header
-        offsets, base = ring.buf[:15].tolist(), ring.buf.data_ptr()
+        offsets, base = ring.buf[:14].tolist(), ring.buf.data_ptr()
         assert header[:11].tolist() == [base + 4 * o for o in offsets[:11]]
-        assert header[11:15].tolist() == offsets[11:15] == [offsets[11], 6, ring.run_cap, n_blocks]
+        assert header[11:14].tolist() == offsets[11:14] == [ring.run_cap, n_blocks, ring.keep]
         assert int(header[0]) == ring._records.data_ptr() and int(header[10]) == ring.nblk.data_ptr()
 
 
@@ -119,9 +118,7 @@ def test_the_header_holds_every_region_s_offset():
     assert (h[5], h[6]) == (at(ring.stats), at(ring.done))
     assert (h[7], h[8], h[9], h[10]) == (at(ring.table), at(ring.stack), at(ring.top), at(ring.nblk))
     assert at(ring.status) == h[3] and len(ring.status) == 4 + 1 + 2 * 3 + 3  # flags, lost, stats, groups done
-    assert h[11] == (at(ring.log_rec) - h[0]) // 4 and at(ring.log_rec) % 4 == 0
-    assert h[12] == default_log_cap(4, 40, 8) and len(ring.log_rec) == 3 * h[12]
-    assert (h[13], h[14]) == (ring.run_cap, 40)
+    assert (h[11], h[12], h[13]) == (ring.run_cap, 40, ring.keep) and ring.run_cap == 4 * 40
 
 
 def test_a_queue_shrunk_below_its_blocks_in_use_keeps_no_holes():

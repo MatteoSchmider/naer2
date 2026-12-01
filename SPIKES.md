@@ -140,7 +140,16 @@ Steps, each measured on PD14 and Brunel:
    21.0 (steady windows of the volley run 19.8 against 20.7; 40.2 us a round overall against 45.4), its rings
    0.73 B a link at the end against 0.95; Brunel unchanged (476-483 / 738 us, 10k / 50k).
 3. One append (a scan per cell, blocks inline, a stop): `_append_links`, `_arena_fixup`, the
-   overflow log go; slots reproducible.
+   overflow log go; slots reproducible. Done 2026-12-01 (4090, one instance): a segment's position its slot's
+   tail + its rank among the tile's segments for that slot -- a stable rank, `_rank_equal`: within a warp by
+   comparing the warp's 32 keys (one row a thread, a vectorized read), across warps by counts per (warp, key)
+   -- the slots' tails and blocks in LDS, a slot's new blocks off the free stack as it fills (a tile with none
+   to take skips that), a stop where they run out; an append per 128 spikes (its spikes decoded into LDS
+   tables first). Gone with the log: `CNT_BITS`, `MAX_BLOCKS` (a run's capacity its arena), the sizer's log,
+   the status's records logged (its word the slots' need alone). First tries: a one-hot over the slots (PD14's
+   ~60: 139 us a round), comparing all 128 lanes pairwise (23.7 us: 128 shared-memory reads a lane). PD14
+   19.8 us GPU a round against 20.0; the rank shared with the inboxes' partition (_place): Brunel 391 / 606 us
+   (10k / 50k) against 484 / 741.
 4. One pull (one spike stream, sorted for queues only): `_pull`, `_spike_block` go; non-uniform sources into
    slots.
 

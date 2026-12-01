@@ -122,12 +122,6 @@ Open points by priority. Sizes: **S** hours, **M** a day or two, **L** a project
 - Benchmarks on the 4090 vary between processes: the same code runs a captured round up to ~10% slower in some
   processes than in others (PD14: 21.4 against 19.5 us GPU; Brunel likewise), its kernels' phases unchanged --
   compare in alternating runs of both trees, several each, never one pair.
-- A slot's run in one group holds at most 2047 blocks (`ring.MAX_BLOCKS`: the pull's claim counter packs a
-  slot's records and blocks held into one shared-memory word, both from one atomic) -- ~524k records at 256-record
-  blocks, ~2k links a target neuron into one slot in one run; past it the runtime raises (`Population.ring_block`:
-  larger blocks). PD14's thalamic volley: at most ~2.9k records into a cell in a run, ~180x below. Lifting it: the
-  blocks held apart from the count (one more shared-memory read a tile in the pull) and the log tags' positions
-  past 2^20 (2026-11-29: kept).
 - Host readbacks of device state go through `PopulationRuntime.settle()` (a stopped run rerun first) -- anything
   reading a history or ring directly on the host must call it; a rerun reads the state tensors its launch read
   (the journal keeps them): replacing a state tensor between runs is safe (Population attrs do), writing into one

@@ -306,11 +306,11 @@ class PopulationRuntime:
                              f"(at most {most}: a replicated layout loses spikes, see PopulationRuntime._warps)")
         return num_warps
 
-    def ran(self, blocks: int, most: int, lost: int, run_id: int, n_runs: int, need=None) -> None:
+    def ran(self, blocks: int, lost: int, run_id: int, n_runs: int, need=None) -> None:
         """(Ledger.judge) n_runs runs complete, run_id the last: the ring follows their need (RingSizer.follow;
         lost: their lost bits -- links lost, raised by check()); a resize wanted is applied now, the device
         drained (Recovery.resize)."""
-        if self.sizer.follow(self.ring, blocks, most, run_id, n_runs, need):
+        if self.sizer.follow(self.ring, blocks, run_id, n_runs, need):
             self.recovery.resize()
 
     # ---- the device's positions (readbacks)

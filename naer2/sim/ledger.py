@@ -3,7 +3,7 @@ A runtime's runs between launch and known complete: their launch parameters (Run
 their kernels write, and the judging of what they wrote.
 
 Without a host sync: every run's kernel writes its status straight into one of `slots` pinned host slots (per
-group: the blocks it holds, the most it logged, lost bits, done -- fused.py: _run_status; no copy, no event); a
+group: the blocks it holds, its delivered slots' need, lost bits, done -- fused.py: _run_status; no copy, no event); a
 replayed window's runs into device rows its graph copies to the host (naer2/graph.py: one WindowPart per
 runtime). Later runs judge every slot that has landed, in run order, and a run whose slot is still pending
 waits for it -- so the ring's size follows the runs at most `slots` behind (settle() judges them all). A run
@@ -65,7 +65,7 @@ class Ledger:
 
     def alloc(self, n: int) -> None:
         """n slots of the runs' status, written by the kernel straight into pinned host memory -- per slot,
-        per group [blocks held, most logged, lost bits, done] (fused.py: _run_status), a run's slot its run
+        per group [blocks held, need, lost bits, done] (fused.py: _run_status), a run's slot its run
         id mod n -- and as many of the direct schedule (PopulationRuntime.run's entries, read by the kernel from
         pinned host memory too: naer2/schedule.py). The runs still pending are judged first."""
         if self.pending:
@@ -172,14 +172,13 @@ class Ledger:
             else:
                 rows = self._status_np[run % self.slots]
                 run_id, n_runs = run, 1
-            # per column, the most any group (of any run) wrote: blocks held, records logged, done (odd:
-            # stopped); the lost bits of any
+            # per column, the most any group (of any run) wrote: blocks held, done (odd: stopped); the lost bits of
+            # any
             blocks = int(rows[..., 0].max())
-            # (the logged word: the records a group logged | the most blocks a slot it delivered filled << 24 --
-            # per group and run a sample for the slots' keep, RingSizer.follow: a slotted ring's)
-            logged = rows[..., 1]
-            most = int((logged & 0xFFFFFF).max())
-            need = None if self.owner.queues else np.bincount((logged >> 24).ravel(), minlength=NEED_BINS)
+            # (the need word: the most blocks a slot it delivered filled -- per group and run a sample for the
+            # slots' keep, RingSizer.follow: a slotted ring's)
+            need = None if self.owner.queues else np.bincount(np.minimum(rows[..., 1], NEED_BINS - 1).ravel(),
+                                                              minlength=NEED_BINS)
             lost = int(np.bitwise_or.reduce(rows[..., 2], axis=None))
         except RuntimeError:
             self.abandon()
@@ -192,7 +191,7 @@ class Ledger:
             owner.recovery.window_complete(run.window, owner)
         else:
             owner.recovery.complete(owner, run)
-        owner.ran(blocks, most, lost, run_id, n_runs, need)
+        owner.ran(blocks, lost, run_id, n_runs, need)
 
     def abandon(self) -> None:
         """Every run of this runtime still pending dropped, and its journal entries (nothing to rerun: its
