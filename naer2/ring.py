@@ -6,13 +6,13 @@ transpiler/templates/fused.py).
 One ring per target GROUP (the neurons one program owns). Slot k of a
 group's ring covers arrivals in [k * slot_width, (k + 1) * slot_width) and
 lives at index k % N_SLOTS: its CELL, holding a run of records appended in
-emission order (uniform sources only: fused.py _pull). A record is one LINK:
-emission time e, (connection << 24) | source neuron, the link's index in its
-connection (its attributes, e.g. the weight) and its target within the
-group -- delivery goes from the record straight to the receive. A queue
+emission order (uniform sources only: fused.py _pull). A record is one
+SEGMENT: emission time e, (connection << 24) | source neuron, its first
+link's index in its connection and its links -- a spike's links into the
+group with one delay bucket, contiguous in the topology; delivery expands it
+(their targets, attributes by link index: SPIKES.md, one delivery). A queue
 population (fused.py _pull_queues) has a cell per incoming connection
-instead, its records one per SEGMENT (e, source word, first link, links),
-consumed from its head (the queue heads).
+instead, the same records, consumed from its head (the queue heads).
 
 Where the runs live: every group's runs in one ARENA of fixed-size blocks,
 a run taking blocks as it fills (its block table) and giving them back when
@@ -52,7 +52,7 @@ FLAG_STOPPED = 3
 # holds at most MAX_BLOCKS blocks and 2**CNT_BITS - 1 records
 CNT_BITS = 20
 MAX_BLOCKS = 2047
-# a ring's slots at most: a log entry's tag holds its slot above its position's 20 bits, in 31 (fused.py _link_record)
+# a ring's slots at most: a log entry's tag holds its slot above its position's 20 bits, in 31 (fused.py _append_links)
 MAX_SLOTS = 2047
 
 
@@ -128,7 +128,7 @@ class Ring:
     _REGIONS; the kernels reach it through header): the groups' arenas of records, each 16 bytes (time, (conn <<
     24) | source, link index, target), the counts, the queue heads, the
     flags, the block tables, free stacks, block counts and overflow logs (per group: log_cap records, then
-    after every group's records log_cap tags -- an entry's slot and position: fused.py _link_record).
+    after every group's records log_cap tags -- an entry's slot and position: fused.py _append_links).
     Cell of (group g, slot k): g * n_slots + k % n_slots. runs: the four
     fields as copies in run order, record pos of cell c at c * run_cap + pos
     (for inspection and tests)."""

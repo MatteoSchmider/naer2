@@ -133,8 +133,13 @@ Steps, each measured on PD14 and Brunel:
    PD14 (slots, OW a warp's) 21.0 us GPU a round against 20.7 before (the generic walk first: 30.6; the
    one-pass rank 24.7; the U-wide reads 21.0); Brunel (queues, inboxes) unchanged, 473 / 753 us (10k / 50k).
 2. Segment records in slots: one record per (spike, bucket), targets loaded at delivery (PD14: 1.59 links a
-   segment -- ~37% fewer records).
-3. One append (a scan per cell, blocks inline, a stop): `_append_links`, `_link_record`, `_arena_fixup`, the
+   segment -- ~37% fewer records). Done 2026-12-01 (4090, one instance): the slotted append claims a position
+   per segment, its record the queues' (e, source word, first link, links) -- the per-link target loads and
+   `_link_record` gone from the pull; delivery's batches whole records up to QL - 32 links (a neuron's inputs
+   at one time in one batch, D-2), a longer record split (before: cut). PD14 20.1 us GPU a round against
+   21.0 (steady windows of the volley run 19.8 against 20.7; 40.2 us a round overall against 45.4), its rings
+   0.73 B a link at the end against 0.95; Brunel unchanged (476-483 / 738 us, 10k / 50k).
+3. One append (a scan per cell, blocks inline, a stop): `_append_links`, `_arena_fixup`, the
    overflow log go; slots reproducible.
 4. One pull (one spike stream, sorted for queues only): `_pull`, `_spike_block` go; non-uniform sources into
    slots.
