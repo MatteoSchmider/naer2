@@ -136,7 +136,7 @@ class PopulationRuntime:
         """arena: (block, blocks per group) of the ring (Ring; default: 256-record blocks, the smallest arena --
         a block a slot and one more -- grown to the runs' need). min_delays: per connection its minimum
         delay as the host schedules with it (a gated run's due time; default 0). queues: a queue per connection
-        (n_slots: the connections; fused.py _pull_queues); else the slotted ring, its sources' emission uniform
+        (n_slots: the connections; fused.py _pull, QUEUES); else the slotted ring, its sources' emission uniform
         (fused.py _pull). log_cap: the delivery log's records (a development aid; 0: none)."""
         if not queues and not all(s.uniform_emission for s in sources):
             raise NotImplementedError(
@@ -273,8 +273,8 @@ class PopulationRuntime:
             TRACE_CAP=self.trace.cap if self.trace is not None else 1,
             BLOCK=self.ring.block,
             QUEUES=self.queues,
-            GP=p2(max([max(h.G if h.regions else 1, 1) for h in self.plan.histories], default=1)),
             OW=self._owner_width(num_warps),
+            GS=p2(self.n_groups),  # (its own programs: a run's merge, fused.py _merge_run)
             **self.kernel.consts)
         return {c: consts[c] for c in self._constexpr_names if c in consts}
 

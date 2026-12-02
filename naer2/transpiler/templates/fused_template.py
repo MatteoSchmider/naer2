@@ -56,7 +56,7 @@ FIXED_ARGS = ("n_neurons", "plan", "n_conns", "ring", "wmark_ptr", "oflags", "ct
               "trace_ptr", "seed")
 CONSTEXPRS = ("GROUP_SIZE", "K", "SK", "KP", "N_SLOTS", "LOG", "STREAM",
               "U", "SPT", "NUM_WARPS", "MAX_CONNS", "NSP", "TRACE",
-              "TRACE_CAP", "BLOCK", "T_A", "T_C", "T_B", "QUEUES", "GP", "OW")
+              "TRACE_CAP", "BLOCK", "T_A", "T_C", "T_B", "QUEUES", "OW", "GS")
 DO_NOT_SPECIALIZE = ("n_neurons", "n_conns", "n_status", "sched_i", "log_cap", "hist_cap", "seed")
 
 
@@ -293,13 +293,9 @@ time = t_end
 {textwrap.dedent(flush)}if _REGIONS:  # (its region ordered by (e, node): a consumer's queues need a source's runs in e order)
     _sort_region(pid, n_groups, history, hist_cap, run_id, K, GROUP_SIZE, NUM_WARPS)
 '''
-        body = f'''if QUEUES:  # (every incoming connection one delay: a queue each, SPIKES.md)
-    n_ev, ok = _pull_queues(pid, n_groups, plan, n_conns, ring, oflags, ctl, round_id, parity, hdrs, trace, n_ev, SK,
-                            KP, MAX_CONNS, N_SLOTS, NUM_WARPS, GROUP_SIZE, TRACE, TRACE_CAP, BLOCK, GP)
-else:
-    n_ev, ok = _pull(pid, n_groups, plan, n_conns, ring, wmark_ptr, oflags, ctl, k_lo, slot_width, round_id,
-                      parity, hdrs, trace, n_ev, SK, KP, MAX_CONNS, N_SLOTS, NSP, NUM_WARPS, GROUP_SIZE,
-                      TRACE, TRACE_CAP, BLOCK)
+        body = f'''# (QUEUES: every incoming connection one delay, a queue each -- SPIKES.md)
+n_ev, ok = _pull(pid, n_groups, plan, n_conns, ring, wmark_ptr, oflags, ctl, k_lo, slot_width, round_id, parity, hdrs,
+                 trace, n_ev, SK, KP, MAX_CONNS, N_SLOTS, NSP, NUM_WARPS, GROUP_SIZE, TRACE, TRACE_CAP, BLOCK, QUEUES)
 # (a gated run's due time, decided after its pull -- nothing it reads, the pull writes: the sources' headers,
 # this run's last-read row and event state; not live through the pull)
 skip, t_start = _gate_skip(gated, plan, n_conns, ev, run_id, round_id, t_start, t_end, slot_width, n_groups, SK, KP,
@@ -309,6 +305,8 @@ if ok:
         pass  # Scheduler.take relies on), nothing delivered, an empty run published -- the close below
     else:
 {textwrap.indent(inner, "        ")}
+    if _REGIONS:  # (the run's last program merges it, sorted once for its consumers: SPIKES.md)
+        _merge_if_last(pid, n_groups, history, hist_cap, run_id, t_end, K, NUM_WARPS, GS)
     n_ev = _emit_close(pid, n_groups, history, hist_cap, run_id, round_id, t_end, trace, n_ev, K, TRACE, TRACE_CAP,
                 _REGIONS)
     _run_done(ring, pid, run_id)
@@ -324,8 +322,8 @@ from triton.experimental.gluon import language as gl
 
 from naer2.trace import mark, trace_begin
 from naer2.transpiler.templates.fused import (_any_lane, _deliver, _emit_close, _emit_ctx, _emit_delivered, _emit_spikes,
-                                              _region_reset, _sort_region,
-                                              _pin_first, _pull, _pull_headers, _pull_queues,
+                                              _merge_if_last, _region_reset, _sort_region,
+                                              _pin_first, _pull, _pull_headers,
                                               _rand, _randn, _run_done, _run_entry, _status_slot, _run_gate,
                                               _run_status, _gate_skip, _ev_close, _run_from)
 
@@ -350,7 +348,7 @@ def fused_run(
         trace = trace_begin(trace_ptr, pid, TRACE_CAP)
         n_ev = mark(trace, n_ev, 0, 0, TRACE_CAP)
     # the pull's first reads -- plan -> history -> run headers -- issued before anything else (_pull_headers)
-    hdrs = _pull_headers(plan, n_conns, SK, KP, MAX_CONNS, NUM_WARPS, not QUEUES)
+    hdrs = _pull_headers(plan, n_conns, SK, KP, MAX_CONNS, NUM_WARPS)
     lane = gl.arange(0, GROUP_SIZE, layout=LN)
     offs = pid * GROUP_SIZE + lane
     mask = offs < n_neurons

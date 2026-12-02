@@ -11,7 +11,7 @@ SEGMENT: emission time e, (connection << 24) | source neuron, its first
 link's index in its connection and its links -- a spike's links into the
 group with one delay bucket, contiguous in the topology; delivery expands it
 (their targets, attributes by link index: SPIKES.md, one delivery). A queue
-population (fused.py _pull_queues) has a cell per incoming connection
+population (fused.py _pull: QUEUES) has a cell per incoming connection
 instead, the same records, consumed from its head (the queue heads).
 
 Where the runs live: every group's runs in one ARENA of fixed-size blocks,
@@ -20,7 +20,7 @@ delivered (a free stack per group) -- but its first `keep` (the ring's: a
 delivered slot's next run starts with them; the sizer settles keep on what
 the slots hold, starting from 0: naer2/sim/sizing.py). Past the blocks a
 run holds, the pull takes new ones off the group's free stack as it fills
-(fused.py: _append_segments, _qappend; none left: the run stops). The host
+(fused.py: _append_segments; none left: the run stops). The host
 sizes the arenas from every run's need (PopulationRuntime: grown or shrunk
 with Ring.resize; a run too large for them stops and reruns).
 
@@ -122,7 +122,7 @@ class Ring:
         """arena: (block, n_blocks) -- every group's runs in one arena of n_blocks blocks of `block` records, a
         run taking blocks as it fills (through its block table) and giving them back once delivered; a run can
         grow to the whole arena; a delivered one keeps its first `keep` (0 at first: set_keep). queues: the cells
-        are queues (one a connection, consumed from their heads: fused.py _pull_queues) -- a shrink keeps them
+        are queues (one a connection, consumed from their heads: fused.py _pull, QUEUES) -- a shrink keeps them
         without holes (resize)."""
         self.n_groups, self.n_slots, self.slot_width, self.queues = n_groups, n_slots, slot_width, queues
         self.block, self.n_blocks = arena

@@ -95,13 +95,11 @@ def pct(v, q):
     return v[min(len(v) - 1, int(q * len(v)))]
 
 
-# the queue path's stamps (naer2/transpiler/templates/fused.py: _pull_queues, _deliver, _emit_close)
+# the queue path's stamps (naer2/transpiler/templates/fused.py: _pull, _deliver, _emit_close)
 PHASES = {("start", "pulled"): "pull", ("pulled", "state"): "state loads",
-          ("start", "runs"): "pull: first reads", ("runs", "spikes"): "pull: time histogram",
-          ("spikes", "found"): "pull: rank", ("appended", "found"): "pull: rank",
-          ("found", "appended"): "pull: append", ("appended", "runs"): "pull: next source",
-          ("spikes", "runs"): "pull: next source", ("appended", "pulled"): "pull: close",
-          ("spikes", "pulled"): "pull: close", ("runs", "runs"): "pull: next source",
+          ("start", "runs"): "pull: first reads", ("runs", "spikes"): "pull: spike loads",
+          ("appended", "spikes"): "pull: next block + append", ("spikes", "found"): "pull: directory",
+          ("found", "appended"): "pull: decode", ("appended", "pulled"): "pull: append",
           ("runs", "pulled"): "pull: close",
           ("state", "streamed"): "merge", ("walked", "streamed"): "merge", ("streamed", "walked"): "walk",
           ("walked", "delivered"): "queue release", ("state", "slot"): "deliver (no input)",

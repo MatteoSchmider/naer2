@@ -230,3 +230,27 @@ its own work, as any program's.
 histogram, no rank) -- Brunel against now: the tail, the round. (b) The pulls merged: one stream over fresh
 runs (flat or merged lists alike), a cell per slot or per connection, one append. (c) Non-uniform sources into
 slots (the slotted pull's NotImplementedError gone).
+
+**(a), done (2026-12-01, 4090).** `brunel_run --graph`, us a round, against before: 10k 397 -> 339, 50k 596 ->
+495, 100k 1390 -> 1126. The trace (50k): the pull ~130 -> ~20 us a program; the merge ~5-14 us on the round's
+tail, as estimated. 150 registers, 0 spills, 3 programs a multiprocessor as before. PD14 unchanged (GPU 19.8 us
+a round): its sources are uniform, no merge.
+
+**(b), done (2026-12-01, 4090).** One `_pull`: every fresh run (a flat list, or a merged one: the header's word
+6 its count) one stream in (earliest e, pair) order -- one connection's runs never share an earliest e, so
+this is (earliest e, connection, run id) order: a slot's run grows in e, a queue's records follow its
+connection's runs. The order by the old e-group loop (a scan per distinct earliest e, the runs and spikes before
+packed in one word; a uniform round has one group): a pairwise rank over the (connection, slot) pairs
+instead took PD14 to 166 spills (MAX_CJ^2 compares) and 26.5 us. One append (`_append_segments`), its cell
+the slot by e + the bucket's mean, or QUEUES the connection (the source word's upper byte). Queue-specific
+only where it pays: the decode's block is the append's SPN spikes, a lane each (one dependent directory chain
+per 128 spikes, not per 32: the directory 31 -> 12 us a round at 50k), and a queue tile is its spikes
+themselves (a segment a spike at most: no search over the spikes' first segments). Removed: `_pull_queues`,
+`_qappend`, `_links_of`, `_pull_headers`' TABLES. Brunel, `brunel_run --graph` against (a), two runs each:
+10k 343/366 -> 353/347, 50k 518/499 -> 519/521, 100k 1137/1140 -> 1125/1144 (the pull ~21 -> ~31 us a
+program at trace level 2: the general append's rank and grow check per tile; within noise in the round). PD14:
+147 registers (from 156), 0 spills; GPU 20.3-20.4 us a round in every run, (a) 19.8-19.9 in most and
+18.0-18.2 in some (bimodal, unexplained: the 18s came in sessions right after Brunel's timings, (b) at 20.3
+there too). Isolated (trace_round,
+level 2) the kernels' spans are the same at the trace's 1 us resolution; the pull's start (its "fresh runs"
+phase, now with the e-group scan) +0.2-0.3 us a program.
