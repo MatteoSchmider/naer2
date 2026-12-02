@@ -281,7 +281,10 @@ state, n_ev = _deliver(state, pid, n_groups, plan, n_conns, ring, k_lo, k_hi, of
                        log_cap, trace, n_ev, {ectx}, _receive, GROUP_SIZE, N_SLOTS,
                        STREAM, U, SPT, NUM_WARPS, MAX_CONNS, LOG, TRACE,
                        TRACE_CAP, BLOCK, {stage_w}, T_A, T_C, T_B, QUEUES, t_end, _receive1, _send1, OW)
-{textwrap.dedent(unpack)}t = t_end
+{textwrap.dedent(unpack)}# (the run's entry re-read for what follows delivery -- not held through it: values from the program's start
+# to its end held its registers up, tools/kernel_regs.py)
+run_id, round_id, _k_lo, k_hi, _t_start, t_end, _gated = _run_entry(sched, sched_i)
+t = t_end
 time = t_end
 # update, then send
 {textwrap.dedent(final_src)}
@@ -301,6 +304,8 @@ if ok:
         pass  # Scheduler.take relies on), nothing delivered, an empty run published -- the close below
     else:
 {textwrap.indent(inner, "        ")}
+    # (the close's: the entry re-read, as after delivery)
+    run_id, round_id, _k_lo, k_hi, _t_start, t_end, _gated = _run_entry(sched, sched_i)
     if _REGIONS:  # (the run's last program merges it, sorted once for its consumers: SPIKES.md)
         _merge_if_last(pid, n_groups, history, hist_cap, run_id, t_end, K, NUM_WARPS, GS)
     n_ev = _emit_close(pid, n_groups, history, hist_cap, run_id, round_id, t_end, trace, n_ev, K, TRACE, TRACE_CAP,
@@ -321,7 +326,7 @@ from naer2.transpiler.templates.fused import (_any_lane, _deliver, _emit_close, 
                                               _merge_if_last, _region_reset, _sort_region,
                                               _pin_first, _pull, _pull_headers,
                                               _rand, _randn, _run_done, _run_entry, _status_slot, _run_gate,
-                                              _run_status, _gate_skip, _ev_close, _run_from)
+                                              _run_status, _gate_skip, _ev_close, _run_from, RUN_WORDS)
 
 
 # the history's layout (naer2/history.py): a region per program -- this population's spikes need ordering
@@ -353,7 +358,6 @@ def fused_run(
     # rerun): nothing to do -- see _run_gate, _pull
     run_id, round_id, k_lo, k_hi, t_start, t_end, gated = _run_entry(sched, sched_i)
     parity = run_id % 2
-    status_run = _status_slot(status, sched, sched_i, run_id, n_status, n_groups)  # this run's status slot
     if (gated != 0) & (not QUEUES):  # a gated run delivers from where the population's last run left off (event
         # state) -- or later, where its ring holds nothing before (an idle event-driven population: _run_from)
         k_lo = _run_from(ev, parity, pid, n_groups, gl.load(ev + parity * (2 + n_groups)), k_hi, t_start, slot_width)
@@ -362,7 +366,9 @@ def fused_run(
         if _REGIONS:  # (its region's count, before it emits: history.py)
             _region_reset(pid, n_groups, history, hist_cap, run_id, K)
 {textwrap.indent(body, "        ")}
-    _run_status(status_run, ring, pid, run_id, fin > 0)
+    # this run's status slot -- its entry re-read here, at the end (not held through the run)
+    run_id = gl.load(sched + RUN_WORDS * sched_i)
+    _run_status(_status_slot(status, sched, sched_i, run_id, n_status, n_groups), ring, pid, run_id, fin > 0)
 
 
 @gluon.jit(do_not_specialize={list(DO_NOT_SPECIALIZE)!r})

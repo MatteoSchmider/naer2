@@ -760,9 +760,9 @@ def _merge_segments(rec_time, rec0, cell0, cur, nmv, dcls, cv, s_arr, m_t, m_src
 @gluon.jit
 def _unpack(f, m, base, n_take, s_off, m_t, m_lo, m_n, m_src, s_ltp, s_atp, STREAM: gl.constexpr,
             GROUP_SIZE: gl.constexpr, STAGE_W: gl.constexpr):
-    """Link f of a batch (its records' links side by side, from base): its target, weight, time word and source
-    word -- its record by a search over the records' first links (s_off), its link the record's first + its
-    place, its target from the connection's topology."""
+    """Link f of a batch (its records' links side by side, from base): its target, weight, record (its index in
+    the block: its time word m_t's, _entry_time) and source word -- its record by a search over the records'
+    first links (s_off), its link the record's first + its place, its target from the connection's topology."""
     fa = base + f
     r = _search(s_off, fa, 0, n_take, STREAM)
     link = m_lo.gather(r, 0) + (fa - s_off.gather(r, 0))
@@ -773,7 +773,7 @@ def _unpack(f, m, base, n_take, s_off, m_t, m_lo, m_n, m_src, s_ltp, s_atp, STRE
         w = gl.load(s_atp.gather(conn, 0).to(gl.pointer_type(gl.float32)) + link, mask=m, other=0.0)
     else:
         w = gl.zeros_like(f).to(gl.float32)
-    return t, w, m_t.gather(r, 0), m_src.gather(r, 0)
+    return t, w, r, m_src.gather(r, 0)
 
 
 @gluon.jit
@@ -859,7 +859,7 @@ def _walk_batch(n_take, m_t, m_src, m_lo, m_n, s_off, ib_w, ib_a, ib_t, b_cnt, b
                     dst = gl.where(m, rank * NO + o, QL - 32 + fl % 32)
                 ib_w.scatter(w, dst, 0)
                 if TIMES:
-                    ib_a.scatter(a, dst, 0)
+                    ib_a.scatter(a.to(gl.uint8), dst, 0)
                 if OW > 1:  # (an owner's list: each entry its target)
                     ib_t.scatter(t, dst, 0)
                 if LOG:  # (each entry's source, for the delivery log)
@@ -902,7 +902,7 @@ def _walk_batch(n_take, m_t, m_src, m_lo, m_n, s_off, ib_w, ib_a, ib_t, b_cnt, b
             # here) the batch's last record past it: the records come in time order, so nothing later is at it
             has0 = cnt_l > 0
             if TIMES:
-                tm0 = ib_a.gather(gl.where(has0, st_l, 0), 0) * T_A + tk
+                tm0 = _entry_time(ib_a, m_t, gl.where(has0, st_l, 0)) * T_A + tk
                 in_b = (rq < n_take) & (offv < base + n_links) & (ends > base)
                 t_last = gl.max(gl.where(in_b, mtv * T_A + tk, float("-inf")), axis=0)
             else:  # (every entry at tk)
@@ -913,7 +913,7 @@ def _walk_batch(n_take, m_t, m_src, m_lo, m_n, s_off, ib_w, ib_a, ib_t, b_cnt, b
                 state = SEND1(state, flush, pend_t, gl.zeros_like(pend_t), 0, ectx, nodes)
             pend = pend & ~flush
         if VEC:  # (U entries of each thread's owner at once, each picked in registers; steps none below)
-            state = _steps_vec(depth, ib_t, ib_w, ib_a, ib_s, b_cnt, state, lane, mask, nodes, ectx, RECEIVE,
+            state = _steps_vec(depth, ib_t, ib_w, ib_a, m_t, ib_s, b_cnt, state, lane, mask, nodes, ectx, RECEIVE,
                                T_A, tk, TIMES, LOG, log_ptr, log_e, log_cap, k_log, GROUP_SIZE, NUM_WARPS, OW, NO,
                                U, SPT, QL, LN)
             depth = 0
@@ -923,7 +923,7 @@ def _walk_batch(n_take, m_t, m_src, m_lo, m_n, s_off, ib_w, ib_a, ib_t, b_cnt, b
                 # between them -- then its per-delivery send once, SEND1)
                 first = (pk < cnt_l) & mask
                 if TIMES:
-                    tm = ib_a.gather(gl.where(first, st_l + pk * SK, 0), 0) * T_A + tk
+                    tm = _entry_time(ib_a, m_t, gl.where(first, st_l + pk * SK, 0)) * T_A + tk
                 else:  # (every entry at tk)
                     tm = gl.zeros_like(lane).to(gl.float32) + tk
                 hit = first
@@ -931,11 +931,11 @@ def _walk_batch(n_take, m_t, m_src, m_lo, m_n, s_off, ib_w, ib_a, ib_t, b_cnt, b
                     idx = gl.where(hit, st_l + pk * SK, 0)
                     state = RECV1(state, hit, tm, ib_w.gather(idx, 0), 0, ectx, nodes)
                     if LOG:
-                        _log_links(hit, idx, ib_a, ib_s, nodes, log_ptr, log_e, log_cap, k_log)
+                        _log_links(hit, idx, ib_a, m_t, ib_s, nodes, log_ptr, log_e, log_cap, k_log)
                     pk = pk + hit.to(gl.int32)
                     more = hit & (pk < cnt_l)
                     if TIMES:
-                        hit = more & (ib_a.gather(gl.where(more, st_l + pk * SK, 0), 0) * T_A + tk == tm)
+                        hit = more & (_entry_time(ib_a, m_t, gl.where(more, st_l + pk * SK, 0)) * T_A + tk == tm)
                     else:
                         hit = more
                 if SEND1 is not None:
@@ -950,19 +950,19 @@ def _walk_batch(n_take, m_t, m_src, m_lo, m_n, s_off, ib_w, ib_a, ib_t, b_cnt, b
                 idx = gl.where(on, st_l + k * SK, 0)
                 hit = on & (ib_t.gather(idx, 0) == lane)
                 if TIMES:
-                    tm = ib_a.gather(idx, 0) * T_A + tk
+                    tm = _entry_time(ib_a, m_t, idx) * T_A + tk
                 else:  # (every entry at tk)
                     tm = gl.zeros_like(lane).to(gl.float32) + tk
                 state = RECEIVE(state, hit, tm, ib_w.gather(idx, 0), 0, ectx, nodes)
                 if LOG:
-                    _log_links(hit, idx, ib_a, ib_s, nodes, log_ptr, log_e, log_cap, k_log)
+                    _log_links(hit, idx, ib_a, m_t, ib_s, nodes, log_ptr, log_e, log_cap, k_log)
         gl.barrier()
         base = base + n_links
     return state, pend, pend_t
 
 
 @gluon.jit
-def _steps_vec(depth, ib_t, ib_w, ib_a, ib_s, b_cnt, state, lane, mask, nodes, ectx, RECEIVE: gl.constexpr,
+def _steps_vec(depth, ib_t, ib_w, ib_a, m_t, ib_s, b_cnt, state, lane, mask, nodes, ectx, RECEIVE: gl.constexpr,
                T_A: gl.constexpr, tk, TIMES: gl.constexpr, LOG: gl.constexpr, log_ptr, log_e, log_cap, k_log,
                GROUP_SIZE: gl.constexpr, NUM_WARPS: gl.constexpr, OW: gl.constexpr, NO: gl.constexpr,
                U: gl.constexpr, SPT: gl.constexpr, QL: gl.constexpr, LN: gl.constexpr):
@@ -976,7 +976,7 @@ def _steps_vec(depth, ib_t, ib_w, ib_a, ib_s, b_cnt, state, lane, mask, nodes, e
     SMU: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [1, 0])
     tv = ib_t.reinterpret(gl.int32, [QL // U, U], SMU)
     wv = ib_w.reinterpret(gl.float32, [QL // U, U], SMU)
-    av = ib_a.reinterpret(gl.float32, [QL // U, U], SMU)
+    av = ib_a.reinterpret(gl.uint8, [QL // U, U], SMU)  # (each entry's record: _entry_time)
     th = gl.arange(0, L, layout=gl.SliceLayout(1, LU))
     uc = gl.arange(0, U, layout=gl.SliceLayout(0, LU))
     own_t = (th * SPT) // OW  # (each thread's owner: its first neuron's)
@@ -987,19 +987,20 @@ def _steps_vec(depth, ib_t, ib_w, ib_a, ib_s, b_cnt, state, lane, mask, nodes, e
         tg = tv.gather(rows, 0)
         wg = wv.gather(rows, 0)
         if TIMES:
-            ag = av.gather(rows, 0)
+            ag = av.gather(rows, 0).to(gl.int32)
         for u in gl.static_range(U):
             sel = uc[None, :] == u
             t_u = gl.where(g * U + u < cnt_t, gl.sum(gl.where(sel, tg, 0), axis=1), -1)  # (past its count: none)
             hit = mask & (_per_neuron(t_u, L, SPT, GROUP_SIZE, LS, LN) == lane)
             w_n = _per_neuron(gl.sum(gl.where(sel, wg, 0.0), axis=1), L, SPT, GROUP_SIZE, LS, LN)
             if TIMES:
-                tm = _per_neuron(gl.sum(gl.where(sel, ag, 0.0), axis=1), L, SPT, GROUP_SIZE, LS, LN) * T_A + tk
+                a_u = m_t.gather(gl.sum(gl.where(sel, ag, 0), axis=1), 0)
+                tm = _per_neuron(a_u, L, SPT, GROUP_SIZE, LS, LN) * T_A + tk
             else:  # (every entry at tk)
                 tm = gl.zeros_like(lane).to(gl.float32) + tk
             state = RECEIVE(state, hit, tm, w_n, 0, ectx, nodes)
             if LOG:
-                _log_links(hit, (g * NO + own) * U + u, ib_a, ib_s, nodes, log_ptr, log_e, log_cap, k_log)
+                _log_links(hit, (g * NO + own) * U + u, ib_a, m_t, ib_s, nodes, log_ptr, log_e, log_cap, k_log)
     return state
 
 
@@ -1067,7 +1068,7 @@ def _place(n_links, base, n_take, s_off, m_t, m_lo, m_n, m_src, s_ltp, s_atp, ib
         dst = gl.where(m, slot, QL - 32 + fl % 32)
         ib_w.scatter(w, dst, 0)
         if TIMES:
-            ib_a.scatter(a, dst, 0)
+            ib_a.scatter(a.to(gl.uint8), dst, 0)
         if OW > 1:  # (an owner's list: each entry its target)
             ib_t.scatter(t, dst, 0)
         if LOG:  # (each entry's source, for the delivery log)
@@ -1078,7 +1079,7 @@ def _place(n_links, base, n_take, s_off, m_t, m_lo, m_n, m_src, s_ltp, s_atp, ib
 
 
 @gluon.jit
-def _log_links(hit, idx, ib_a, ib_s, nodes, log_ptr, log_e, log_cap, k_log):
+def _log_links(hit, idx, ib_a, m_t, ib_s, nodes, log_ptr, log_e, log_cap, k_log):
     """The delivery log (tests): every link delivered on the lanes hit, its record -- (slot, connection,
     source, target) and its time word -- in delivery order per target."""
     srcword = ib_s.gather(idx, 0)
@@ -1090,7 +1091,14 @@ def _log_links(hit, idx, ib_a, ib_s, nodes, log_ptr, log_e, log_cap, k_log):
     gl.store(rec + 1, srcword >> 24, mask=lw)
     gl.store(rec + 2, srcword & 0xFFFFFF, mask=lw)
     gl.store(rec + 3, nodes, mask=lw)
-    gl.store(log_e + at_log, ib_a.gather(idx, 0), mask=lw)
+    gl.store(log_e + at_log, _entry_time(ib_a, m_t, idx), mask=lw)
+
+
+@gluon.jit
+def _entry_time(ib_a, m_t, idx):
+    """Owner-list entries' time words: their records' (ib_a: each entry's record in the block, a byte -- a
+    quarter of a time word's shared memory: Brunel's delivery 6 KiB less, 2026-12-02)."""
+    return m_t.gather(ib_a.gather(idx, 0).to(gl.int32), 0)
 
 
 @gluon.jit
@@ -1492,7 +1500,9 @@ def _deliver(state, pid, n_groups, plan, n_conns, ring, k_lo, k_hi, offs, lane, 
     m_n = gl.allocate_shared_memory(gl.int32, [STREAM], SM)
     s_off = gl.allocate_shared_memory(gl.int32, [STREAM], SM)
     ib_w = gl.allocate_shared_memory(gl.float32, [QL], SM)
-    ib_a = gl.allocate_shared_memory(gl.float32, [QL], SM)
+    # (an entry's record in the block, a byte: _entry_time)
+    gl.static_assert(STREAM <= 256, "a block's records index a byte (ib_a)")
+    ib_a = gl.allocate_shared_memory(gl.uint8, [QL], SM)
     b_cnt = gl.allocate_shared_memory(gl.int32, [GROUP_SIZE], SM)
     b_start = gl.allocate_shared_memory(gl.int32, [GROUP_SIZE], SM)
     b_run = gl.allocate_shared_memory(gl.int32, [GROUP_SIZE], SM)

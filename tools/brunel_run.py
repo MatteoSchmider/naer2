@@ -1,6 +1,6 @@
 """Brunel (2000) model A (test/networks/Brunel): a run's rates, ISI irregularity and synchrony, and its speed.
 
-    python tools/brunel_run.py [--N=12500] [--K=...] [--T=400] [--flight=0.25] [--graph [--window=100] [--owner=OW]]
+    python tools/brunel_run.py [--N=12500] [--K=...] [--T=400] [--flight=0.25] [--graph [--window=100] [--owner=OW] [--maxnreg=R]]
                                [--unfused]
 
 --owner: delivery's owner width for the queue populations (PopulationRuntime.owner_width). --graph: captured
@@ -58,10 +58,12 @@ print(f"build {t_build:.1f} s (topologies), first {'window' if GRAPH else 'step'
       f"topologies, runtimes, compile); "
       f"{links / 1e9:.3f} G links ({recurrent / 1e9:.3f} G recurrent); "
       f"GPU memory {torch.cuda.max_memory_allocated() / 2**30:.1f} GiB")
-if GRAPH and "owner" in opts:  # (delivery's owner width for the queue populations: compiled in the warm-up)
+if GRAPH and ("owner" in opts or "maxnreg" in opts):  # (compiled in the warm-up)
     for p in pops.values():
-        if p.runtime.queues:
+        if "owner" in opts and p.runtime.queues:  # (delivery's owner width for the queue populations)
             p.runtime.owner_width = int(opts["owner"])
+        if "maxnreg" in opts:  # (a probe only: NVIDIA's registers a thread at most -- what an occupancy would give)
+            p.runtime.maxnreg = int(opts["maxnreg"])
     network.executor.fused, network.executor.graphs = None, {}
 if GRAPH:
     def windows(t_end):
