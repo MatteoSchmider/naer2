@@ -267,3 +267,16 @@ sources on slots; test_early_return[slotted] passes -- it expected every target 
 per-link delays (0.2, 0.3) spread the heavy inputs over two (now from the delays: round 2 or 3). Kernel cost:
 none -- PD14 GPU 20.4/20.4 us a round against (b)'s 20.5/20.4, Brunel 10k 341 / 50k 530 against 374 / 527
 (noise; Brunel's queues don't see the change).
+
+**A time's inputs across batches (2026-12-02, a fix).** The per-time send (OW = 1, SEND1: a neuron's threshold
+after all its inputs at one time, D-2 -- exact ties, BRUNEL.md) ran per batch: a time's records past a batch
+-- a tied volley past a merge block (STREAM - 32 records; ties: the lower connection first, so E's records in one
+block, I's in the next), or past a batch's links (QL - 32), or a slot's -- had the send run between them, on
+the excitation alone. Brunel 60k (seed 0) ran from 12 Hz into every neuron firing every 3 ms at ~555 ms: one
+volley of ~1460 E + 360 I spikes at one instant (~1800 records a group at one arrival); the time-driven
+reference (tools/brunel_reference.py --shared, N 60000, dt 0.1) stays at 12 Hz for 1.5 s. Now a neuron's LAST
+time in a batch waits (`_walk_batch`: pend, pend_t): sent at a later batch's start once the neuron's first input
+there is at another time, or -- no input of it there -- that batch's last record is past it (records in time
+order), joined by a first input at its time; the delivery's end sends the rest. Test:
+test_a_queue_neuron_sends_once_its_inputs_at_one_time_are_in[over batches] (600 sources a connection, ~360
+records a group at one time). Brunel 60k seed 0 stays at 10-14 Hz.

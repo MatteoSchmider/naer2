@@ -137,7 +137,10 @@ Open points by priority. Sizes: **S** hours, **M** a day or two, **L** a project
 - **D-2 send runs after every delivery** (rooted at the target lane) and
   once more after update -- only where the delivery can change send's
   outcome: the connection's receive writes a node attr send reads
-  (`ReadMemberFinder`). PD14_neuron: no per-delivery send.
+  (`ReadMemberFinder`). PD14_neuron: no per-delivery send. With one owner
+  a neuron (OW = 1), once per neuron and time, after all its inputs at that
+  time -- across batches too (2026-12-02: a tied volley past a batch ran it
+  early, Brunel 60k's runaway; SPIKES.md).
 - **D-3 any number of spikes per neuron and run** (n2.spike() in receive,
   in the per-delivery send, at several send sites) -- revised 2026-11-22:
   inside delivery each spike goes straight into the run's history (one

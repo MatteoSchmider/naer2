@@ -34,8 +34,10 @@ D, T0 = 1.5, 50.0
 
 t_build = time.time()
 from test.networks.Brunel import description
-desc = dict(description, **({"ring_in_flight": FLIGHT} if FLIGHT is not None else {}))
-network, pops = build(N, K=K, desc=desc)
+network, pops = build(N, K=K, desc=description)
+if FLIGHT is not None:  # (a population's setting, read when its runtime connects: before the first run)
+    for p in pops.values():
+        p.ring_in_flight = FLIGHT
 if UNFUSED:
     network.fuse_rounds = False
 t_build = time.time() - t_build
@@ -83,6 +85,43 @@ if GRAPH:
     import resource
     print(f"memory: GPU peak {torch.cuda.max_memory_allocated() / 2**30:.1f} GiB, host peak "
           f"{resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20:.1f} GiB")
+    # the fused kernel: what fits on the GPU at once against the round's programs (waves)
+    fused = network.executor.fused_round()
+    if fused is not None:
+        import ctypes
+        c, props = fused.compiled, torch.cuda.get_device_properties(0)
+        warps = c.metadata.num_warps
+        # the driver's own count (shared memory as the launch's dynamic size; its per-block reservation, 1 KiB on
+        # sm_80+, counted -- a quotient of the sizes alone misses it: 3 x 32.7 KiB "fit" 100 KiB, 3 x 33.7 don't)
+        per_sm = ctypes.c_int(0)
+        ctypes.CDLL("libcuda.so.1").cuOccupancyMaxActiveBlocksPerMultiprocessor(
+            ctypes.byref(per_sm), ctypes.c_void_p(c.function), 32 * warps, ctypes.c_size_t(c.metadata.shared))
+        fit = per_sm.value * props.multi_processor_count
+        progs = {k: p.runtime.n_groups for k, p in pops.items()}
+        print(f"kernel: {c.n_regs} registers ({c.n_spills} spills), {c.metadata.shared / 1024:.1f} KiB shared -> "
+              f"{per_sm.value} a multiprocessor, {fit} programs at once; programs {progs} (E + I {progs['E'] + progs['I']})")
+    # the activity right after the timed pass (untimed): --sample ms in windows short enough that every run's
+    # history header is still there when the window ends (a run's slot readable for K - 2 further runs:
+    # naer2/history.py) -- each run's spike count, the header's word 2
+    SAMPLE = float(opts.get("sample", 150.0))
+    depth = min(p.runtime.history.K for p in pops.values())
+    counts, seen = {k: [] for k in pops}, {k: set() for k in pops}
+    for k, p in pops.items():  # (the runs before the sample)
+        seen[k] = {r for r, _ in p.runtime.history.header[:, [0, 2]].tolist()}
+    t_end = network.t + SAMPLE
+    while network.t < t_end - 1e-6:
+        if not network.run_graph(max_launches=max(depth - 2, 1)):
+            break
+        torch.cuda.synchronize()
+        for k, p in pops.items():
+            for r, n in p.runtime.history.header[:, [0, 2]].tolist():
+                if r > 0 and r not in seen[k]:  # (0: a slot cleared ahead for its next run)
+                    seen[k].add(r)
+                    counts[k].append(n)
+    rates = {k: sum(v) / len(pops[k].shape) / (SAMPLE / 1000) for k, v in counts.items()}
+    print(f"activity over the next {SAMPLE:.0f} ms: " + ", ".join(
+        f"{k} {rates[k]:.1f} Hz (most in a run: {max(v, default=0) / len(pops[k].shape):.1%} of its neurons, "
+        f"{len(v)} runs)" for k, v in counts.items()))
     sys.exit(0)
 t0, t = time.time(), D
 while t < T - 1e-9:

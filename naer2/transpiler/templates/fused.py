@@ -778,7 +778,7 @@ def _unpack(f, m, base, n_take, s_off, m_t, m_lo, m_n, m_src, s_ltp, s_atp, STRE
 
 @gluon.jit
 def _walk_batch(n_take, m_t, m_src, m_lo, m_n, s_off, ib_w, ib_a, ib_t, b_cnt, b_start, b_run, b_tmp, b_kc, s_atp,
-                s_ltp, state, lane, mask, pid, ectx, RECEIVE: gl.constexpr, RECV1: gl.constexpr, SEND1: gl.constexpr,
+                s_ltp, state, pend, pend_t, lane, mask, pid, ectx, RECEIVE: gl.constexpr, RECV1: gl.constexpr, SEND1: gl.constexpr,
                 GROUP_SIZE: gl.constexpr, STREAM: gl.constexpr, NUM_WARPS: gl.constexpr, STAGE_W: gl.constexpr,
                 OW: gl.constexpr, T_A: gl.constexpr, tk, LOG: gl.constexpr, ib_s, log_ptr, log_e,
                 log_cap, k_log, QL: gl.constexpr, U: gl.constexpr, SPT: gl.constexpr):
@@ -801,7 +801,13 @@ def _walk_batch(n_take, m_t, m_src, m_lo, m_n, s_off, ib_w, ib_a, ib_t, b_cnt, b
       list's start + k.
     OW = 1: a neuron's inbox -- its inputs at one time received one by one, then its per-delivery send once
     (RECV1, SEND1); OW > 1: an owner's list of its neurons' links, each entry its target (ib_t), received and
-    sent per entry (RECEIVE). state: the program's neuron layout (lane)."""
+    sent per entry (RECEIVE). state: the program's neuron layout (lane).
+    A time's inputs can span batches (a slot's or a tied volley's records past a batch, or a merge block: the
+    queues' ties, the lower connection first -- E's records in one, I's in the next): a neuron's LAST time in a
+    batch isn't known to be complete, so its send waits (pend, at pend_t) -- sent at a later batch's start once
+    the neuron's first input there is at another time, or (no input of it there) that batch's last record is
+    past it (the records in time order); a first input at its time joins it; the delivery's end sends what
+    still waits (_deliver). Returns (state, pend, pend_t)."""
     LV: gl.constexpr = gl.BlockedLayout([1], [32], [NUM_WARPS], [0])
     L: gl.constexpr = 32 * NUM_WARPS
     NO: gl.constexpr = GROUP_SIZE // OW
@@ -825,6 +831,8 @@ def _walk_batch(n_take, m_t, m_src, m_lo, m_n, s_off, ib_w, ib_a, ib_t, b_cnt, b
     # one time in one batch: its per-delivery send after them, D-2) -- but a record longer than a batch, split
     # (a link's record by search, _unpack: a batch any link range)
     ends = offv + nv
+    if TIMES and OW == 1 and SEND1 is not None:  # (the records' times: the waiting sends' check, below)
+        mtv = m_t.gather(rq, 0)
     base = gl.to_tensor(0)
     while base < total:
         nxt = gl.max(gl.where((ends > base) & (ends <= base + CAP), ends, base), axis=0)
@@ -889,6 +897,21 @@ def _walk_batch(n_take, m_t, m_src, m_lo, m_n, s_off, ib_w, ib_a, ib_t, b_cnt, b
             SK: gl.constexpr = 1
         nodes = pid * GROUP_SIZE + lane
         pk = gl.zeros_like(lane)
+        if OW == 1 and SEND1 is not None:
+            # a waiting send: now if its time is over -- the neuron's first input here at another time, or (none
+            # here) the batch's last record past it: the records come in time order, so nothing later is at it
+            has0 = cnt_l > 0
+            if TIMES:
+                tm0 = ib_a.gather(gl.where(has0, st_l, 0), 0) * T_A + tk
+                in_b = (rq < n_take) & (offv < base + n_links) & (ends > base)
+                t_last = gl.max(gl.where(in_b, mtv * T_A + tk, float("-inf")), axis=0)
+            else:  # (every entry at tk)
+                tm0 = gl.zeros_like(lane).to(gl.float32) + tk
+                t_last = tk
+            flush = pend & mask & gl.where(has0, tm0 != pend_t, t_last > pend_t)
+            if gl.max(flush.to(gl.int32), axis=0) > 0:
+                state = SEND1(state, flush, pend_t, gl.zeros_like(pend_t), 0, ectx, nodes)
+            pend = pend & ~flush
         if VEC:  # (U entries of each thread's owner at once, each picked in registers; steps none below)
             state = _steps_vec(depth, ib_t, ib_w, ib_a, ib_s, b_cnt, state, lane, mask, nodes, ectx, RECEIVE,
                                T_A, tk, TIMES, LOG, log_ptr, log_e, log_cap, k_log, GROUP_SIZE, NUM_WARPS, OW, NO,
@@ -916,7 +939,11 @@ def _walk_batch(n_take, m_t, m_src, m_lo, m_n, s_off, ib_w, ib_a, ib_t, b_cnt, b
                     else:
                         hit = more
                 if SEND1 is not None:
-                    state = SEND1(state, first, tm, gl.zeros_like(tm), 0, ectx, nodes)
+                    # a later time follows in this batch: this one's inputs are all in -- else it waits (pend)
+                    done = first & (pk < cnt_l)
+                    state = SEND1(state, done, tm, gl.zeros_like(tm), 0, ectx, nodes)
+                    pend = gl.where(first, first & ~done, pend)
+                    pend_t = gl.where(first & ~done, tm, pend_t)
             else:
                 # (each owner's next entry, read by its neurons: received by its target)
                 on = (k < cnt_l) & mask
@@ -931,7 +958,7 @@ def _walk_batch(n_take, m_t, m_src, m_lo, m_n, s_off, ib_w, ib_a, ib_t, b_cnt, b
                     _log_links(hit, idx, ib_a, ib_s, nodes, log_ptr, log_e, log_cap, k_log)
         gl.barrier()
         base = base + n_links
-    return state
+    return state, pend, pend_t
 
 
 @gluon.jit
@@ -1455,7 +1482,8 @@ def _deliver(state, pid, n_groups, plan, n_conns, ring, k_lo, k_hi, offs, lane, 
     # a batch's records as staged (m_*: time word, source word, first link, links), their links' offsets, the
     # owner lists (ib_*), the partition's counts; a batch up to QL links (Brunel: ~25 a segment, PD14 ~1.6)
     # (the dumps inside, their last 32 words: shared memory limits the programs per multiprocessor here --
-    # Brunel on the 4090, 48.7 -> 28.7 KiB with the inboxes', 2 -> 3, 2026-11-30)
+    # Brunel on the 4090, 48.7 -> 32.7 KiB with the inboxes' (2026-11-30), -> 28.7 with b_shared below: 2 -> 3
+    # programs, the 1 KiB the driver reserves per program counted -- 3 x 32.7 KiB "fit" 100 KiB, 3 x 33.7 don't)
     # (a few-owner batch: QL // owners links at most, the lists interleaved -- a slot's block whole)
     QL: gl.constexpr = QLC if QUEUES else (4 * STREAM if GROUP_SIZE // OW <= 16 else 2 * STREAM)
     m_t = gl.allocate_shared_memory(gl.float32, [STREAM], SM)
@@ -1469,8 +1497,18 @@ def _deliver(state, pid, n_groups, plan, n_conns, ring, k_lo, k_hi, offs, lane, 
     b_start = gl.allocate_shared_memory(gl.int32, [GROUP_SIZE], SM)
     b_run = gl.allocate_shared_memory(gl.int32, [GROUP_SIZE], SM)
     b_tmp = gl.allocate_shared_memory(gl.int32, [32 * NUM_WARPS], SM)
-    if GROUP_SIZE // OW > 16:  # (many owners: _rank_equal's counts per warp and owner, _place)
-        b_kc = gl.allocate_shared_memory(gl.int32, [NUM_WARPS * GROUP_SIZE], SM)
+    # many owners: _rank_equal's counts per warp and owner (_place); QUEUES: the merge's candidates' arrivals per
+    # queue (s_arr) -- ONE buffer, never live at once (the merge writes all of s_arr first and reads it only
+    # itself, a barrier at its end; the walk's ranks come after, a barrier after the walk): Brunel's delivery 4 KiB
+    # less, 3 programs a multiprocessor on the 4090 instead of 2 (with each one's 1 KiB reserved: 2026-12-02)
+    NKC: gl.constexpr = NUM_WARPS * GROUP_SIZE if GROUP_SIZE // OW > 16 else 0
+    NARR: gl.constexpr = MAX_CONNS * STREAM if QUEUES else 0
+    if NKC > 0 or NARR > 0:
+        b_shared = gl.allocate_shared_memory(gl.int32, [NKC if NKC > NARR else NARR], SM)
+    else:  # placeholder, never touched
+        b_shared = b_tmp
+    if NKC > 0:
+        b_kc = b_shared.slice(0, NKC)
     else:  # placeholder, never touched
         b_kc = b_tmp
     if OW > 1:
@@ -1481,13 +1519,16 @@ def _deliver(state, pid, n_groups, plan, n_conns, ring, k_lo, k_hi, offs, lane, 
         ib_s = gl.allocate_shared_memory(gl.int32, [QL], SM)
     else:  # placeholder, never touched
         ib_s = b_tmp
-    if QUEUES:  # the merge's candidates' arrivals per queue, each connection's (one) delay
-        s_arr = gl.allocate_shared_memory(gl.float32, [MAX_CONNS * STREAM], SM)
+    if QUEUES:  # the merge's candidates' arrivals per queue (b_shared's), each connection's (one) delay
+        s_arr = b_shared.slice(0, NARR).reinterpret(gl.float32, [NARR], SM)
         cv = gl.arange(0, MAX_CONNS, layout=LV)
         dcls = gl.load((plan + 20 * n_conns + cv).to(gl.pointer_type(gl.float32)), mask=cv < n_conns, other=0.0)
     gl.barrier()
     tp = gl.load(top + pid)  # the group's free-stack top through the delivery, stored once at its end
     lost_v = gl.load(lost)
+    # each neuron's per-delivery send waiting for its time's last inputs, and that time (_walk_batch)
+    pend = gl.zeros_like(lane) != 0
+    pend_t = gl.zeros_like(lane).to(gl.float32)
     if QUEUES:
         # the queues' segment records merged by arrival, a block at a time, until nothing more arrives before
         # t_cut -- each record's time word its arrival
@@ -1505,8 +1546,9 @@ def _deliver(state, pid, n_groups, plan, n_conns, ring, k_lo, k_hi, offs, lane, 
             more = nq
             if TRACE:
                 n_ev = mark(trace, n_ev, 5, nq, TRACE_CAP)
-            state = _walk_batch(nq, m_t, m_src, m_lo, m_n, s_off, ib_w, ib_a, ib_t, b_cnt, b_start, b_run, b_tmp,
-                                b_kc, s_atp, s_ltp, state, lane, mask, pid, ectx, RECEIVE, RECV1, SEND1, GROUP_SIZE,
+            state, pend, pend_t = _walk_batch(
+                                nq, m_t, m_src, m_lo, m_n, s_off, ib_w, ib_a, ib_t, b_cnt, b_start, b_run, b_tmp,
+                                b_kc, s_atp, s_ltp, state, pend, pend_t, lane, mask, pid, ectx, RECEIVE, RECV1, SEND1, GROUP_SIZE,
                                 STREAM, NUM_WARPS, STAGE_W, OW, 1.0, 0.0, LOG, ib_s, log_ptr, log_e,
                                 log_cap, k_lo, QL, U, SPT)
             if TRACE:
@@ -1541,8 +1583,9 @@ def _deliver(state, pid, n_groups, plan, n_conns, ring, k_lo, k_hi, offs, lane, 
                                    N_SLOTS, BLOCK, nb)
                 if TRACE:
                     n_ev = mark(trace, n_ev, 5, nq, TRACE_CAP)
-                state = _walk_batch(nq, m_t, m_src, m_lo, m_n, s_off, ib_w, ib_a, ib_t, b_cnt, b_start, b_run,
-                                    b_tmp, b_kc, s_atp, s_ltp, state, lane, mask, pid, ectx, RECEIVE, RECV1, SEND1,
+                state, pend, pend_t = _walk_batch(
+                                    nq, m_t, m_src, m_lo, m_n, s_off, ib_w, ib_a, ib_t, b_cnt, b_start, b_run,
+                                    b_tmp, b_kc, s_atp, s_ltp, state, pend, pend_t, lane, mask, pid, ectx, RECEIVE, RECV1, SEND1,
                                     GROUP_SIZE, STREAM, NUM_WARPS, STAGE_W, OW, T_A, tk, LOG, ib_s, log_ptr,
                                     log_e, log_cap, k, QL, U, SPT)
                 if TRACE:
@@ -1563,6 +1606,9 @@ def _deliver(state, pid, n_groups, plan, n_conns, ring, k_lo, k_hi, offs, lane, 
             gl.store(run_count + cell, 0)
         # the group's stats word: that need (the run's status, the sizer's keep: RingSizer.follow)
         gl.store(stats + 2 * pid + 1, need)
+    if OW == 1 and SEND1 is not None:  # the sends still waiting: their times' inputs are all in now
+        if gl.max((pend & mask).to(gl.int32), axis=0) > 0:
+            state = SEND1(state, pend & mask, pend_t, gl.zeros_like(pend_t), 0, ectx, pid * GROUP_SIZE + lane)
     gl.store(top + pid, tp)
     if TRACE:
         n_ev = mark(trace, n_ev, 7, 0, TRACE_CAP)

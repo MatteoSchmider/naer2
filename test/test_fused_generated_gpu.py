@@ -781,15 +781,20 @@ def _threshold_reference(inputs, n, per_time):
     return fires, V
 
 
-def test_a_queue_neuron_sends_once_its_inputs_at_one_time_are_in():
-    """Excitation (+1.5) and inhibition (-1.0) arriving at one time (two connections, one delay, sources firing
-    at their windows' starts): a neuron's threshold, checked in its per-delivery send, sees both -- +0.5, no
-    spike -- as it would with the inputs summed (exact ties: Brunel's runaway excitation when E won, TODO.md);
-    a per-link send would fire on the excitation first. Every neuron's spikes and V against a host reference."""
-    a, b = PD14_neuron(K_cortical=2000) * 30, PD14_neuron(K_cortical=2000) * 30
+@pytest.mark.parametrize("n_src, weights", [(30, [1.5, -1.0]), (600, [0.125, -0.09375])],
+                         ids=["one batch", "over batches"])
+def test_a_queue_neuron_sends_once_its_inputs_at_one_time_are_in(n_src, weights):
+    """Excitation and inhibition arriving at one time (two connections, one delay, sources firing at their
+    windows' starts): a neuron's threshold, checked in its per-delivery send, sees both -- below 1, no spike --
+    as it would with the inputs summed (exact ties: Brunel's runaway excitation when E won, TODO.md); a per-link
+    send would fire on the excitation first. 30 sources a connection: a time's records in one batch; 600 (~180
+    firing each): ~360 records a group at one time, past a merge block (STREAM - 32) -- the time's E records in
+    one batch, its I records in the next (ties: the lower connection first), its send only after both (Brunel
+    at 60k ran away from one such volley, 2026-12-02). Weights binary fractions: V exact. Every neuron's spikes
+    and V against a host reference."""
+    a, b = PD14_neuron(K_cortical=2000) * n_src, PD14_neuron(K_cortical=2000) * n_src
     dst = _fires_at_one() * 300
     conns = [x >> PD14_connection(0.1) >> dst for x in (a, b)]
-    weights = [1.5, -1.0]
     gen, fired = _run_queues(dst, conns, [0.2, 0.2], uniform=True, weights=weights)
     assert gen.queues
     inputs = [(arr, c, weights[c], j) for arr, c, _, j in _arrivals(conns, [0.2, 0.2], fired)]

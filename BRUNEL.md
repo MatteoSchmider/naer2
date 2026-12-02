@@ -92,3 +92,45 @@ Order (2026-11-22): 1, 3, 2, 4, 5 -- the user's turn between every step.
    - **while loops** (the Poisson source: every spike of a run in one loop): lowered by IfTransformer to a masked
      loop while any lane's condition holds; its spike sites emit where they stand, random.* inside keys on the
      iteration (test_while_lowering.py).
+
+## Brunel at scale (2026-12-02, the 4090)
+
+`tools/brunel_run.py --N=... --graph`: 450 ms in captured windows of 100 rounds after a 450 ms warm-up, nothing
+read back; then 150 ms sampled for each population's activity (every run's spike count, untimed). The instance's
+container holds 27 GiB of host memory: 120k (2.59 G links: GPU peak 13.2 GiB, host peak 25.8 GiB) is the largest
+that builds; 130k was killed in construction. Memory per link has halved since 11-22 (GPU ~5 B, host ~10 B).
+
+| N | links | ms wall per sim. ms | us a round | E rate (largest run) | E + I programs (384 fit) |
+|---|---|---|---|---|---|
+| 10k | 0.02 G | 0.26 | 388 | 45.0 Hz (13.7%) | 40 |
+| 20k | 0.07 G | 0.30 | 456 | 27.8 Hz | 79 |
+| 30k | 0.16 G | 0.32 | 479 | 20.9 Hz | 118 |
+| 40k | 0.29 G | 0.35 | 522 | 17.5 Hz | 157 |
+| 50k | 0.45 G | 0.36 | 539 | 14.8 Hz | 197 |
+| 55k | 0.55 G | 0.42 | 626 | 13.5 Hz | 215 |
+| 60k | 0.65 G | 0.37 | 553 | 13.3 Hz (6.7%) | 235 |
+| 65k | 0.76 G | 0.43 | 644 | 12.1 Hz | 255 |
+| 70k | 0.88 G | 0.38 | 573 | 11.0 Hz | 274 |
+| 80k | 1.15 G | 0.45 | 669 | 10.9 Hz | 313 |
+| 90k | 1.46 G | 0.46 | 690 | 8.9 Hz | 353 |
+| 95k | 1.63 G | 0.46 | 695 | 9.0 Hz | 372 |
+| 100k | 1.80 G | 0.81 | 1208 | 8.1 Hz | 392: two waves |
+| 105k | 1.98 G | 0.75 | 1120 | 8.2 Hz | 412 |
+| 110k | 2.18 G | 0.82 | 1237 | 7.7 Hz | 430 |
+| 120k | 2.59 G | 0.86 | 1294 | 7.8 Hz (4.5%) | 469 |
+
+Against 11-22 (2.8-3.7 ms wall per ms at every size) and 11-30 (0.32 / 0.49 / 1.14 at 10k / 50k / 100k):
+faster than real time up to 95k. Strong scaling (epsilon 0.1) lowers the rates as C_E grows: a round's work
+grows slower than its links. What the curve showed, fixed:
+- **The step is the round's waves**: every E and I program lasts the whole round (P's end within ~10 us), so
+  once they outnumber the programs resident at once, the rest run as a second wave and the round doubles.
+  Resident: 2 a multiprocessor at 32.7 KiB of shared memory -- the driver reserves 1 KiB per program, so three
+  need 101 KiB of the 100 (a quotient of the sizes alone said 3) --, the step between 65k (255) and 70k (274).
+  The merge's candidate arrivals and the walk's rank counts now share one buffer (never live at once: fused.py
+  `b_shared`), 28.7 KiB, 3 a multiprocessor: the step at 95k (372) -> 100k (392). 4 a multiprocessor would take
+  <= 24 KiB (registers allow it: 128).
+- **60k ran away** (seed 0, ~555 ms: from 12 Hz to every neuron firing every 3 ms, ~200 ms a round): a tied
+  volley past a delivery batch ran the per-time send between its E and I records -- the exact-ties problem
+  above, at a batch boundary. Fixed in the walk (SPIKES.md: a time's inputs across batches); the time-driven
+  reference with naer2's shared drive (`tools/brunel_reference.py --N=60000 --T=1500 --dt=0.1 --shared`) stays
+  at 12.0 Hz, CV(ISI) 0.96, as naer2 now does.
