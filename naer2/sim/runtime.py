@@ -14,8 +14,7 @@ arguments, then its constexprs (+ the kernel's own, FusedKernel.consts).
               tensor between runs (same dtype and size)
   connect()   sources (their runtimes) and the SimulationTopology of each
               connection: builds the ring, the watermarks and the plan --
-              the slotted ring for uniform sources only (every source's
-              kernel emits uniformly), queues for any (SPIKES.md)
+              the slotted ring or queues, either for any sources (SPIKES.md)
   run()       one run over [t_start, t_end) in round round_id: the sources'
               runs of earlier rounds taken in, every slot due by
               deliver_until delivered, update, send, emission
@@ -136,13 +135,7 @@ class PopulationRuntime:
         """arena: (block, blocks per group) of the ring (Ring; default: 256-record blocks, the smallest arena --
         a block a slot and one more -- grown to the runs' need). min_delays: per connection its minimum
         delay as the host schedules with it (a gated run's due time; default 0). queues: a queue per connection
-        (n_slots: the connections; fused.py _pull, QUEUES); else the slotted ring, its sources' emission uniform
-        (fused.py _pull). log_cap: the delivery log's records (a development aid; 0: none)."""
-        if not queues and not all(s.uniform_emission for s in sources):
-            raise NotImplementedError(
-                "the slotted ring (per-link delays) takes uniform sources only (bare n2.spike() in send): a source "
-                "emitting at precise times -- a loop, or inside delivery -- needs every incoming connection one "
-                "delay value, its queue (SPIKES.md)")
+        (n_slots: the connections; fused.py _pull, QUEUES); else the slotted ring (any sources: fused.py _pull). log_cap: the delivery log's records (a development aid; 0: none)."""
         self.ledger.judge_pending(wait=True)  # (the old ring's)
         self.queues = queues
         self.ring = Ring(self.n_groups, n_slots, slot_width, self.device,

@@ -48,8 +48,8 @@ The watermark, side runs, `_side_insert`, `_merge_links`, the sequential general
 lost links (one batched pull for every source: it stops a run and reruns it).
 
 Done 2026-11-28: the side runs, `_side_insert`, `_merge_links`, the sequential general pull, the delay classes and
-lost links (every pull stops and reruns). The slotted ring takes uniform sources only for now (non-uniform ones:
-NotImplementedError); its watermark and the uniform contract stay, a check (flag 2).
+lost links (every pull stops and reruns). The slotted ring took uniform sources only until 2026-12-02 (step (c)
+below); its watermark and the uniform contract stay, a check (flag 2) on uniform sources.
 
 ## Order: the producer places, the consumer merges (decided 2026-11-22)
 
@@ -254,3 +254,16 @@ program at trace level 2: the general append's rank and grow check per tile; wit
 there too). Isolated (trace_round,
 level 2) the kernels' spans are the same at the trace's 1 us resolution; the pull's start (its "fresh runs"
 phase, now with the e-group scan) +0.2-0.3 us a program.
+
+**(c), done (2026-12-02).** With one pull and one walk, the slotted ring takes any sources: `connect`'s
+NotImplementedError and the template's rejection of spikes inside delivery on slots (D-3) are gone. A slot's
+records come in stream order -- a non-uniform run's spikes in (e, node) order, runs by earliest e -- not in e
+order across runs; every record of a slot is delivered at the slot's time (D-1), so their order in it is never
+seen as time (a receive that isn't commutative sees it, deterministically). The uniform contract (flag 2,
+the watermark) checks uniform sources only -- a non-uniform pair's window bound is inf in the pull's table, its
+spikes all taken, the watermark over uniform spikes alone. Tests: spikes inside delivery on slots (timed and
+uniform sources, against a host reference at the slots' times), receive times never stepping back with timed
+sources on slots; test_early_return[slotted] passes -- it expected every target past 10 in one run, but its
+per-link delays (0.2, 0.3) spread the heavy inputs over two (now from the delays: round 2 or 3). Kernel cost:
+none -- PD14 GPU 20.4/20.4 us a round against (b)'s 20.5/20.4, Brunel 10k 341 / 50k 530 against 374 / 527
+(noise; Brunel's queues don't see the change).

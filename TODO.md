@@ -64,11 +64,6 @@ Open points by priority. Sizes: **S** hours, **M** a day or two, **L** a project
   names), every name is free; `LOWERING_NAMES` and its guard go.
 - **[M] Group-local link targets as `uint8` / `int16`** (group sizes up to 256 / 65536): 2-4x less target memory at
   billions of synapses -- with `Topology` as tensors.
-- **[L] Non-uniform sources on the slotted ring** (per-link delays and precise spike times: a model with
-  heterogeneous delays and event-driven dynamics): NotImplementedError since the sequential general pull went
-  (2026-11-28); a batched pull for them, deterministic per slot (SPIKES.md). The same model tests D-3 (spikes
-  from receive) and the exact-ties work (Brunel's check moved into send, the batch walk's per-time send; the
-  link walks still per link).
 - **[L] Brunel with STDP** (Morrison et al. 2007, NEST's hpc_benchmark: naer1's main benchmark) -- once edge hooks
   exist.
 
@@ -150,17 +145,15 @@ Open points by priority. Sizes: **S** hours, **M** a day or two, **L** a project
   a per-program buffer -- the history is a flat list in no order, and
   spikes are rare next to links. The history's cap per population
   (`Population.history_cap`, default one spike per neuron and run); a run
-  beyond it loses the rest and check() raises. Queues only (every incoming
-  connection one delay, the batch walk): the slotted walk's variant (a row
-  per warp) was never used and is gone (2026-11-30, kernel complexity); the
-  template rejects a receive that spikes on a slotted ring.
+  beyond it loses the rest and check() raises. Queues and the slotted ring
+  alike (one walk, 2026-12-02): on a slotted ring at the slot's time.
 - **D-4 bare n2.spike() emits at the window's start, t_start** -- inside
   delivery at exactly the delivery time (BRUNEL.md).
 - **D-5 `uniform_emission`** (this population's own spikes, every
   n2.spike() bare; `FusedKernel.uniform_emission`): its history one flat
-  list (else a region per program, sorted). The slotted ring's pull takes
-  uniform sources only, queues any (2026-11-28: the general pull for
-  mixed sources removed).
+  list (else a region per program, sorted, merged once by the run's last
+  program). The pull takes any sources, the slotted ring and queues alike
+  (2026-12-02, SPIKES.md).
 - **D-6 per-connection receive code, selected per source spike** (a gap):
   a small VARIANT index -- connections with the same (receive hook, edge
   type) share one (PD14: one for all 8) -- from the connection id in the

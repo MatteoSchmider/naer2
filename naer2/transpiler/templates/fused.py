@@ -34,9 +34,8 @@ Per program (group g):
      ring's arenas" below). One stream over every fresh run, in (earliest e,
      connection, run id) order, in blocks of spikes (each spike's run and
      its connection's pointers from read-only LDS tables), a record per
-     segment (_pull). The slotted ring takes uniform sources only; queues
-     (every incoming connection one delay value: a cell per connection)
-     take any sources.
+     segment (_pull): its slot by its arrival, or (every incoming
+     connection one delay value) its connection's queue -- any sources.
   2. delivery: the due slots of g's ring in slot order, straight from the
      link records: STREAM records at a time, each one 128-bit load, its
      fields staged flat in LDS, walked U links per broadcast LDS read, every
@@ -83,7 +82,7 @@ FUSED_TRACE_TAGS = ("start", "state", "pulled", "slot", "headers", "streamed", "
 # the split kernels, PD14, G=256, 780M: larger U costs more in registers than it saves; an explicit
 # occupancy target (waves_per_eu) gains <= 3% and spills beyond 12 waves)
 WALK = dict(stream=256, unroll=8)
-SPK = gl.constexpr(32)   # spikes per pull block (uniform sources)
+SPK = gl.constexpr(32)   # spikes per pull block (the slotted ring's decode)
 MSEG = gl.constexpr(4)   # the pull's spike layout (LP2: MSEG // 4 per thread); the append packs its own tiles
 H_KEEP = gl.constexpr(_H_KEEP)  # the ring header's word: the blocks a delivered slot keeps (naer2/ring.py)
 FLAG_STOPPED = gl.constexpr(_FLAG_STOPPED)  # the ring's flag: a run stopped (too small for it), rerun by the host
@@ -1209,8 +1208,9 @@ def _pull(pid, n_groups, plan, n_conns, ring, wmark_ptr, oflags, ctl, k_lo, slot
     group's ring -- every fresh source run as it stands (a uniform source's flat list, every spike at one e; a
     non-uniform one's merged list, in (e, node) order: merged once, by the run's last program, _merge_run), the
     runs one stream in (earliest e, connection, run id) order, each spike's segments into the group one record
-    each in their cells (_append_segments): the slotted ring's slots (uniform sources only: the stream then in
-    e order, a slot's run growing in e) or QUEUES the connections' queues (one delay a connection: one segment
+    each in their cells (_append_segments): the slotted ring's slots (each spike's segment by its arrival, e +
+    its bucket's mean: a slot's records in stream order, every one delivered at the slot's time) or QUEUES the
+    connections' queues (one delay a connection: one segment
     a spike; a queue's records in its connection's run order, so in e order). Returns (n_ev (tracing), ok).
     Not ok: the ring is too small for the run -- nothing committed (counts, tables, free stack, watermark as
     they were; only scratch past the counts written), its stop flag and the launches' stop word ctl set: the
@@ -1278,7 +1278,7 @@ def _pull(pid, n_groups, plan, n_conns, ring, wmark_ptr, oflags, ctl, k_lo, slot
     j_doffs, j_dfirst, j_dwords = directory_ptrs(dbuf_j.to(gl.pointer_type(gl.int32)), nsrc_j, dpairs_j)
     tab_node = _table(node_addr, SM)
     tab_time = _table(time_addr, SM)
-    tab_wend = _table(wend, SM)
+    tab_wend = _table(gl.where(hG > 0, float("inf"), wend), SM)  # (inf: a non-uniform source, no contract)
     tab_off = _table(j_off.to(gl.int64) | ocode_j.to(gl.int64), SM)  # (the offsets' words | their width code)
     # the segments' buckets: their words' address, its low bit set where two bytes a bucket (past 256)
     tab_gb = _table(j_bkt.to(gl.int64) | (nbkt_j > 256).to(gl.int64), SM)
@@ -1354,12 +1354,15 @@ def _pull(pid, n_groups, plan, n_conns, ring, wmark_ptr, oflags, ctl, k_lo, slot
             if QUEUES:  # (a queue takes every spike: its delivery merges by arrival)
                 take = tv
             else:
-                # (the uniform contract: no spike below the watermark or past its run's window -- else flag 2;
-                # the stream in e order: a spike later in it is never below one before)
-                take = tv & (e >= wmark) & (e < tab_wend.gather(cj_t, 0))
+                # (the uniform contract, a uniform source's spikes only: none below the watermark -- the
+                # uniform spikes taken before -- or past its run's window, else flag 2; a non-uniform source's
+                # spikes all taken: a slot's time is its links' time, whatever their order in it)
+                wend_t = tab_wend.gather(cj_t, 0)
+                uni = wend_t < float("inf")
+                take = tv & ((e >= wmark) | ~uni) & (e < wend_t)
                 has = b > a
                 violated = gl.maximum(violated, gl.max((tv & has & ~take).to(gl.int32), axis=0))
-                e_max = gl.maximum(e_max, gl.max(gl.where(take & has, e, float("-inf")), axis=0))
+                e_max = gl.maximum(e_max, gl.max(gl.where(take & has & uni, e, float("-inf")), axis=0))
             ip = (t0 - c0) + gl.arange(0, SPB, layout=LB)  # (the block's places in the spike tables)
             sp_m.scatter(gl.where(take, b - a, 0), ip, 0)
             sp_a.scatter(a, ip, 0)

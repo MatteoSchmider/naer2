@@ -6,7 +6,7 @@ transpiler/templates/fused.py).
 One ring per target GROUP (the neurons one program owns). Slot k of a
 group's ring covers arrivals in [k * slot_width, (k + 1) * slot_width) and
 lives at index k % N_SLOTS: its CELL, holding a run of records appended in
-emission order (uniform sources only: fused.py _pull). A record is one
+the pull's stream order (fused.py _pull). A record is one
 SEGMENT: emission time e, (connection << 24) | source neuron, its first
 link's index in its connection and its links -- a spike's links into the
 group with one delay bucket, contiguous in the topology; delivery expands it

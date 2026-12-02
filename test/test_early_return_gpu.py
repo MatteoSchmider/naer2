@@ -43,8 +43,17 @@ def test_early_returns_in_receive_and_update(per_link):
         want.index_add_(0, tgt[offs[s]:offs[s + 1]][heavy], w[offs[s]:offs[s + 1]][heavy])
     potential = dst.potential.cpu().double()
     assert torch.allclose(potential, want, atol=1e-4) and bool((want > 10).any()) and bool((want <= 10).any())
-    # update counted every run until the potential passed 10 (from the arrivals' run on), every run where it didn't
+    # update counted every run until the potential passed 10 -- from the run its heavy links' arrivals pass 10 on
+    # (per-link delays: those at 0.2 in round 2, at 0.3 in round 3) --, every run where it didn't
+    d = conn.fabric.delay
+    d = d.cpu().double() if isinstance(d, torch.Tensor) else torch.full((len(w),), float(d), dtype=torch.float64)
+    early = torch.zeros(300, dtype=torch.float64)  # (the heavy links arriving in round 2)
+    for s in fires.nonzero().flatten().tolist():
+        sl = slice(offs[s], offs[s + 1])
+        heavy = (w[sl] >= 0.5) & (d[sl] < 0.25)
+        early.index_add_(0, tgt[sl][heavy], w[sl][heavy])
     updates = dst.updates.cpu()
     past = want > 10
     assert bool((updates[~past] == n_rounds).all())
-    assert len(set(updates[past].tolist())) == 1 and 0 < float(updates[past][0]) < n_rounds
+    assert torch.equal(updates[past], torch.where(early[past] > 10, 2.0, 3.0).float())
+    assert per_link == bool((early[past] <= 10).any())  # (slotted: both rounds seen)

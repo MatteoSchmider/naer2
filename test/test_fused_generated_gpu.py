@@ -162,19 +162,25 @@ class _bare_spiking_receiver:
             self.potential = 0.0
 
 
-def _spiking_run(node, weight, delay=0.15, seed=41, uniform=False, history_cap=1200):
+def _spiking_run(node, weight, delay=0.15, seed=41, uniform=False, history_cap=1200, per_link=False):
     """Sources fire once, at random times in [1.0, 1.1) (uniform: at 1.0, every arrival tied); the consumer
-    (weight on every link, one homogeneous delay: its queue, exact arrivals) runs rounds 0..3, its history taking
-    history_cap spikes a run. Returns (consumer, fire times, connection, every spike it emitted as (e, node))."""
+    (weight on every link, one homogeneous delay: its queue, exact arrivals; per_link: 0.15 or 0.27 a link, the
+    slotted ring at 0.1, every link at its slot's time -- a bucket a delay, its mean the delay itself: 0.15 and
+    0.25 would share one, 0.25 - 0.15 just under 0.1 in fp32) runs rounds 0..3, its history taking history_cap spikes a
+    run. Returns (consumer, fire times, connection, every spike it emitted as (e, node))."""
     src, dst = PD14_neuron(K_cortical=2000) * 200, node() * 300
     conn = src >> PD14_connection(0.1) >> dst
     conn.weight = torch.full(conn.shape, weight)
+    if per_link:
+        dst.resolution = 0.1
+        delay = 0.15 + 0.12 * (torch.rand(conn.shape, generator=torch.Generator().manual_seed(seed + 1)) < 0.5)
     conn.delay = delay
     gk = FusedKernelTemplate(dst).build()
     assert not gk.uniform_emission  # spikes at the delivery's time
     gen = PopulationRuntime(gk, 300, group_size=G, device=DEVICE, state=_defaults(dst), history_cap=history_cap)
     srcs = commanded_runtime(200, uniform=uniform, group_size=G, device=DEVICE)
-    _connect(gen, dst, [conn], [srcs], [conn.fabric.simulation(300, G, DEVICE, attrs=["weight"])])
+    res = 0.1 if per_link else None
+    _connect(gen, dst, [conn], [srcs], [conn.fabric.simulation(300, G, DEVICE, resolution=res, attrs=["weight"])])
     g = torch.Generator().manual_seed(seed)
     at = torch.full((200,), 1.0) if uniform else 1.0 + 0.1 * torch.rand(200, generator=g)
     fire = torch.where(torch.rand(200, generator=g) < 0.3, at, math.inf).float()
@@ -187,21 +193,30 @@ def _spiking_run(node, weight, delay=0.15, seed=41, uniform=False, history_cap=1
     return gen, fire, conn, spikes
 
 
+@pytest.mark.parametrize("ring", ["queue", "slotted"])
 @pytest.mark.parametrize("uniform", [False, True], ids=["timed", "uniform"])
 @pytest.mark.parametrize("node", [_spiking_receiver, _bare_spiking_receiver], ids=["spike(time)", "bare"])
-def test_spikes_inside_delivery(node, uniform):
+def test_spikes_inside_delivery(node, uniform, ring):
     """D-3: n2.spike() in receive fires at the delivery -- explicit (its time) or bare (the delivery time
-    itself): every link 0.4, so a target fires at every third input, at that input's arrival (fp32 e + D,
-    in arrival order), any number of times a run -- against a host reference. The queue's batch walk, timed
-    sources and uniform ones (all arrivals at one time: a beat's receives one by one)."""
-    gen, fire, conn, spikes = _spiking_run(node, 0.4, uniform=uniform)
+    itself): every link 0.4, so a target fires at every third input, at that input's arrival, any number of
+    times a run -- against a host reference. The queue (fp32 e + D, in arrival order) and the slotted ring (per
+    link 0.15 or 0.27: the arrival's slot's time, its center -- a slot's inputs at one time, their order in it
+    not seen), timed sources and uniform ones (all at one time: a beat's receives one by one)."""
+    per_link = ring == "slotted"
+    gen, fire, conn, spikes = _spiking_run(node, 0.4, uniform=uniform, per_link=per_link)
     gen.check()
+    assert gen.queues != per_link
     offs, tgt = conn.fabric.topology.source_offsets, conn.fabric.topology.target_indices.long()
     arrivals = [[] for _ in range(300)]
-    arr = fire + torch.tensor(0.15, dtype=torch.float32)
+    w = torch.tensor(0.1, dtype=torch.float32)
+    d = conn.fabric.delay.float() if per_link else None
     for s in torch.isfinite(fire).nonzero().flatten().tolist():
-        for j in tgt[offs[s]:offs[s + 1]].tolist():
-            arrivals[j].append(arr[s].item())
+        for i, j in enumerate(tgt[offs[s]:offs[s + 1]].tolist()):
+            if per_link:  # (its slot: e + its delay, at the slot width -- fp32, as the kernel)
+                k = torch.floor((fire[s] + d[offs[s] + i]) / w)
+                arrivals[j].append((k * w + 0.5 * w).item())
+            else:
+                arrivals[j].append((fire[s] + torch.tensor(0.15, dtype=torch.float32)).item())
     want = sorted((a, j) for j in range(300) for a in sorted(arrivals[j])[2::3])
     assert len(want) > 100 and any(len(a) >= 6 for a in arrivals)  # (some fire twice)
     assert sorted(spikes) == want
@@ -525,20 +540,21 @@ def _run_spread(dst, conns, delay, uniform, rounds=8):
     return gen
 
 
-@pytest.mark.parametrize("mode", ["homogeneous", "per_link"])
+@pytest.mark.parametrize("mode", ["homogeneous", "per_link", "per_link_timed"])
 def test_receive_times_never_step_back(mode):
     """D-1: per target, receive's times are non-decreasing -- one homogeneous delay (the queues: exact arrivals,
-    merged; sources firing at random times) and per-link delays spanning slots (the slot times; uniform
-    sources) alike; two connections, over several rounds."""
+    merged; sources firing at random times) and per-link delays spanning slots (the slot times; uniform sources,
+    or timed ones: a slot's records in no time order) alike; two connections, over several rounds."""
     a, b = PD14_neuron(K_cortical=2000) * 200, PD14_neuron(K_cortical=2000) * 150
     dst = _order_checker() * 300
     ca, cb = a >> PD14_connection(0.1) >> dst, b >> PD14_connection(0.1) >> dst
-    if mode == "per_link":
+    if mode != "homogeneous":
         dst.resolution = 0.1
         delay = lambda c: _per_link_delays(c, 0.1, 0.4, len(c._source.shape))
     else:
         delay = 0.15
     gen = _run_spread(dst, [ca, cb], delay, uniform=mode == "per_link")
+    assert gen.queues == (mode == "homogeneous")
     assert float(gen.state["n"].sum()) > 1000
     assert float(gen.state["back"].sum()) == 0.0
 

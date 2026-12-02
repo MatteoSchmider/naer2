@@ -2,8 +2,8 @@
 A long-range event-driven network: a sparse clocked Poisson source P (0.1 ms: the network's only clock, so its
 resolution) drives two event-driven LIF populations (Brunel's neuron: exact, its spikes at precise times), P -> A -> B, with long delays (20-50 ms by default):
 P -> A every link its own delay in [d_lo, d_hi] (a slotted ring of ~(d_hi + a window) / 0.1 slots), A -> B two
-connections of one delay each, d_lo and d_hi (queues: an event-driven LIF emits at precise times, inside
-delivery -- the slotted ring takes uniform sources only, TODO.md). What long delays cost a ring: its slots,
+connections of one delay each, d_lo and d_hi (queues: exact arrivals for an event-driven LIF's precise spike
+times, emitted inside delivery). What long delays cost a ring: its slots,
 its arena (every slot the blocks it keeps; a queue: everything in flight for d_hi), the planning's possible run
 times.
 """
