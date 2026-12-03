@@ -30,6 +30,9 @@ ap.add_argument("--heat", type=int, default=0,
 ap.add_argument("--stream", type=int, default=None)
 ap.add_argument("--level", type=int, default=1, help="trace level: 2 also stamps inside the pull, 3 inside the append")
 ap.add_argument("--owner", type=int, default=None, help="delivery's owner width (PopulationRuntime.owner_width)")
+ap.add_argument("--intervals", action="store_true",
+                help="every pair of consecutive stamps per population: how often a program passes it, us each, "
+                     "the second stamp's value")
 args = ap.parse_args()
 if args.rdna2:
     import rdna2  # noqa: F401
@@ -198,6 +201,20 @@ for n, rounds in sorted(iso.items()):
           f"{max(alive):5d} {med(lstart):10.1f} {f:5.0f}  links {med(links):,.0f}")
     top = sorted(((key, med(v) / f) for key, v in crit.items()), key=lambda kv: -kv[1])[:5]
     print(f"  {'':10s} last-finishing program, us: " + ", ".join(f"{k_} {v:.1f}" for k_, v in top))
+    if args.intervals:  # (per program: occurrences, us each, us in all, the second stamp's value -- all programs)
+        agg, n_prog = defaultdict(lambda: [0, 0, 0]), 0
+        for progs in rounds:
+            for q in ran(progs):
+                n_prog += 1
+                for (a, _, ca), (bb, vb, cb) in zip(q["events"], q["events"][1:]):
+                    e = agg[(a, bb)]
+                    e[0] += 1
+                    e[1] += cb - ca
+                    e[2] += vb
+        for (a, bb), (k_, cyc, v) in sorted(agg.items(), key=lambda kv: -kv[1][1]):
+            if cyc / n_prog / f >= 0.05:
+                print(f"  {'':12s}{a:>11s} -> {bb:<11s} {k_ / n_prog:6.2f} x {cyc / k_ / f:6.3f} us = "
+                      f"{cyc / n_prog / f:6.2f} us   value {v / k_:8.1f}")
 tot = sum(totals.values())
 print("  share of all programs' cycles: " + ", ".join(
     f"{k_} {v / tot:.0%}" for k_, v in sorted(totals.items(), key=lambda kv: -kv[1]) if v / tot >= 0.01))

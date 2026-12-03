@@ -226,6 +226,92 @@ what limits a round is the slowest of its ~309 programs running side by side, no
   to compile, 168 registers (each population's own: <= 123) -- 3 programs an SM, still one wave; capped at
   128 (4 an SM): no different.
 
+## The chains of dependent loads (RTX 4090, 2026-12-03)
+
+How measured: `tools/latency_probe.py` (a one-program pointer chase, 128-byte strides) for the latencies by level;
+`tools/trace_brunel.py --level=3 --intervals` and `tools/trace_round.py 256 --level 3 --intervals` for each chain
+in the kernel (every pair of consecutive stamps: how often a program passes it, how long each time). A stamped
+interval is a program's wall time: it includes the cycles the SM gave its other programs (4 an SM), so it is the
+chain's latency as the program sees it, its own latency at most. Bytes from the code (sectors of 32 B where
+lanes share them). Throughput: bytes / measured latency, per program.
+
+Latency of one load, by where its data lives (SM clock 2.6 GHz): L1 16 ns (42 cycles), L2 107-118 ns (~300),
+DRAM 149 ns (~390; a 256 MiB buffer, part of it still in the 72 MiB L2), DRAM + TLB misses 213 ns (~610).
+Shared memory (LDS): ~30 cycles a dependent gather. Where Brunel's data lives: topology (targets, weights,
+directory) 5 B a link -- 2.3 GiB at 50k, DRAM; the ring's arena and block tables, the histories -- tens of MiB,
+mostly L2.
+
+**Brunel 50k, an E program, a round of 537 us** (all E and I programs alike; 100k: the same chains, ~20% more
+instances each):
+
+| chain | dependent steps | bytes an instance | instances a round | us each (measured / pure latency) | us a round | per program | hidden how |
+|---|---|---|---|---|---|---|---|
+| pull: headers | plan words -> each run's header (tag, count, window end, earliest e) -> merged count | ~1.3 KB (16 pairs) | 1 | 2.8 (with the program's start) / ~0.4 | 2.8 | 0.5 GB/s | issued first thing (`_pull_headers`), with the run's entry and the node state's loads |
+| pull: a spike block | stream search (4 LDS) -> node, time (L2) -> directory word + offset (DRAM) -> 2 entries (DRAM) | 4.4 KB (122 spikes x 36 B) | 10.4 | 1.6 / ~0.6 | 16.6 | 2.7 GB/s | 122 spikes a lane each (one round trip for all); blocks one after another (pipelining tried: no gain) |
+| pull: the append | cell rank (LDS, 2 barriers) -> grow check (a block-wide max) -> block id (L1/L2) -> record store | 2.4 KB (4 B + 16 B stored a record) | 10.4 | 1.1 / ~0.15 | 11.2 | -- | none: mostly synchronization |
+| merge: arrivals | each queue's candidates' block ids (L1/L2) -> their time words (L2) -> LDS, barrier | 6 KB (3 x 256 x 8 B) | 7.1 | 0.69 / ~0.25 | 5.5 | 8.9 GB/s | the 3 queues unrolled: independent, overlapped |
+| merge: records | block ids again (L1) -> 16 B records (L1: the arrivals' lines) -> binary searches across queues (2 x 8 LDS) -> scatter | 15 KB, mostly L1 | 7.1 | 2.1 / ~0.4 | 14.7 | 7 GB/s | as above; the LDS searches the cost |
+| walk: count pass | per chunk of 128 links, 15 one after another: record by search (8 LDS) -> link's target word (DRAM) -> LDS atomic | ~3.6 KB of target sectors (1,880 links x 1 B, ~75 records) | 17.4 | 6.3 (0.42 a chunk) / ~0.33 a chunk | 108 | 0.57 GB/s | 128 links a chunk at once; chunks not overlapped |
+| walk: place pass | per chunk: the same search -> target again (L1) + weight (DRAM, 4 B a link) -> stable rank (`_rank_equal`: 2 barriers) -> scatter -> 2 barriers | 7.5 KB of weights + the targets again | 17.4 | 10.4 (0.69 a chunk) / ~0.35 a chunk | 180 | 0.72 GB/s | as the count pass |
+| walk: steps | LDS only: each neuron's next entry (weight; time through its record) -> per time a block-wide max (a barrier) -> receive (exp) -> send (emission atomics) | -- (no global loads) | 17.4 (16 steps each) | 9.3 (0.58 a step) | 162 | -- | none needed: synchronization-bound |
+| queue release, update + send, close | block table -> free stack; state | small | 1 | 0.9 + 3.1 + ~0.3 | 4.3 | -- | -- |
+
+In all, ~470 KB a program and round (~40% of it L1 hits: the merge's records, the place pass's targets), x 197
+long programs: ~170 GB/s against the 4090's ~1 TB/s -- the round is bound by latency and synchronization, not by
+bandwidth. 84% of a program is the walk; of that, 35% the steps (no memory at all), 40% the place pass, 25% the
+count pass. Every chain is one round trip deep per step and as wide as a block's lanes (128): memory-level
+parallelism comes from the lanes and from the SM's other programs, never from overlapping a program's own
+successive round trips.
+
+**PD14, an E_23 program (the largest population), its kernel alone 14.3 us** (one wave; per program ~20 spikes,
+~190 segments, ~200 links a round):
+
+| chain | dependent steps | us (measured) | hidden how |
+|---|---|---|---|
+| pull: headers | plan -> 64 pairs' headers | 2.0 (with the start) | issued first thing |
+| pull: the spike block (one) | search -> node, time -> directory -> entries | 0.25 + 0.51 | 20 spikes, one round trip |
+| pull: the append (~2 tiles) | segments' search (LDS) -> bucket -> mean (L1) -> cell rank, grow -> block id -> store | 0.68 + 2 x (0.03 + 0.62 + 0.19) | none |
+| slot records | block ids -> records (L2) | 0.43 (+0.31 to the first slot) | -- |
+| walk (one pass: few owners) | records -> targets + weights (DRAM) -> one-hot rank -> place; steps | 1.74 + 2 x 0.74 (+1.0 a second batch) | the block's 128 lanes |
+| update + send; summary, state | -- | 1.78 + 0.75 | -- |
+
+**The walk's steps without block-wide reductions** (2026-12-03): a step receives each neuron's next entry (one
+input a neuron), its send for the neurons whose next entry is later -- the old per-time `while gl.max(hit)` (a
+reduction a received input) gone, and the emission's per-call sum and min (`_emit_delivered`: per-lane masked
+atomics now). Same order, the same spikes. Steps 9.3 -> 6.2 us a batch (162 -> 108 us a round, Brunel 50k);
+GPU a round 50k ~537 -> ~481, 100k ~665 -> ~590 (`tools/brunel_run.py`'s wall at 100k is bimodal, ~670 or
+~1070 us a round, from its timed pass's 2 ring resizes -- host time, not the kernel's).
+
+PD14's program is a dozen dependent steps end to end, ~0.5-2 us each, nothing in a loop long enough to
+pipeline.
+
+## Occupancy and the register allocator (Brunel on the RTX 4090, 2026-12-02)
+
+- **Every long program holds its slot the whole round**, so a round takes its waves x one program's time: Brunel's
+  E and I programs against the programs resident at once (`tools/brunel_run.py` prints both, the driver's
+  count). A step in the size curve is a wave more (BRUNEL.md, Brunel at scale).
+- **Shared memory: the driver reserves 1 KiB per program** (sm_80+). 3 x 32.7 KiB "fit" 100 KiB by the sizes
+  alone; 3 x 33.7 don't -- 2 an SM. Count with cuOccupancyMaxActiveBlocksPerMultiprocessor, not a quotient.
+  Brunel's delivery: 32.7 -> 22.7 KiB (the merge's candidates and the walk's rank counts in one buffer; an
+  owner-list entry's record as a byte, its time read through the record).
+- **ptxas allocates with slack, and its choice is per variant.** Brunel's kernel: at most 123 registers live
+  (`tools/kernel_regs.py`: nvdisasm's life ranges by source line), 150 allocated -- 3 programs an SM. The
+  pressure was values held from a program's start to its end (the run's entry, its status slot, history and
+  ring pointers derived from them: CSE keeps one copy live throughout); the run's entry re-read after delivery
+  and at the close took the peak to 106, and ptxas then chose 128 by itself (4 an SM, a few cold spills) --
+  Brunel 100k / 120k 1205 / 1304 -> 748 / 795 us a round. At 10k the same code compiles to 145 (3 an SM).
+- **Lifting the compiler's choice, if it regresses** (none used; each a knob on a bad allocation, not a
+  property of the kernel -- specific to the device, the network and the compiler version):
+  - `ptx_options="-minnctapersm N"`: an occupancy target (at least N programs an SM), ptxas sizing its
+    registers to it -- NVIDIA's counterpart of the `waves_per_eu` hint naer2 passes on AMD. Ignored with
+    `-maxrregcount`; shared memory not counted by it.
+  - `ptx_options="--register-usage-level L"` (0..10, default 5): lower trades register-hungry optimizations
+    for fewer registers; no limit set.
+  - `sched4reg=True` (Triton's NVIDIA option): LLVM schedules the PTX for register pressure before ptxas,
+    which reschedules itself -- the effect on the final count uncertain.
+  - `maxnreg` (`PopulationRuntime.maxnreg`): a hard cap -- for probing only (a cap of 128 before the re-read: 4
+    an SM, 8-10 cold spills, 3-5% faster even at 3 an SM; the spills' places by `kernel_regs.py --maxnreg`).
+
 ## Streams around a resize, reproducibility (2026-11-22)
 
 - **A resize synchronizes after its work too.** It runs while a round is being launched (a run's judging asks

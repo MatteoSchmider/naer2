@@ -1,7 +1,8 @@
 """Where a fused Brunel round's GPU time goes, from the kernels' own stamps (naer2/trace.py): every program of
 the round's fused kernel -- each population's share -- on one wall-clock axis, and each program's phases.
 
-    python tools/trace_brunel.py [--N=12500] [--rounds=60] [--warm=100] [--level=1|2] [--cap=4096] [--G=256] [--maxnreg=R] [--owner=OW]
+    python tools/trace_brunel.py [--N=12500] [--rounds=60] [--warm=100] [--level=1|2|3] [--cap=4096] [--G=256] [--maxnreg=R] [--owner=OW]
+                                 [--intervals]
 
 Brunel (test/networks/Brunel) runs in captured windows from its start (Network.run_graph: one fused kernel a
 round), --warm rounds untraced past the transient; then traced, one round a window (a 1-round window's graph:
@@ -16,6 +17,8 @@ the rounds, with the span's spread:
                    segments merged
   phases           the round's last-finishing program's, and every program's share of all cycles
                    (--level 2 also splits the pull: per source run its histogram, ranking, append)
+  intervals        (--intervals) every pair of consecutive stamps: how often a program passes it, how long
+                   each time, the second stamp's value -- --level 3 stamps inside the append, the merge, the walk
 """
 
 import os
@@ -196,3 +199,28 @@ for k in order:
 dropped = sum(q["dropped"] for rd in rounds for ps in rd.values() for q in ps)
 if dropped:
     print(f"\n({dropped} events past --cap={CAP} dropped: raise it)")
+
+if "--intervals" in sys.argv:  # (every consecutive pair of stamps: how often, how long, the second's value)
+    print("\nINTERVALS between consecutive stamps, per program and round (mean over programs and rounds): "
+          "occurrences, us each, us in all, the second stamp's value (mean)")
+    for k in order:
+        if not crit[k]:
+            continue
+        f = clock[k]
+        agg = defaultdict(lambda: [0, 0, 0])  # (a, b) -> [count, cycles, value]
+        n_prog = 0
+        for rd in rounds:
+            for q in rd[k]:
+                n_prog += 1
+                ev = q["events"]
+                for (a, _, ca), (b, vb, cb) in zip(ev, ev[1:]):
+                    e = agg[(a, b)]
+                    e[0] += 1
+                    e[1] += cb - ca
+                    e[2] += vb
+        print(f"  {k}")
+        for (a, b), (n, cyc, v) in sorted(agg.items(), key=lambda kv: -kv[1][1]):
+            if cyc / n_prog / f < 0.05:
+                continue
+            print(f"    {a:>11s} -> {b:<11s} {n / n_prog:7.2f} x {cyc / n / f:7.3f} us = {cyc / n_prog / f:7.2f} us"
+                  f"   value {v / n:9.1f}")

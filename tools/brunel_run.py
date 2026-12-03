@@ -72,17 +72,20 @@ if GRAPH:
 
     windows(network.t + T)  # (warm-up: the windows' shapes captured, compiled)
     torch.cuda.synchronize()
+    sz0 = {k: (len(p.runtime.sizer.resizes), len(p.runtime.sizer.stops)) for k, p in pops.items()}
     t0, ts, r0, c0 = time.time(), network.t, network.round_id, network.executor.captures
     windows(ts + T)
     torch.cuda.synchronize()
     wall = time.time() - t0
     captures = network.executor.captures - c0
+    resized = sum(len(p.runtime.sizer.resizes) - sz0[k][0] for k, p in pops.items())
+    stopped = sum(len(p.runtime.sizer.stops) - sz0[k][1] for k, p in pops.items())
     for p in pops.values():
         p.check()
     sim = network.t - ts
     print(f"graph: simulated {sim:.1f} ms in {wall:.2f} s ({1000 * wall / sim:.2f} ms wall per ms, "
           f"{1e6 * wall / max(network.round_id - r0, 1):.0f} us per round, {network.round_id - r0} rounds, "
-          f"{captures} captures); runs",
+          f"{captures} captures, {resized} resizes, {stopped} runs stopped); runs",
           {k: p.runtime.runs_made() for k, p in pops.items()})
     import resource
     print(f"memory: GPU peak {torch.cuda.max_memory_allocated() / 2**30:.1f} GiB, host peak "
@@ -99,7 +102,7 @@ if GRAPH:
         ctypes.CDLL("libcuda.so.1").cuOccupancyMaxActiveBlocksPerMultiprocessor(
             ctypes.byref(per_sm), ctypes.c_void_p(c.function), 32 * warps, ctypes.c_size_t(c.metadata.shared))
         fit = per_sm.value * props.multi_processor_count
-        progs = {k: p.runtime.n_groups for k, p in pops.items()}
+        progs = {next(k for k, p in pops.items() if p.runtime is rt): rt.n_groups for rt in fused.runtimes}  # (grid order)
         print(f"kernel: {c.n_regs} registers ({c.n_spills} spills), {c.metadata.shared / 1024:.1f} KiB shared -> "
               f"{per_sm.value} a multiprocessor, {fit} programs at once; programs {progs} (E + I {progs['E'] + progs['I']})")
     # the activity right after the timed pass (untimed): --sample ms in windows short enough that every run's
