@@ -53,10 +53,13 @@ class Population:
         )
         for receive_func in self.node.receive.values():
             assigned_members |= receive_func.assigned_members
-        for member in assigned_members:
-            if member not in instance.__dict__:
-                raise ValueError(f"Node instance needs to have a member {member}")
-            else:
+        for member in sorted(assigned_members - instance.__dict__.keys()):
+            raise ValueError(f"Node instance needs to have a member {member}")
+        # (in the instance's declaration order, not the set's: a set of names iterates in the process's string
+        # hash order, and the generated kernel's code order -- its state tuple, its arguments -- with it: ptxas
+        # then compiled Brunel's kernel to 128 or 161 registers by process, 2026-12-03)
+        for member in instance.__dict__:
+            if member in assigned_members:
                 self.dynamic_attrs[member] = instance.__dict__[member].__class__
         self.instance = instance
         self.incoming: list = []  # Connection objects whose target is this population

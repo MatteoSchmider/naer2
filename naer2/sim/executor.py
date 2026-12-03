@@ -51,7 +51,10 @@ class Executor:
         if not self.fuse or self.device.type != "cuda" or any(pop._runtime is None for pop in pops):
             return None
         # a fixed order (the same fused kernel every process -- its compile, its cache): the largest first
-        runtimes = sorted((pop._runtime for pop in pops), key=lambda rt: (-rt.n_groups, -rt.n, id(rt)))
+        # (ties by the kernel's source, then identity: populations of one size in one order every process -- the
+        # generated round's code with it; only identical kernels left to id, whose order changes no code)
+        runtimes = sorted((pop._runtime for pop in pops), key=lambda rt: (-rt.n_groups, -rt.n, rt.kernel.source,
+                                                                          id(rt)))
         key = tuple((id(rt), id(rt.kernel)) for rt in runtimes)
         if self.fused is None or self.fused.key != key:
             from ..fusion import FusedRound

@@ -65,10 +65,11 @@ class Fabric:
                 self.edge["forward"].assigned_members
                 | self.edge["backward"].assigned_members
             )
-            for member in assigned:
-                if member not in instance.__dict__:
-                    raise ValueError(f"Edge instance needs to have a member '{member}'")
-                dynamic_attrs[member] = instance.__dict__[member].__class__
+            for member in sorted(assigned - instance.__dict__.keys()):
+                raise ValueError(f"Edge instance needs to have a member '{member}'")
+            for member in instance.__dict__:  # (declaration order: deterministic code, Population's note)
+                if member in assigned:
+                    dynamic_attrs[member] = instance.__dict__[member].__class__
 
         object.__setattr__(self, 'dynamic_attrs', dynamic_attrs)
         object.__setattr__(self, 'static_attrs', {
