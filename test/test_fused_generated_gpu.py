@@ -669,13 +669,13 @@ def test_several_homogeneous_delays_receive_at_the_arrival(uniform):
 
 
 @pytest.mark.parametrize("uniform", [True, False], ids=["uniform", "timed"])
-def test_a_burst_past_a_chunk_arrives_in_order(uniform):
-    """A source run whose spikes share one time bin past what a chunk merges in LDS (fused.py _pull_queues: QCH,
-    1500 spikes at one exact time) -- the queue pull's merge path: every link delivered once, at its arrival;
-    timed (the source programs' sorted regions merged): every target's inputs in (arrival, source) order (an
-    order hash, its weight the source's, against a host reference). Uniform: one flat list, in its atomic
-    appends' order -- the merge path keeps it (the fast path ranks by node): the sum checked, not the order
-    (TODO.md: a flat list's order)."""
+def test_a_burst_at_one_time_arrives_in_order(uniform):
+    """A source run whose 1500 spikes share one exact time -- all in one time bin of the run's merge (fused.py
+    _merge_run: its last program ranks a bin's spikes by (e, node); a bin meant for a few, here 1500): every link
+    delivered once, at its arrival; timed (the source programs' sorted regions merged once): every target's inputs
+    in (arrival, source) order (an order hash, its weight the source's, against a host reference). Uniform: one
+    flat list, no merge, in its atomic appends' order: the sum checked, not the order (TODO.md: reproducible
+    order, uniform producers)."""
     n_src = 1500
     src, dst = PD14_neuron(K_cortical=2000) * n_src, (_accumulator() if uniform else _order_hash()) * 300
     conn = src >> PD14_connection(0.1) >> dst

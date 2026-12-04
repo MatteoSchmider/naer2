@@ -56,6 +56,11 @@ and slots, replacing the general pull: SPIKES.md.)
 
 ## 3. Refactor B, and the features around it
 
+- **Ordered around the refactor** (2026-12-04, TODO.md sections 1-4): the small, long-open points independent of
+  the front end first; before the refactor what shapes it -- D-6, D-7, scalar weights (a per-connection value,
+  the third shape of an edge attr); with it the pattern interface (batched, counter-based draws); after it what
+  the new structure makes easier -- build time (Brunel 100k ~75 s to its first window), edge hooks, more models
+  and learning rules.
 - **D-6 (receive variants per connection), D-7 (several per-link attrs)** first, on the current structure: they
   decide how per-connection receive code and per-link attributes are laid out (plan numbering, the fabric's attr
   blocks) -- refactor B should know those shapes.
@@ -67,7 +72,8 @@ and slots, replacing the general pull: SPIKES.md.)
 ## 4. After both
 
 - README, the showcases, the test suite (structure, speed, coverage).
-- Construction and compile time cut (against phase 1's baseline).
+- Construction and compile time cut (against phase 1's baseline) -- after refactor B, on the batched pattern
+  interface designed with it (TODO.md section 4).
 - Autotuning per device (group size, warps, the walk split).
 - PD14 with a Poisson background, and Brunel (with STDP), against NEST and GeNN: accuracy, speed, the front
   end's definition and build time.

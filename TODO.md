@@ -9,52 +9,36 @@ fused into one kernel by default (`naer2/fusion.py`), a clock-only network's win
 (`naer2/periodic.py`); each population's runtime holds its state, emission history (`naer2/history.py`), ring
 (`naer2/ring.py`: per group an arena of blocks) and plan of incoming `SimulationTopology`s, its ledger judges the
 runs' statuses, its sizer follows their need, the device's recovery reruns a stopped run. `Network` is the
-facade. PD14 (`test/networks/PD14/net.py`): rates within a few percent of the published model, 28 us wall /
-20 us GPU per 0.1 ms round in quiet activity on the RTX 4090; Brunel A (`test/networks/Brunel/`): 0.48 / 0.57 ms
-wall per round at 10k / 50k, latency-bound (2026-11-28, `tools/baseline.py`; the table in PLAN.md, phase 1).
+facade. PD14 (`test/networks/PD14/net.py`): rates within a few percent of the published model, 18.9 us GPU / 19.2
+wall per 0.1 ms round warm on the RTX 4090 -- a real-time factor of 0.19 (`tools/pd14_bench.py`, 2026-12-04);
+Brunel A (`test/networks/Brunel/`): GPU per 1.5 ms round 276 / 454 / 586 / 647 us at 10k / 50k / 100k / 120k,
+latency- and synchronization-bound (~20% of the 4090's DRAM bandwidth; BRUNEL.md, limitations.md: the chains).
 
-Run everything with `python -m pytest` (unit + test; the 9 `test_gap_*` fail by design). Open gaps are those
+Run everything with `python -m pytest` (unit + test; the 8 `test_gap_*` fail by design). Open gaps are those
 tests and `# GAP (...)` comments in the code (`grep -rn "GAP (" naer2`); known limitations are
 `# LIMITATION (...)` comments and `naer2/transpiler/templates/limitations.md`; D-n are the decisions below.
 PLAN.md has the order of the larger work.
 
-Open points by priority. Sizes: **S** hours, **M** a day or two, **L** a project of its own.
+Open points, ordered around refactor B (the front end and model structures: PLAN.md), 2026-12-04. Before it: what
+is independent of the front end (small, long open), and the features whose implementation decides how the
+refactor looks around them. With it: what reshapes the structures it touches. After it: what gets considerably
+easier on the new structure. Sizes: **S** hours, **M** a day or two, **L** a project of its own.
 
-## 1. Now -- correctness and hygiene
+## 1. Now -- small, long open, independent of the front end
 
-(none open)
-
-## 2. Next -- the ring project and scheduling (PLAN.md, phase 2)
-
-- **[L] Brunel's speed**: latency-bound (as naer1 was) -- its kernels' chain of dependent steps (the pull's loads,
-  the merge's and the batch walk's barriers), not the links moved. To cut with prefetching and latency hiding:
-  the next block's / batch's records and links loaded while the current one is walked, fewer barriers per batch,
-  more independent work in flight per program.
-
-## 3. Then -- features and refactor B (PLAN.md, phase 3)
-
+- **[S] Planning and execution in one pass**: a captured or planned window walks its rounds twice (plan(), then
+  the entries: Schedule); one pass could do both. Brunel 10k, windows of 100 rounds (2026-12-04): plan() 47.7 us
+  a round, the Schedule 16.5 -- 64 us of host a round, hidden under the GPU's 276 (the next window is planned
+  while one runs). Matters only where a round's GPU time is shorter: one pass would spare part of the 16.5, the
+  scheduler's own 48 the larger share (clock-only networks extrapolate instead: naer2/periodic.py).
+- **[S] Empty source runs needn't be read**: the consumer's overrun check counts any gap in run ids; a run's
+  header naming its source's previous run with spikes would let a gap of empty runs pass, and spare the intake
+  runs for them (`Scheduler.take`) -- a detail, for event-driven networks with mostly silent sources.
 - **[M] step() through planned and captured windows**: run_graph plans, captures and replays a fresh network
   (2026-11-30: its runtimes built first, rounds aligned from t = 0 -- Brunel's fused); step() still schedules
   and launches round by round, unfused (a debugging and correctness path for now). To do it as a window:
   plan to its end, capture (or reuse a shape), replay. Note the ends: step(T) also runs the round starting at T
   (mini_ei: step(3.0) 7 rounds of 0.5 ms, run_graph(until=3.0) 6) -- to settle which is meant first.
-- **[M each] Feature gaps**, each a failing test until closed (the generator raises NotImplementedError naming
-  the decision, or the values are wrong), each checking the closed behaviour end to end; D-6 and D-7 first (they
-  shape refactor B):
-  - `test_fused_generated_gpu::test_gap_receive_variants_per_connection` -- D-6
-  - `test_gap_several_per_link_attrs` -- D-7
-  - `test_gap_edge_forward` -- edge forward on link lanes while staging, with D-8 documented in the code;
-    `random.*` there must draw by the link, not the neuron lane (RandomLoweringTransformer's `offs`)
-  - `test_gap_edge_forward_destination` -- D-9
-  - `test_gap_source_attrs` -- D-10
-  - `test_gap_edge_backward` -- D-11 (a reverse topology)
-  - `test_coverage::test_gap_coverage_network_generates[C/D]` -- the coverage network through edge forward and
-    D-10
-- **[L] Refactor B** (front end, model structures): `Population` is a god class (shape and config, dynamic attrs,
-  the ring and delivery configuration, kernel generation and cache, device placement); `Topology` as plain
-  tensors (regions and positions lighter -- doubtful there); edges, nodes, patterns, updates, receives, kernel,
-  fabric each a file -- packaged more tightly. (The runtime keeps its buffers and its running in one class: a
-  buffer structure apart would move ~90 outside reads -- revisit with it.)
 - **[M] A population's names prefixed before lowering**: today they are prefixed where the lowered hook code meets
   the template (fused_template.py `_user_names`, `_prefixed`), and a name the lowering inserts itself (27 of the
   template's: `mask`, `offs`, `seed`, `time`, `t_end`, `hit`, `pid`, `history`, ... -- `LOWERING_NAMES`) is
@@ -62,44 +46,70 @@ Open points by priority. Sizes: **S** hours, **M** a day or two, **L** a project
   `is_target`). Prefixed at the start instead (SelfAttrTransformer's prefix for node attrs, the hooks' locals
   renamed on their own AST, TargetMaskTransformer / MaskAliasTransformer / the member finders on the prefixed
   names), every name is free; `LOWERING_NAMES` and its guard go.
-- **[M] Group-local link targets as `uint8` / `int16`** (group sizes up to 256 / 65536): 2-4x less target memory at
-  billions of synapses -- with `Topology` as tensors.
-- **[L] Brunel with STDP** (Morrison et al. 2007, NEST's hpc_benchmark: naer1's main benchmark) -- once edge hooks
-  exist.
-
 - **[M] Larger history regions** for producers emitting at precise times: a region is sorted in shared memory
   (fused.py `_sort_region`), so at most 4 x the group size spikes a program and run -- ~4 a neuron. An
   event-driven population's runs can be long (up to its input bound: `test/networks/long_range.py`'s A, ~20 ms,
   up to ~10 spikes a neuron with a 2 ms refractory time): past it the run's spikes are lost (check() raises).
   A sort past shared memory (in rounds, or a global one).
+- **[M] Reproducible order, uniform producers**: PD14's producers keep one flat, atomically placed history list,
+  so a consumer's records -- its targets' summation order -- vary between runs (per-program regions cost 1.6 us
+  a round on the 4090: a cheaper way, separately; non-uniform producers are reproducible: regions, merged once).
+  fp32 time merges distinct events on long runs (~1 us at 10 s).
 
-## 4. Later -- reproducibility, tuning, comparison (PLAN.md, phase 4)
+## 2. Before refactor B -- features whose implementation shapes it
 
-- **[S] Planning and execution in one pass**: a captured or planned window walks its rounds twice (plan(), then
-  the entries: Schedule); one pass could do both -- the second walk ~6 us a round on Brunel 10k, ~20 on
-  `tools/history_depth.py`'s network (2026-11-29), hidden under the GPU wherever a round's GPU time is larger.
-- **[S] Empty source runs needn't be read**: the consumer's overrun check counts any gap in run ids; a run's
-  header naming its source's previous run with spikes would let a gap of empty runs pass, and spare the intake
-  runs for them (`Scheduler.take`) -- a detail, for event-driven networks with mostly silent sources.
-- **[M] Reproducible order**: PD14's uniform producers keep one flat, atomically placed history list and its pull
-  claims through LDS atomics, so a cell's order -- its targets' summation order -- varies between runs
-  (per-program regions cost 1.6 us a round on the 4090: a cheaper way, separately); the queue pull's merge path
-  (a chunk past QCH, a burst at one time) keeps a flat list's append order where its fast path ranks by
-  (e, node) (`test_a_burst_past_a_chunk_arrives_in_order[uniform]` checks sums only). fp32 time merges distinct
-  events on long runs (~1 us at 10 s).
-- **[L] Construction and compile time**, against the baseline (PLAN.md, phase 1). The host keeps ~3.5 B a link
-  past the first step (0.4 once malloc_trim'd: the rest is the allocator's), the canonical topologies (int32, 4 B
-  a link) until it -- each build phase keeps its result only (2026-11-30: the pattern goes with the topology
-  build, the canonical topology with the simulation one, no perm: canonical order rebuilt at access). Left: the
-  topology build -- a pattern called per source from Python (Brunel 100k: 36 s), a pattern drawing a whole
-  connection at once (Brunel's fixed in-degree: its sort, ~20 B per link of its largest connection at the
-  host's peak). PD14's first captured window ~10 s (the fused compile); Brunel's start arenas (~4 B a link at
-  the device's peak). Design direction -- one pattern interface, batched: `pattern(rows, source_region,
+- **[M each] D-6, D-7** (each a failing test until closed, checking the behaviour end to end):
+  - `test_fused_generated_gpu::test_gap_receive_variants_per_connection` -- D-6, per-connection receive code.
+    Its design (below) predates the walk over owner lists: a step's lanes now hold different links, so a variant
+    is selected per lane (each variant present run masked to its lanes), no longer a scalar branch per link.
+  - `test_gap_several_per_link_attrs` -- D-7, several per-link attrs (one block per link; the walk's owner
+    lists stage one weight a link today -- each further attr an owner-list buffer, shared memory at the
+    4-programs-an-SM edge on the 4090).
+  They decide how per-connection code and per-link attributes are laid out (plan numbering, the fabric's attr
+  blocks): the refactor should know those shapes.
+- **[M] Scalar weights** (a connection's weight one value): today every weight is a per-link tensor -- Brunel's
+  too (J, -g J: `torch.full`), ~4 B a link on the device, and the walk's place pass loads it per link (the largest
+  share of a link's bytes, its only DRAM leg besides the target: limitations.md, the chains). A constant edge attr
+  is baked into the receive code (`_receive_variant`'s constants), so connections with different constants are
+  different receive variants -- D-6, a gap. Instead: a per-connection value in the plan (read by its record's
+  connection), no per-link array, the same receive code for every connection -- with D-6 and D-7, the third
+  shape of an edge attr (per link, per connection, in the code). What NEST and GeNN use for Brunel and PD14.
+
+## 3. With refactor B
+
+- **[L] Refactor B** (front end, model structures): `Population` is a god class (shape and config, dynamic attrs,
+  the ring and delivery configuration, kernel generation and cache, device placement); `Topology` as plain
+  tensors (regions and positions lighter -- doubtful there); edges, nodes, patterns, updates, receives, kernel,
+  fabric each a file -- packaged more tightly. (The runtime keeps its buffers and its running in one class: a
+  buffer structure apart would move ~90 outside reads -- revisit with it.)
+- **[M] The pattern interface**, designed with it: one interface, batched -- `pattern(rows, source_region,
   target_region, rng) -> (counts, flat indices)` for a batch of rows (per source; `rows = "target"` where a
-  pattern is per target, e.g. a fixed in-degree: the builder turns it around, a count and a scatter), the batch
-  size and device the builder's (bounded memory, built on the GPU the same way), `rng` counter-based by row (a
-  row's links whatever the batching or device); today's per-position patterns looped over as the fallback. The
-  canonical topology could stay chunked by source ranges (the simulation build is already).
+  pattern is per target, e.g. a fixed in-degree: the builder turns it around, a count and a scatter), `rng`
+  counter-based by row (a row's links whatever the batching or device); today's per-position patterns looped
+  over as the fallback. What the build-time work below runs on.
+
+## 4. After refactor B -- easier on the new structure
+
+- **[L] Build time** (PLAN.md, phase 1's baseline): Brunel 100k takes ~60 s to build its topologies and ~14 s
+  more to its first window (120k: 87 + 18 s, the host at 25.8 GiB of the instance's 27: the largest that builds;
+  2026-12-02); it should take a few seconds. The host keeps ~3.5 B a link past the first step (0.4 once
+  malloc_trim'd: the rest is the allocator's), the canonical topologies (int32 targets, 4 B a link: the device's
+  are already a byte or two) until it -- each build phase keeps its result only (2026-11-30). Left: the topology
+  build -- a pattern called per source from Python (Brunel 100k: 36 s), a pattern drawing a whole connection at
+  once (Brunel's fixed in-degree: its sort, ~20 B per link of its largest connection at the host's peak). With
+  the batched patterns (section 3): batch size and device the builder's (bounded memory, built on the GPU the
+  same way); the canonical topology chunked by source ranges (the simulation build is already). PD14's first
+  captured window ~10 s (the fused compile).
+- **[M each] Edge hooks and the rest of the gaps**, on the new structure:
+  - `test_gap_edge_forward` -- edge forward on link lanes while staging, with D-8 documented in the code;
+    `random.*` there must draw by the link, not the neuron lane (RandomLoweringTransformer's `offs`)
+  - `test_gap_edge_forward_destination` -- D-9
+  - `test_gap_source_attrs` -- D-10
+  - `test_gap_edge_backward` -- D-11 (a reverse topology)
+  - `test_coverage::test_gap_coverage_network_generates[C/D]` -- the coverage network through edge forward and
+    D-10
+- **[L] More models and learning rules**: beyond PD14 and Brunel A -- on the edge hooks: Brunel with STDP
+  (Morrison et al. 2007, NEST's hpc_benchmark: naer1's main benchmark) first, then further rules and node models.
 - **[L] Autotuning per device**: the group size (`SimulationTopology.locality`; default 32, PD14 measured at 256
   only), the warps per program (4 everywhere for now, `runtime._warp_cap` -- the RX 6600 was faster at 8 when
   stepped), the walk split by target warp (slower on the 780M, limitations.md) -- measured at startup.
@@ -109,14 +119,19 @@ Open points by priority. Sizes: **S** hours, **M** a day or two, **L** a project
   `UsedMemberFinder` / `AssignedMemberFinder`; unused fixtures `lif_cd_weightless`, the two triplet STDP edges).
 - **[L] PD14 with a Poisson background, and Brunel, against NEST and GeNN**: PD14 exists with a DC drive (here:
   V_rest shifted) and with a Poisson one; compared directly with NEST (its most rigorous settings) and GeNN
-  (2023, Poisson drive on an RTX 4090: real-time factor 0.272, ~27 us per 0.1 ms round) -- accuracy, speed, and
-  the front end's definition and build time.
+  (2023, Poisson drive on an RTX 4090: real-time factor 0.272, ~27 us per 0.1 ms round; naer2 0.19 with the DC
+  drive, 2026-12-04) -- accuracy, speed, and the front end's definition and build time. They use scalar weights:
+  a rough comparison until naer2 has them too (section 2).
+- **[L] The raw kernel's performance, again**: Brunel runs 5-14x above its bandwidth floor (a link's target and
+  weight, 32-118 MB a round at 50k-100k) and ~2-3x above its program's own dependent chain -- bound by shared
+  memory chains and barriers, ~20% of the DRAM bandwidth (limitations.md: the chains, with what's left: the record
+  search per link -- a per-batch table measured, set aside for its registers --, the steps' imbalance, the
+  merge's cross-queue searches, the pull's directory chain, ptxas's register choice per variant). With tensor
+  weights there's no external target (the other simulators use scalar weights): our own models and the
+  physical and algorithmic limits -- bandwidth, latency -- are the measure.
 
 ## Known limitations (not open work)
 
-- Benchmarks on the 4090 vary between processes: the same code runs a captured round up to ~10% slower in some
-  processes than in others (PD14: 21.4 against 19.5 us GPU; Brunel likewise), its kernels' phases unchanged --
-  compare in alternating runs of both trees, several each, never one pair.
 - Host readbacks of device state go through `PopulationRuntime.settle()` (a stopped run rerun first) -- anything
   reading a history or ring directly on the host must call it; a rerun reads the state tensors its launch read
   (the journal keeps them): replacing a state tensor between runs is safe (Population attrs do), writing into one
@@ -157,7 +172,8 @@ Open points by priority. Sizes: **S** hours, **M** a day or two, **L** a project
   list (else a region per program, sorted, merged once by the run's last
   program). The pull takes any sources, the slotted ring and queues alike
   (2026-12-02, SPIKES.md).
-- **D-6 per-connection receive code, selected per source spike** (a gap):
+- **D-6 per-connection receive code, selected per source spike** (a gap; the
+  walk's lanes now hold different links -- a variant per lane, section 2):
   a small VARIANT index -- connections with the same (receive hook, edge
   type) share one (PD14: one for all 8) -- from the connection id in the
   record's source word, the plan's connections numbered grouped by
