@@ -39,13 +39,6 @@ easier on the new structure. Sizes: **S** hours, **M** a day or two, **L** a pro
   and launches round by round, unfused (a debugging and correctness path for now). To do it as a window:
   plan to its end, capture (or reuse a shape), replay. Note the ends: step(T) also runs the round starting at T
   (mini_ei: step(3.0) 7 rounds of 0.5 ms, run_graph(until=3.0) 6) -- to settle which is meant first.
-- **[M] A population's names prefixed before lowering**: today they are prefixed where the lowered hook code meets
-  the template (fused_template.py `_user_names`, `_prefixed`), and a name the lowering inserts itself (27 of the
-  template's: `mask`, `offs`, `seed`, `time`, `t_end`, `hit`, `pid`, `history`, ... -- `LOWERING_NAMES`) is
-  rejected -- by then a user's `mask` can't be told from the lowering's (MaskAliasTransformer has rewritten it to
-  `is_target`). Prefixed at the start instead (SelfAttrTransformer's prefix for node attrs, the hooks' locals
-  renamed on their own AST, TargetMaskTransformer / MaskAliasTransformer / the member finders on the prefixed
-  names), every name is free; `LOWERING_NAMES` and its guard go.
 - **[M] Larger history regions** for producers emitting at precise times: a region is sorted in shared memory
   (fused.py `_sort_region`), so at most 4 x the group size spikes a program and run -- ~4 a neuron. An
   event-driven population's runs can be long (up to its input bound: `test/networks/long_range.py`'s A, ~20 ms,

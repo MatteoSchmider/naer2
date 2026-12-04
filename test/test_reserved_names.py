@@ -1,16 +1,15 @@
 """
-A population's names in its generated kernel (fused_template.py: _user_names, _prefixed): its node attrs
-(self.x: the local x) and its hooks' locals share one scope with the template's names -- prefixed where the
-hooks' code meets the template (u_x, its pointer u_x_ptr), so the template's own names are free to use (an attr
-log next to the template's log_ptr, a local plan). The names the hooks' lowering inserts into their
-code itself (mask, offs, time, ...: LOWERING_NAMES) can't be told apart once lowered: rejected, by name.
+A population's names in its generated kernel (fused_template.py build, HookTranspiler's local_prefix): its node
+attrs (self.x) and its hooks' locals and time parameters share one scope with the template's names -- prefixed on
+the hooks' own code, before anything is lowered (u_x, an attr's pointer u_x_ptr). So every name is free: the
+template's own (an attr log next to its log_ptr, a local plan) and those the lowering inserts into the hooks'
+code itself (mask, offs, seed, is_target, w, time, t_end, ...).
 """
 
 import pytest
 import torch
 
 import naer2 as n2
-from naer2.transpiler.templates.fused_template import LOWERING_NAMES, _template_names
 from test.nodes import commanded
 from test.patterns import all_to_all
 
@@ -32,29 +31,29 @@ class _counts_arrivals:  # (a natural name for a record of arrivals: the templat
         self.log += 1.0
 
 
-@n2.node(receive=None)
-class _has_a_mask:
+@n2.node
+class _lowering_names:
+    """Names the lowering inserts into the hooks' code itself, and the template's, as the population's own: attrs
+    (mask, offs), locals (seed, is_target, w), time parameters (t_end, t_start)."""
+
     def __init__(self):
         self.mask: float = 0.0
+        self.offs: float = 0.0
+        self.last: float = -1.0
 
-    def update(self, time: n2.time):
-        self.mask += 1.0
-
-    def send(self, time: n2.time):
-        pass
-
-
-@n2.node(receive=None)
-class _local_offs:
-    def __init__(self):
-        self.potential: float = 0.0
-
-    def update(self, time: n2.time):
-        offs = 2.0
-        self.potential += offs
+    def update(self, t_end: n2.time):
+        seed = 2.0
+        is_target = 1.0
+        self.mask += seed
+        self.offs = t_end + is_target
 
     def send(self, time: n2.time):
         pass
+
+    def receive(self, t_start: n2.receives.time, edge: n2.receives.edge, source: n2.receives.source):
+        w = 3.0
+        self.mask += w
+        self.last = t_start
 
 
 def test_the_template_s_own_names_are_free_to_use():
@@ -63,17 +62,11 @@ def test_the_template_s_own_names_are_free_to_use():
     assert "u_log_ptr" in k.source and "u_ring = 2.0" in k.source
 
 
-@pytest.mark.parametrize("node, match", [
-    (_has_a_mask, r"_has_a_mask: the attr 'mask' is a name the hooks' lowering inserts"),
-    (_local_offs, r"_local_offs: the hook's local 'offs' is a name the hooks' lowering inserts"),
-], ids=["attr", "hook-local"])
-def test_a_name_the_lowering_inserts_is_rejected(node, match):
-    with pytest.raises(ValueError, match=match):
-        (node() * 4).fused_kernel()
-
-
-def test_the_lowering_s_names_are_the_template_s():
-    assert LOWERING_NAMES - {"tl", "math", "is_target"} <= _template_names()
+def test_the_lowering_s_names_are_free_to_use():
+    src = (_lowering_names() * 4).fused_kernel().source
+    for name in ("u_mask_ptr", "u_offs_ptr", "u_seed = 2.0", "u_is_target = 1.0", "u_w = 3.0", "u_t_end = t_end",
+                 "u_t_start = time"):
+        assert name in src, name
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a real GPU (CUDA/ROCm) to launch the kernel")
@@ -88,3 +81,21 @@ def test_template_named_attrs_hold_their_values():
     assert torch.equal(dst.log.cpu(), torch.full((8,), 8.0))
     runs = dst.network.scheduler.state(dst).run_id
     assert runs > 1 and torch.equal(dst.plan.cpu(), torch.full((8,), 2.0 * runs))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a real GPU (CUDA/ROCm) to launch the kernel")
+def test_the_lowering_s_names_hold_their_values():
+    """Every source fires once (all to all, a delay of 0.1): mask adds each run's 2.0 and each input's 3.0, offs
+    is the last run's end + 1 (runs of 0.1 from 0: run r ends at 0.1 r), last the inputs' arrival -- the
+    population's names next to the lowering's own (mask, offs, seed, is_target, w, t_end, t_start)."""
+    src, dst = commanded() * 8, _lowering_names() * 8
+    src.timestep = dst.timestep = 0.1
+    conn = src >> all_to_all >> dst
+    conn.delay = 0.1
+    src.fire_now = torch.ones(8)
+    dst.network.step(0.6)
+    runs = dst.network.scheduler.state(dst).run_id
+    t_end = 0.1 * runs
+    assert torch.equal(dst.mask.cpu(), torch.full((8,), 2.0 * runs + 3.0 * 8))
+    assert torch.allclose(dst.offs.cpu(), torch.full((8,), t_end + 1.0), atol=1e-5), (dst.offs, t_end)
+    assert bool((dst.last.cpu() > 0).all())

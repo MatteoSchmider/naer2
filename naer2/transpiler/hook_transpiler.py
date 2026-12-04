@@ -44,17 +44,24 @@ class HookTranspiler:
     """
 
     def __init__(self, hook: Hook, context: TranspilerContext, self_prefix: str = "", spike_lowering=None,
-                 default_spike_time: str = "t"):
+                 default_spike_time: str = "t", local_prefix: str = ""):
         """spike_lowering / default_spike_time: passed to IfTransformer (the
-        fused template's _SpikeSites); a hook without n2.spike() needs none."""
+        fused template's _SpikeSites); a hook without n2.spike() needs none.
+        local_prefix: the hook's own names -- every name it assigns, and its
+        time parameter -- renamed before anything is lowered (local_names), so
+        the names the lowering inserts (mask, offs, time, ...) never meet them;
+        with self_prefix the same, its self.x too (the fused template: u_)."""
         self.hook = hook
         self.context = context
         self.self_prefix = self_prefix
+        self.local_prefix = local_prefix
         self.spike_lowering = spike_lowering
         self.default_spike_time = default_spike_time
 
     def emit(self) -> list[ast.stmt]:
         func_copy = copy.deepcopy(self.hook.ast)
+        if self.local_prefix:
+            func_copy = _Rename({n: self.local_prefix + n for n in local_names(self.hook)}).visit(func_copy)
         transformed = SelfAttrTransformer(self.context, self.self_prefix).visit(func_copy)
         # Before IfTransformer, which unparses branch tests and spike-time
         # expressions into new statements: math/random calls there must
@@ -124,3 +131,27 @@ class HookTranspiler:
             prefixed_attrs = {f"{self.self_prefix}{attr}" for attr in dynamic_attrs}
             stmts = TargetMaskTransformer(prefixed_attrs).transform(stmts)
         return stmts
+
+
+def local_names(hook: Hook) -> set:
+    """A hook's own names: every name its body assigns (assignments, loop targets, ...) and its time parameter --
+    not self, not its edge / source parameters (their attributes are lowered by name: AttrPrefixTransformer), not
+    the globals it reads (math, random, n2, a module's constants)."""
+    from ..receives import time
+    names = {n.id for n in ast.walk(hook.ast) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
+    t = hook.parameter_type_to_name.get(time)
+    if t:
+        names.add(t)
+    return names - {"self"}
+
+
+class _Rename(ast.NodeTransformer):
+    """Every Name in `names` to its new name (identifiers only: an attribute or a keyword of that name stays)."""
+
+    def __init__(self, names: dict):
+        self.names = names
+
+    def visit_Name(self, node):
+        if node.id in self.names:
+            return ast.copy_location(ast.Name(id=self.names[node.id], ctx=node.ctx), node)
+        return node

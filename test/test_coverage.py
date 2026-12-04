@@ -94,9 +94,11 @@ def test_every_update_and_send_spike_site_is_emitted(src_A):
 
 
 def test_spike_times(pops, src_A):
-    # bare n2.spike(): the window's start (D-4); n2.spike(time + 1.0): verbatim, so not uniform
+    # bare n2.spike(): the window's start (D-4); n2.spike(time + 1.0): verbatim (the hook's time: u_time, bound
+    # to the run's end), so not uniform
     assert src_A.count("= t_start + gl.zeros([GROUP_SIZE], gl.float32, layout=LN)") == 3
-    assert "_e2 = time + 1.0 + gl.zeros([GROUP_SIZE], gl.float32, layout=LN)" in src_A
+    assert "_e2 = u_time + 1.0 + gl.zeros([GROUP_SIZE], gl.float32, layout=LN)" in src_A
+    assert "u_time = t_end" in src_A
     assert not pops["A"].fused_kernel().uniform_emission
 
 
