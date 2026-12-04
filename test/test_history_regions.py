@@ -1,7 +1,7 @@
 """
 Emission histories (naer2/history.py, SPIKES.md): a non-uniform producer writes each program's spikes into its own
-region of the run, ordered by (e, node) at the run's end -- the same order whatever the warps' timing; a uniform
-one keeps one flat list.
+region of the run, as emitted, and its last program merges the run into (e, node) order -- the same whatever the
+warps' timing, any region size; a uniform one keeps one flat list.
 """
 
 import pytest
@@ -47,35 +47,45 @@ class _bare:
             self.fire = 0.0
 
 
-def _run(node, n, group_size=128, **state):
+def _run(node, n, group_size=128, history_cap=None, **state):
     pop = node() * n
     gk = FusedKernelTemplate(pop).build()
     defaults = {a: v for a, v in pop.instance.__dict__.items() if a in pop.dynamic_attrs}
     rt = PopulationRuntime(gk, n, group_size=group_size, device="cuda:0", state={**defaults, **state},
-                           history_cap=2 * n)
+                           history_cap=history_cap or 2 * n)
     rt.run(1.0, 1.1, round_id=0)
     rt.check()
     return rt
 
 
-def test_a_non_uniform_producer_s_regions_come_ordered():
+def test_a_non_uniform_producer_s_run_comes_merged_in_order():
     n = 500
     left = (torch.arange(n) % 3).float()
     start = 1.09 - torch.arange(n) * 1e-4  # (later neurons earlier)
     rt = _run(_late_first, n, left=left, next_spike=start.clone())
     h = rt.history
     assert h.regions and h.G == 4 and h.R == 250  # (history_cap 1000 over 4 programs)
-    spikes = rt.emitted()
+    spikes = rt.emitted()  # (the run's merged list)
     assert len(spikes) == int(left.sum())
-    # program by program (its neurons 128 g .. 128 g + 127): exactly its spikes, in (e, node) order
-    pos = 0
+    assert spikes == sorted(spikes)
+    # each program's region count: its neurons' (128 g .. 128 g + 127) spikes
     for g in range(h.G):
-        k = int(h.counts[1, g])
-        region = spikes[pos:pos + k]
-        pos += k
-        assert all(g * 128 <= j < (g + 1) * 128 for _, j in region)
-        assert region == sorted(region)
-    assert pos == len(spikes)
+        assert int(h.counts[1, g]) == sum(1 for _, j in spikes if g * 128 <= j < (g + 1) * 128)
+
+
+def test_a_region_past_four_spikes_a_neuron():
+    """Ten spikes a neuron and run (0.003 apart), groups of 128: a region of 1280 (the cap over the 3 programs: a
+    full program's 128 neurons x 10), past the 4 x the group size its sort in shared memory held until 2026-12-04 --
+    every spike in the run's merged list, in (e, node) order."""
+    n = 300
+    start = 1.0 + (torch.arange(n) % 7).float() * 1e-3
+    rt = _run(_late_first, n, history_cap=3 * 10 * 128, left=torch.full((n,), 10.0), next_spike=start.clone())
+    h = rt.history
+    assert h.R == 1280 > 4 * 128
+    spikes = rt.emitted()
+    assert len(spikes) == 10 * n and spikes == sorted(spikes)
+    per = torch.bincount(torch.tensor([j for _, j in spikes]), minlength=n)
+    assert bool((per == 10).all())
 
 
 def test_a_non_uniform_producer_s_history_is_the_same_every_time():

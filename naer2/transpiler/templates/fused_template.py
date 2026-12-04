@@ -291,9 +291,7 @@ time = t_end
 # update, then send
 {textwrap.dedent(final_src)}
 {textwrap.dedent(stores)}
-{textwrap.dedent(flush)}if _REGIONS:  # (its region ordered by (e, node): a consumer's queues need a source's runs in e order)
-    _sort_region(pid, n_groups, history, hist_cap, run_id, K, GROUP_SIZE, NUM_WARPS)
-'''
+{textwrap.dedent(flush)}'''
         body = f'''# (QUEUES: every incoming connection one delay, a queue each -- SPIKES.md)
 n_ev, ok = _pull(pid, n_groups, plan, n_conns, ring, wmark_ptr, oflags, ctl, k_lo, slot_width, round_id, parity, hdrs,
                  trace, n_ev, SK, KP, MAX_CONNS, N_SLOTS, NSP, NUM_WARPS, GROUP_SIZE, TRACE, TRACE_CAP, BLOCK, QUEUES)
@@ -325,7 +323,7 @@ from triton.experimental.gluon import language as gl
 
 from naer2.trace import mark, trace_begin
 from naer2.transpiler.templates.fused import (_any_lane, _deliver, _emit_close, _emit_ctx, _emit_delivered, _emit_spikes,
-                                              _merge_if_last, _region_reset, _sort_region,
+                                              _merge_if_last, _region_reset,
                                               _pin_first, _pull, _pull_headers,
                                               _rand, _randn, _run_done, _run_entry, _status_slot, _run_gate,
                                               _run_status, _gate_skip, _ev_close, _run_from, RUN_WORDS)

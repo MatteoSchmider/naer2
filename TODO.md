@@ -39,11 +39,6 @@ easier on the new structure. Sizes: **S** hours, **M** a day or two, **L** a pro
   and launches round by round, unfused (a debugging and correctness path for now). To do it as a window:
   plan to its end, capture (or reuse a shape), replay. Note the ends: step(T) also runs the round starting at T
   (mini_ei: step(3.0) 7 rounds of 0.5 ms, run_graph(until=3.0) 6) -- to settle which is meant first.
-- **[M] Larger history regions** for producers emitting at precise times: a region is sorted in shared memory
-  (fused.py `_sort_region`), so at most 4 x the group size spikes a program and run -- ~4 a neuron. An
-  event-driven population's runs can be long (up to its input bound: `test/networks/long_range.py`'s A, ~20 ms,
-  up to ~10 spikes a neuron with a 2 ms refractory time): past it the run's spikes are lost (check() raises).
-  A sort past shared memory (in rounds, or a global one).
 - **[M] Reproducible order, uniform producers**: PD14's producers keep one flat, atomically placed history list,
   so a consumer's records -- its targets' summation order -- vary between runs (per-program regions cost 1.6 us
   a round on the 4090: a cheaper way, separately; non-uniform producers are reproducible: regions, merged once).
@@ -162,8 +157,8 @@ easier on the new structure. Sizes: **S** hours, **M** a day or two, **L** a pro
   delivery at exactly the delivery time (BRUNEL.md).
 - **D-5 `uniform_emission`** (this population's own spikes, every
   n2.spike() bare; `FusedKernel.uniform_emission`): its history one flat
-  list (else a region per program, sorted, merged once by the run's last
-  program). The pull takes any sources, the slotted ring and queues alike
+  list (else a region per program, as emitted -- any size --, merged once
+  by the run's last program into (e, node) order). The pull takes any sources, the slotted ring and queues alike
   (2026-12-02, SPIKES.md).
 - **D-6 per-connection receive code, selected per source spike** (a gap; the
   walk's lanes now hold different links -- a variant per lane, section 2):

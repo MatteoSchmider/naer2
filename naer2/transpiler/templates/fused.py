@@ -1760,7 +1760,7 @@ def _emit_delivered(fire, t, nodes, ectx):
     spike at t, straight into the program's region of the run's history (ectx: _emit_ctx) -- a run's slot is
     read only after the run. The queues' batch walk only (_walk_batch: fire over the program's neurons, any
     number of lanes; the template rejects it for a slotted ring, whose walk has a row per warp). Each firing lane
-    its place by an atomic -- the region is ordered at the run's end, _sort_region. nodes: the lanes' neurons;
+    its place by an atomic -- the run merged into (e, node) order at its end, _merge_run. nodes: the lanes' neurons;
     t: the spike time (broadcast to fire)."""
     gl.static_assert(len(fire.shape) == 1, "spikes inside delivery: the queues' batch walk only")
     p_count, h_count, h_min, h_node, h_time, h_overflow, hist_cap = ectx
@@ -1784,53 +1784,6 @@ def _region_reset(pid, n_groups, history, hist_cap, run_id, K: gl.constexpr):
     reads its region counts mid-pull, after its header (history.py). The program the count's only writer."""
     (_ht, _hc, _hw, _hm, h_counts, _hn, _hti, _ho) = history_ptrs(history, run_id % K, K, n_groups, hist_cap)
     gl.store(h_counts + pid, 0)
-
-
-@gluon.jit
-def _sort_region(pid, n_groups, history, hist_cap, run_id, K: gl.constexpr, GROUP_SIZE: gl.constexpr,
-                 NUM_WARPS: gl.constexpr):
-    """Program pid's region of the run's history (history.py) ordered by (e, node), in place -- a non-uniform
-    producer's (SPIKES.md: a consumer's queues need a source's runs in e order; the total key makes it the same
-    whatever order the warps emitted in). Up to 4 GROUP_SIZE spikes (four a neuron) through LDS: each one's rank among them
-    (the ones before it in (e, node, position)), then each written to its rank. More: left as it is, the
-    overflow flag set (EmissionHistory: R past 4 GROUP_SIZE raises)."""
-    (_ht, _hc, _hw, _hm, h_counts, h_node, h_time, h_overflow) = history_ptrs(history, run_id % K, K, n_groups,
-                                                                              hist_cap)
-    RS: gl.constexpr = 4 * GROUP_SIZE
-    LI: gl.constexpr = 32 * NUM_WARPS
-    JB: gl.constexpr = 32
-    node = h_node + pid * hist_cap
-    time = h_time + pid * hist_cap
-    gl.barrier()  # (the program's spikes all in its region: every warp's stores before the reads)
-    n = gl.minimum(gl.load(h_counts + pid), hist_cap)
-    if n > RS:
-        gl.atomic_max(h_overflow, 1)
-    elif n > 1:
-        SM: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [0])
-        L1: gl.constexpr = gl.BlockedLayout([1], [32], [NUM_WARPS], [0])
-        L2: gl.constexpr = gl.BlockedLayout([1, JB], [32, 1], [NUM_WARPS, 1], [1, 0])
-        LIr: gl.constexpr = gl.SliceLayout(1, L2)
-        LJr: gl.constexpr = gl.SliceLayout(0, L2)
-        q = gl.arange(0, RS, layout=L1)
-        s_e = _table(gl.load(time + q, mask=q < n, other=float("inf")), SM)
-        s_n = _table(gl.load(node + q, mask=q < n, other=0), SM)
-        gl.barrier()
-        for i0 in range(0, n, LI):
-            i = i0 + gl.arange(0, LI, layout=LIr)
-            vi = i < n
-            ei = s_e.gather(gl.minimum(i, RS - 1), 0)
-            ni = s_n.gather(gl.minimum(i, RS - 1), 0)
-            rank = gl.zeros([LI], gl.int32, layout=LIr)
-            for j0 in range(0, n, JB):
-                j = j0 + gl.arange(0, JB, layout=LJr)
-                ej = s_e.gather(gl.minimum(j, RS - 1), 0)[None, :]
-                nj = s_n.gather(gl.minimum(j, RS - 1), 0)[None, :]
-                e2 = ei[:, None]
-                n2 = ni[:, None]
-                before = (ej < e2) | ((ej == e2) & ((nj < n2) | ((nj == n2) & (j[None, :] < i[:, None]))))
-                rank += gl.sum((before & (j[None, :] < n)).to(gl.int32), axis=1)
-            gl.store(time + rank, ei, mask=vi)
-            gl.store(node + rank, ni, mask=vi)
 
 
 MB = gl.constexpr(1024)  # time bins a run's merge counts its spikes in (fine: ~1 spike a bin at Brunel's rates)
@@ -1859,7 +1812,8 @@ def _merge_if_last(pid, n_groups, history, hist_cap, run_id, t_end, K: gl.conste
 @gluon.jit
 def _merge_run(n_groups, h_counts, h_node, h_time, h_min, t_end, R, mcnt_p, mnode, mtime, snode, stime,
                NUM_WARPS: gl.constexpr, GS: gl.constexpr):
-    """A run's G sorted regions merged into its merged list in (e, node) order, by one program: the regions'
+    """A run's G regions (each in its program's emission order) merged into its merged list in (e, node) order,
+    by one program: the regions'
     starts (a scan over their counts); the spikes counted into MB time bins over [earliest e, window end) in LDS,
     the bins' starts by a scan; every spike into its bin's range of the scratch (any order within it, an LDS
     atomic); then each its bin's start + its rank among the bin's spikes by (e, node) -- a few each -- in the

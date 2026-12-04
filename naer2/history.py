@@ -18,10 +18,11 @@ in one region per producing program (G programs, R spikes each):
                   order, merged by its last program (a non-uniform producer:
                   SPIKES.md, a source run sorted once; fused.py _merge_run)
   scratch [2 G R] the merge's (one run at a time)
-Every program writes only its own region and count: the run's spikes in a
-fixed order -- the regions in program order, each in the program's own order
--- whatever the programs' timing (SPIKES.md: no atomics placing them, no
-program waiting on another). A consumer reads a run's counts and scans them.
+Every program writes only its own region and count (no program waiting on
+another), its spikes in the order it emitted them (an atomic a spike, within
+the program); the run's last program merges the regions into the merged list,
+(e, node) order -- the same whatever the programs' timing. A consumer reads
+the merged list (SPIKES.md: a source run sorted once).
 That's for producers whose spikes need ordering (non-uniform emission: in
 receive, at precise times); a uniform producer (every spike at its window's
 start, PD14) keeps one flat list -- one region, G = 1, its count the header's,
@@ -103,13 +104,10 @@ class EmissionHistory:
         if not regions:
             self.R = cap or max(n_neurons, 1)
         else:
+            # (any size: a region keeps its program's emission order -- the run's merge orders it, its last
+            # program's, fused.py _merge_run; until 2026-12-04 each region was sorted in shared memory first, at
+            # most 4 x the group size, a step left over from the consumers' merge)
             self.R = -(-cap // self.G) if cap else min(group_size, max(n_neurons, 1))
-            if self.R > 4 * group_size:  # (fused.py _sort_region: a region's order through LDS)
-                raise ValueError(f"a history region holds at most 4 x the group size ({4 * group_size}) spikes a "
-                                 f"run, not {self.R} (history_cap {cap} over {self.G} programs): a producer emitting "
-                                 f"at precise times sorts its region in shared memory (fused.py _sort_region) -- "
-                                 f"history_cap at most {4 * group_size * self.G}, 4 a neuron; larger regions not "
-                                 f"yet (TODO.md)")
         self.cap = self.G * self.R
         K, G, c = self.K, self.G, self.cap
         o_cnt, o_node = HDR_WORDS * K, HDR_WORDS * K + K * G
@@ -141,9 +139,14 @@ class EmissionHistory:
         return n, earliest
 
     def spikes(self, run_id: int) -> list[tuple[float, int]]:
-        """Run `run_id`'s spikes, [(e, node)] in the history's order (the regions in program order)."""
+        """Run `run_id`'s spikes, [(e, node)]: regions -- its merged list, in (e, node) order, once merged (its
+        count, header word 6, the regions' total), else the regions in program order, each as emitted; a flat
+        list in its order."""
         slot = self._slot(run_id)
         n = self.counts[slot].clamp(max=self.R).tolist() if self.regions else [min(int(self.header[slot, 2]), self.R)]
+        if self.regions and int(self.header[slot, 6]) == sum(n) > 0:
+            m = sum(n)
+            return list(zip(self.merged_time[slot, :m].tolist(), self.merged_node[slot, :m].tolist()))
         times, nodes = self.time[slot].tolist(), self.node[slot].tolist()
         return [(times[g * self.R + i], nodes[g * self.R + i]) for g in range(self.G) for i in range(n[g])]
 
