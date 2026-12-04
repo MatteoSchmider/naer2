@@ -2,7 +2,7 @@
 source line (nvdisasm's line info, with the inlining chain) -- the peak and where it sits, by function and line of
 the kernel's sources (fused.py, the generated hooks), each line's callers.
 
-    python tools/kernel_regs.py [brunel|pd14] [--N=10000] [--G=256] [--top=25] [--over=R] [--maxnreg=R]
+    python tools/kernel_regs.py [brunel|pd14] [--N=10000] [--G=256] [--top=25] [--over=R] [--maxnreg=R] [--peak]
 
 --over: list the instructions' lines where more than R registers are live (default: the kernel's count - 24);
 --maxnreg: compiled with that cap (a probe). nvdisasm: $NVDISASM, else the first whose flow analysis reads the
@@ -164,3 +164,15 @@ if spill:
     for (f, n, name), (st, ld, chain) in sorted(at.items(), key=lambda x: -(x[1][0] + x[1][1])):
         callers = " <- ".join(f"{fn}:{ln}" for _, ln, fn in (chain or []))
         print(f"  {st:3d} STL {ld:3d} LDL  {f}:{n} {name}" + (f"  <- {callers}" if callers else ""))
+if "--peak" in sys.argv:  # (the instructions at the peak, each with its whole inlining chain as nvdisasm gives it)
+    top = sorted(live.items(), key=lambda kv: -kv[1])[:int(opts.get("peak_n", 12))]
+    print("\nthe peak's instructions (live registers, offset, chain innermost first):")
+    for off, v in sorted(top):
+        chain = " <- ".join(f"{os.path.basename(f)}:{n}" for f, n in src.get(off, [])) or "(no line info)"
+        print(f"  {v:4d}  {off:#07x}  {chain}")
+    # ptxas's out-of-line subroutines (no line info, at the kernel's end): what calls them, and how much is live there
+    calls = [(int(m.group(1), 16), m.group(2)) for m in INSTR.finditer(lines) if re.search(r"\bCALL\b", m.group(2))]
+    print(f"\ncalls ({len(calls)}): live registers, offset, the call, its chain")
+    for off, ins in calls[:int(opts.get("peak_n", 12)) * 3]:
+        chain = " <- ".join(f"{os.path.basename(f)}:{n}" for f, n in src.get(off, [])) or "(no line info)"
+        print(f"  {live.get(off, 0):4d}  {off:#07x}  {ins[:90]:90s}  {chain}")

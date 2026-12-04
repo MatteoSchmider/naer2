@@ -282,6 +282,20 @@ atomics now). Same order, the same spikes. Steps 9.3 -> 6.2 us a batch (162 -> 1
 GPU a round 50k ~537 -> ~481, 100k ~665 -> ~590 (`tools/brunel_run.py`'s wall at 100k is bimodal, ~670 or
 ~1070 us a round, from its timed pass's 2 ring resizes -- host time, not the kernel's).
 
+**The place pass, per-warp quarters** (2026-12-03): each warp places a contiguous quarter of the batch -- counts
+per (quarter, owner), a cursor each, a link's place its cursor + its rank in its warp: a barrier a chunk instead
+of four; the next chunk's loads issued first. Rank 0.36 -> 0.21 us a chunk. A pairwise rank instead (every
+lane against the chunk's 128 keys, broadcast reads): 0.85, dropped. Pipelining the count pass the same way: no
+gain -- its chunk is bound by the record search, not the target load.
+
+**Tried, set aside: a per-batch record table** (2026-12-03). The record search (8 dependent LDS gathers a link,
+then 3 more for its record's fields) is ~40% of the count pass and runs again in the place pass. Searched once
+per batch instead -- 4 chunks' searches at once a thread, a byte a link in a 2 KiB table both passes read: Brunel
+GPU a round 10k 298 -> 257, 50k 447 -> 433, 100k 569 -> 538 us. Costs: 23.7 KiB shared (4 an SM barely fits);
+registers -- all 16 chunks' searches at once held ~60 more at the batch's start (163 a thread, 3 an SM at 100k),
+4 at once kept 128; PD14 +0.8 us a round (its few-owner walk unpacks each link once: the table only adds a fill
+and a barrier -- the two-pass path alone would avoid that, untested). Left out for its occupancy risk.
+
 PD14's program is a dozen dependent steps end to end, ~0.5-2 us each, nothing in a loop long enough to
 pipeline.
 
