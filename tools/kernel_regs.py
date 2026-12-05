@@ -36,13 +36,13 @@ else:
 
     G = int(opts["G"]) if "G" in opts else None
     net, pops = build(int(opts.get("N", 10000)), desc=dict(description, **({"group_size": G} if G else {})))
-net.run_graph(max_launches=1)
+net.step(rounds=1)
 torch.cuda.synchronize()
 if "maxnreg" in opts:
     for p in pops.values():
         p.runtime.maxnreg = int(opts["maxnreg"])
     net.executor.fused, net.executor.graphs = None, {}  # (rebuilt with the cap, compiled at its first launch)
-    net.run_graph(max_launches=1)
+    net.step(rounds=1)
     torch.cuda.synchronize()
 c = net.executor.fused_round().compiled
 cubin = tempfile.NamedTemporaryFile(suffix=".cubin", delete=False)

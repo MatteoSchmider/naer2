@@ -39,7 +39,7 @@ for p in pops.values():
 for _ in range(3):  # (the traced variants compiled outside a capture)
     P._advance("network", obj, 0)
 for _ in range(3):
-    net.run_graph(max_launches=1)
+    net.step(rounds=1)
 torch.cuda.synchronize()
 
 rows = collections.defaultdict(list)  # pop -> [(links, duration us)]
@@ -47,7 +47,7 @@ last = collections.Counter()  # pop of each round's last-ending program
 ends = []
 prev = {n: P._runtime("network", p).state["n_received"].clone() for n, p in pops.items()}
 for _ in range(ROUNDS):
-    net.run_graph(max_launches=1)
+    net.step(rounds=1)
     torch.cuda.synchronize()
     t0, latest = None, (0, None)
     for name, p in pops.items():

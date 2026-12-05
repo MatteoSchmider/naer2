@@ -5,7 +5,7 @@ recorded -- their distributions per round, the host's gap (wall - GPU) among the
     python tools/pd14_bench.py [--warm=1000] [--T=10000] [--window=100] [--G=256] [--hist=0.25]
 
 Per window:
-  wall   host time from the previous window's return to this one's (run_graph pipelines: the next window is
+  wall   host time from the previous window's return to this one's (step pipelines: the next window is
          planned and filled while one is in flight, so this is the cadence the host keeps -- no extra syncs; a
          window's wall can be below its GPU time, the GPU still on it when the host moves on)
   GPU    the window's graph replays, CUDA events around each (the GPU's own time, idle between replays not in it)
@@ -83,23 +83,23 @@ GR.WindowGraph.replay = replay
 from pd14_network import _network  # noqa: E402
 
 net, pops = _network(G)
-net.run_stepped(DT)
-while net.t < WARM - 1e-9:  # (the warm-up: compiles, captures, ring growths, the thalamic volley if before WARM)
-    net.run_graph(max_launches=min(WINDOW, round((WARM - net.t) / DT)))
+net.step_window = WINDOW
+net.step(WARM)  # (the warm-up: compiles, captures, ring growths, the thalamic volley if before WARM)
+net.finish_window()  # (the timed windows whole: from a window's start)
 torch.cuda.synchronize()
 clock = _nvml_clock()
 gpu.clear()
 events.update(resize=0, capture=0)
 
 windows = []
-t_end, r0 = net.t + T, net.round_id
+t_end, r0 = net.time + T, net.round_id
 t_start = tw = time.perf_counter()
-while net.t < t_end - 1e-9:
+while net.time < t_end - 1e-9:
     n_gpu, rs, cap, r = len(gpu), events["resize"], events["capture"], net.round_id
-    if not net.run_graph(max_launches=WINDOW):
+    if not net.step(rounds=WINDOW):
         break
     now = time.perf_counter()
-    windows.append(dict(t=net.t, rounds=net.round_id - r, wall=now - tw, gpu=gpu[n_gpu:], mhz=clock() if clock else 0,
+    windows.append(dict(t=net.time, rounds=net.round_id - r, wall=now - tw, gpu=gpu[n_gpu:], mhz=clock() if clock else 0,
                         quiet=events["resize"] == rs and events["capture"] == cap))
     tw = now
 torch.cuda.synchronize()

@@ -35,13 +35,14 @@ def _serial(work):
 
 
 obj = P._network(G)
+obj[0].step_window = WINDOW
 net = obj[0]
 for r in range(WARMUP):
     P._advance("network", obj, r)
     if r % 500 == 0:
         torch.cuda.synchronize()
 for _ in range(3):  # graph A captured, replayed twice
-    net.run_graph(max_launches=WINDOW)
+    net.step(rounds=WINDOW)
 torch.cuda.synchronize()
 graph_a = next(iter(net.executor.graphs.values()))
 n_kernels = sum(len(runs) for runs in net.plan(WINDOW, commit=False))
@@ -51,7 +52,7 @@ def capture(stream):
     """Graph B: the next window's schedule (uncommitted) recorded on stream, step by step."""
     tp = time.perf_counter()
     launches = net.plan(WINDOW, commit=False)
-    sched = Schedule(net, launches, net.device, upload=False)
+    sched = Schedule(net, launches)
     global t_plan
     t_plan = time.perf_counter() - tp
     global t_more
@@ -104,11 +105,11 @@ print(f"  capture alone (host, ms): record {rec:.1f} ({rec * 1e3 / n_kernels:.0f
 
 
 def window():
-    """A real window (run_graph: planned, its entries written, graph A replayed, committed -- for a clocked
+    """A real window (step(rounds=W): planned, its entries written, graph A replayed, committed -- for a clocked
     network it returns without waiting), its GPU time measured."""
     s, e = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
     s.record()
-    net.run_graph(max_launches=WINDOW)
+    net.step(rounds=WINDOW)
     e.record()
     return s, e
 
@@ -137,4 +138,4 @@ print(f"  a window, then B captured while it runs: capture {(t_cap - t_enq) * 1e
       f"(serial: {(alone + (rec + end + inst) / 1e3) * 1e3:.1f}); plan + schedule {t_plan * 1e3:.1f} ms"
       + (f"; {t_done}" if t_done else ""))
 print("  before the capture (ms): " + ", ".join(f"{k} {v * 1e3:.1f}" for k, v in t_more.items()))
-print(f"  graphs captured by run_graph meanwhile: {net.executor.captures}")
+print(f"  graphs captured by step meanwhile: {net.executor.captures}")

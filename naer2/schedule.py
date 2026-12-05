@@ -12,18 +12,17 @@ One entry is RUN_WORDS int32 words:
   - a direct run (PopulationRuntime.direct_params): one entry in the runtime's own pinned host schedule, its slot the
     run id mod the runtime's status slots (the kernel reads it from host memory; a slot is reused only
     once its run's status has been judged)
-  - a planned window (Schedule, from Network.plan): every population's runs of the window, numbered and
-    their ring positions advanced on the host, in device memory, uploaded once
-  - a captured window (naer2/graph.py): the same entries copied into a graph's own buffers before replay
+  - a captured window (Schedule, from Network.plan: every population's runs of the window, numbered and
+    their ring positions advanced on the host): the entries copied into a graph's own buffers before replay
+    (naer2/graph.py)
 
-A run too large for its ring inside a planned or captured window stops (and every run after it), and is rerun
+A run too large for its ring inside a captured window stops (and every run after it), and is rerun
 once the window's statuses are judged, the ring grown (naer2/sim/recovery.py: Recovery.recover).
 """
 
 import math
 
 import numpy as np
-import torch
 
 RUN_WORDS = 8  # (fused.py: RUN_WORDS, _run_entry)
 
@@ -41,12 +40,11 @@ class Schedule:
     """A planned window (Network.plan's launches) as run schedules, one per population: its runs numbered on
     from its runtime's run id, each run's ring slots from its ring's position advanced run by run (as
     PopulationRuntime.direct_params does it), its rounds from round0 on (default: the network's round id, the
-    launches its next rounds) -- in device memory (one upload).
+    launches its next rounds) -- on the host (naer2/graph.py stages them).
     launches[i]: launch i's runs as (population, entry index), in the plan's order. commit() moves the
     runtimes on past the window (run ids, ring positions), as if its runs had been made one by one."""
 
-    def __init__(self, network, launches: list, device, upload: bool = True, round0: int | None = None,
-                 round_times=None):
+    def __init__(self, network, launches: list, round0: int | None = None, round_times=None):
         round0 = network.round_id if round0 is None else round0
         # (each round's time, float64, as planned: where a window run in pieces resumes -- Executor.advance)
         self.round_times = np.asarray(round_times if round_times is not None else [], dtype=np.float64)
@@ -74,7 +72,6 @@ class Schedule:
         # (the runs' (t_start, t_end) as the scheduler computed them, float64: what a periodic window shifts --
         # its float32 entries' differences would carry their rounding into every window after, naer2/periodic.py)
         self.times = {key: np.array(t, dtype=np.float64) for key, t in times.items()}
-        self.buf = {key: torch.from_numpy(r).to(device) for key, r in self.rows.items()} if upload else {}
         self._ends = {key: (rows[key][0], run_ids[key], ring_pos[key]) for key in rows}
         self.runtimes = {key: rt for key, (rt, _) in rows.items()}  # (runtime id -> runtime)
         self.n_runs = {key: len(r) for key, (rt, r) in rows.items()}
@@ -84,9 +81,6 @@ class Schedule:
         what a captured graph of it depends on (the entries' values don't: the kernels read them)."""
         return tuple(tuple((id(pop._runtime), i, int(self.rows[id(pop._runtime)][i, 6])) for pop, i, _ in runs)
                      for runs in self.launches)
-
-    def entries(self, rt) -> torch.Tensor:
-        return self.buf[id(rt)]
 
     def commit(self) -> None:
         for rt, run_id, pos in self._ends.values():

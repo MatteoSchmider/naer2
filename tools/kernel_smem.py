@@ -23,7 +23,7 @@ opts = {a.split("=")[0][2:]: a.split("=")[1] for a in sys.argv if a.startswith("
 N = int(opts.get("N", 10000))
 G = int(opts["G"]) if "G" in opts else None
 network, pops = build(N, desc=dict(description, **({"group_size": G} if G else {})))
-network.run_graph(max_launches=1)
+network.step(rounds=1)
 torch.cuda.synchronize()
 fused = network.executor.fused_round()
 c = fused.compiled

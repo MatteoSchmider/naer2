@@ -1,9 +1,9 @@
 """
-Populations on the fused kernel's runtime (naer2/population.py: run(),
-fused_kernel(), runtime; TODO.md, runtime integration step 3), built
-through the DSL and run directly -- no Network: the kernel generated from
-their hooks, their dynamic attrs as the runtime's state, their incoming
-connections' simulation topologies from Fabric.simulation.
+Populations on the fused kernel's runtime (naer2/population.py: fused_kernel(), runtime), built through the
+DSL and run by a small network round by round (Network.step, every population clocked at 0.1 ms: one round a
+step): the kernel generated from their hooks, their dynamic attrs as the runtime's state, their incoming
+connections' simulation topologies from Fabric.simulation. Commands between steps are state assignments (a
+window run in part: copied in, Population.__setattr__).
 """
 
 import math
@@ -32,6 +32,7 @@ def _pair(n_src=300, n_dst=500, seed=0, consumer=None):
     conn.weight = torch.rand(conn.shape)
     conn.delay = 0.2
     dst.resolution = 0.1
+    src.timestep = dst.timestep = 0.1  # (every round both: one round a step)
     return src, dst, conn
 
 
@@ -47,20 +48,20 @@ def _expected(conn, fires, n):
 
 
 def test_a_population_runs_its_generated_kernel():
-    """The source fires once (round 0); its links reach the consumer in round
+    """The source fires once (round 0: its command consumed); its links reach the consumer in round
     2 (0.2 ms delay) -- every one, with its weight, nothing earlier."""
     src, dst, conn = _pair()
     fires = torch.rand(300, generator=torch.Generator().manual_seed(1)) < 0.3
+    src.fire_now = fires.float()
+    network = src.network
     for r in range(4):
-        t = round(1.0 + 0.1 * r, 6)
-        src.fire_now = fires.float() if r == 0 else torch.zeros(300)
-        src.run(t, t + 0.1, round_id=r)
-        dst.run(t, t + 0.1, round_id=r)
+        network.step(0.1)
         src.check()
         dst.check()
         if r == 0:
             assert sorted(node for _, node in src.emitted()) == fires.nonzero().flatten().tolist()
-            assert src._emission_summary() == (int(fires.sum()), pytest.approx(1.0))
+            run = network.position(src).run_id
+            assert src.runtime.history.summary(run) == (int(fires.sum()), pytest.approx(0.0))
         if r < 2:
             assert int(dst.runtime.state["n_received"].sum()) == 0, r
     count, total = _expected(conn, fires, 500)
@@ -74,22 +75,22 @@ def test_the_state_is_the_population_s_own():
     the attr shows -- and assigning one afterwards swaps the runtime's too."""
     src, dst, _ = _pair(consumer=PD14_neuron(K_cortical=2000))
     dst.potential = torch.full((500,), -60.0)
-    dst.run(1.0, 1.1, round_id=0)
+    dst.network.step(0.1)
     assert dst.potential is dst.runtime.state["potential"]
     assert not torch.all(dst.potential == -60.0)  # the update ran on it
     dst.potential = torch.full((500,), -70.0)
     assert dst.runtime.state["potential"] is dst.potential and dst.potential.is_cuda
-    dst.run(1.1, 1.2, round_id=1)
+    dst.network.step(0.1)
     assert not torch.all(dst.potential == -70.0)
 
 
 def test_a_population_without_connections():
     """The thalamic Poisson population: no incoming connections, no receive."""
     T = PD14_poisson(rate=0.12, t_start=1.0, t_stop=2.0) * 902
+    T.timestep = 0.1
     total = 0
-    for r in range(10):
-        t = round(1.0 + 0.1 * r, 6)
-        T.run(t, t + 0.1, round_id=r)
+    for r in range(20):  # (0 to 2 ms: its start at 1)
+        T.network.step(0.1)
         total += len(T.emitted())
     T.check()
     assert total > 902  # all at the start, then ~0.12 per ms
@@ -118,21 +119,19 @@ def test_a_run_too_large_for_its_ring_stops_and_reruns(chunk):
 
 def _stop_and_rerun(src, dst, conn):
     # the burst, then a different pattern every round right after it: the runs stopped behind the burst's
-    # intake are rerun with the commands they were launched with, not the later ones
+    # intake are rerun with the commands they were launched with, not the later ones (a command assigned
+    # mid-window: the pending runs settled first -- any rerun -- then copied in, Population.__setattr__)
     pattern = {r: torch.rand(300, generator=torch.Generator().manual_seed(2 + r)) < (0.3 if r == 0 else 0.01)
                for r in (0, 1, 2, 4)}
+    network = src.network
     with warnings.catch_warnings():
         warnings.simplefilter("error", RuntimeWarning)  # (a lost link warns)
         for r in range(8):
-            t = round(1.0 + 0.1 * r, 6)
-            src.fire_now = pattern.get(r, torch.zeros(300, dtype=torch.bool)).float()
-            src.run(t, t + 0.1, round_id=r)
-            dst.run(t, t + 0.1, round_id=r)
+            if r in pattern:  # (a command: consumed by the run, nothing to clear after)
+                src.fire_now = pattern[r].float()
+            network.step(0.1)
             if r == 0:
                 start = dst.runtime.ring.n_blocks
-                for rt in (src.runtime, dst.runtime):  # a stop noticed late: only once the status slots run out
-                    judge = rt.ledger.judge_pending
-                    rt.ledger.judge_pending = lambda wait, judge=judge: judge(wait) if wait else None
         dst.check()
     rt = dst.runtime
     assert rt.sizer.stops and rt.sizer.growths
@@ -151,11 +150,9 @@ def test_a_burst_over_several_slots_takes_blocks_as_its_cells_fill():
     conn.delay = 0.2 + 0.1 * torch.randint(0, 4, conn.shape, generator=torch.Generator().manual_seed(8)).float()
     dst.ring_block, dst.ring_in_flight = 4, 4.0  # (4x every segment once: a large arena)
     burst = torch.rand(300, generator=torch.Generator().manual_seed(9)) < 0.3
+    src.fire_now = burst.float()
     for r in range(8):
-        t = round(1.0 + 0.1 * r, 6)
-        src.fire_now = (burst if r == 0 else torch.zeros(300, dtype=torch.bool)).float()
-        src.run(t, t + 0.1, round_id=r)
-        dst.run(t, t + 0.1, round_id=r)
+        src.network.step(0.1)
         dst.runtime.settle()
         if r == 1:  # (the burst's intake)
             ring = dst.runtime.ring
@@ -186,11 +183,9 @@ def test_delays_over_256_buckets_arrive_exactly():
             n.index_add_(0, tgt[offs[s_]:offs[s_ + 1]][sel], torch.ones(int(sel.sum()), dtype=torch.int64))
         return n
 
+    src.fire_now = burst.float()
     for r in range(410):
-        t = round(1.0 + 0.1 * r, 6)
-        src.fire_now = (burst if r == 0 else torch.zeros(300, dtype=torch.bool)).float()
-        src.run(t, t + 0.1, round_id=r)
-        dst.run(t, t + 0.1, round_id=r)
+        src.network.step(0.1)
         if r == 200:  # (20 ms in: each link on time -- its bucket read right -- give or take the slot at hand)
             dst.runtime.settle()
             mid = dst.runtime.state["n_received"].cpu().long()
@@ -214,14 +209,14 @@ def test_pairs_past_256_links_take_two_byte_offsets():
     delay = 0.25 + 0.1 * torch.randint(0, 4, conn.shape, generator=torch.Generator().manual_seed(12)).float()
     conn.delay = delay
     dst.resolution = 0.1
+    src.timestep = dst.timestep = 0.1
+    src.network.fuse_rounds = False  # (the groups' warps differ, 512 neurons and 32: no one fused launch)
     burst = torch.rand(300, generator=torch.Generator().manual_seed(13)) < 0.1
+    src.fire_now = burst.float()
     for r in range(8):
-        t = round(1.0 + 0.1 * r, 6)
-        src.fire_now = (burst if r == 0 else torch.zeros(300, dtype=torch.bool)).float()
-        src.run(t, t + 0.1, round_id=r)
-        dst.run(t, t + 0.1, round_id=r)
+        src.network.step(0.1)
         dst.runtime.settle()
-        if r == 0:  # (each segment's links in the run covering its bucket's arrival, 1.0 + its mean delay: the
+        if r == 0:  # (each segment's links in the run covering its bucket's arrival, 0 + its mean delay: the
             # host's reading of the layout, SimulationTopology.segments, against the kernel's)
             topo = dst.runtime.plan.topologies[0]
             mean, target = topo.bucket_mean.tolist(), topo.link_target.long().tolist()
@@ -229,8 +224,8 @@ def test_pairs_past_256_links_take_two_byte_offsets():
             fired = set(burst.nonzero().flatten().tolist())
             for s_, g, b, lo, hi in topo.segments():
                 if s_ in fired:
-                    k = int(torch.floor((torch.tensor(1.0) + torch.tensor(mean[b])) / torch.tensor(0.1)))
-                    due.setdefault(k - 10, []).extend(g * 512 + (target[l] & 0xFFFF) for l in range(lo, hi))
+                    k = int(torch.floor(torch.tensor(mean[b]) / torch.tensor(0.1)))
+                    due.setdefault(k, []).extend(g * 512 + (target[l] & 0xFFFF) for l in range(lo, hi))
             want = torch.zeros(600, dtype=torch.int64)
         for x in due.get(r, []):
             want[x] += 1
@@ -248,16 +243,17 @@ def test_a_ring_arena_shrinks_back_and_keeps_what_it_holds():
     link) shrinks once their need stays below 0.4 of it (need x grow_at
     < half the size) for shrink_window runs -- to grow_to x the need -- and
     keeps what it holds: a burst taken in before the shrink (2 ms delay) and
-    delivered after it arrives exactly."""
+    delivered after it arrives exactly. (Windows of 2 rounds: the sizer decides as the runs' statuses are
+    judged, a window at a time.)"""
     src, dst, conn = _pair()
+    src.network.step_window = 2
     conn.delay = 2.0
     dst.ring_block, dst.ring_in_flight = 4, 4.0  # (4x every segment once: a large arena)
     burst = torch.rand(300, generator=torch.Generator().manual_seed(3)) < 0.05
     for r in range(30):
-        t = round(1.0 + 0.1 * r, 6)
-        src.fire_now = (burst if r == 1 else torch.zeros(300, dtype=torch.bool)).float()
-        src.run(t, t + 0.1, round_id=r)
-        dst.run(t, t + 0.1, round_id=r)
+        if r == 1:
+            src.fire_now = burst.float()
+        src.network.step(0.1)
         if r == 0:
             dst.runtime.sizer.shrink_window = 5
             start = dst.runtime.ring.n_blocks
@@ -287,15 +283,14 @@ def test_a_shrink_below_the_blocks_in_use_loses_links_and_runs_on(queues):
     burst = torch.rand(300, generator=torch.Generator().manual_seed(5)) < 0.3
     later = torch.rand(300, generator=torch.Generator().manual_seed(6)) < 0.05
     for r in range(12):
-        t = round(1.0 + 0.1 * r, 6)
-        src.fire_now = (burst if r == 0 else later if r == 6 else torch.zeros(300, dtype=torch.bool)).float()
-        src.run(t, t + 0.1, round_id=r)
-        dst.run(t, t + 0.1, round_id=r)
+        if r in (0, 6):
+            src.fire_now = (burst if r == 0 else later).float()
+        src.network.step(0.1)
         rt = dst.runtime
         if r == 0:
             assert rt.queues == queues
             rt.sizer.shrink_window = 1 << 30
-        if r == 1:  # the burst in the ring (round 1's pull), arriving at 1.3
+        if r == 1:  # the burst in the ring (round 1's pull), arriving at 0.3
             rt.settle()
             ring = rt.ring
             floor = ring.n_slots * (ring.keep + 1) + 1  # (the sizer's floor: RingSizer._floors)
@@ -321,12 +316,14 @@ def test_populations_draw_their_own_random_numbers():
     """random.random() draws from the population's own stream (Population.seed:
     RandomLoweringTransformer) -- two populations different by default, the
     same when their seeds are set equal."""
-    A = PD14_poisson(rate=0.5, t_start=1.0, t_stop=2.0) * 500
-    B = PD14_poisson(rate=0.5, t_start=1.0, t_stop=2.0) * 500
+    A = PD14_poisson(rate=0.5, t_start=0.0, t_stop=1.0) * 500
+    B = PD14_poisson(rate=0.5, t_start=0.0, t_stop=1.0) * 500
     for pop in (A, B):
-        pop.run(1.0, 1.1, round_id=0)  # every neuron fires at the start, then draws its next spike
+        pop.timestep = 0.1
+        pop.network.step(0.1)  # every neuron fires at the start, then draws its next spike
     assert not torch.equal(A.next_spike, B.next_spike)
-    C = PD14_poisson(rate=0.5, t_start=1.0, t_stop=2.0) * 500
+    C = PD14_poisson(rate=0.5, t_start=0.0, t_stop=1.0) * 500
+    C.timestep = 0.1
     C.seed = A.seed
-    C.run(1.0, 1.1, round_id=0)
+    C.network.step(0.1)
     assert torch.equal(A.next_spike, C.next_spike)

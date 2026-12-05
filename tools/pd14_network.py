@@ -80,13 +80,18 @@ def _runtimes(path, obj):
 def _advance(path, obj, r):
     """Round r of the path: the network's next step of one resolution, or the harness's round r."""
     if path == "network":
-        obj[0].run_stepped(RES)
+        obj[0].step(RES)  # (one round: every population runs every 0.1 ms)
     else:
         obj.round(r)
 
 
 def _runtime(path, p):
     return p.runtime if path == "network" else p
+
+
+def _last_run(path, obj, p) -> int:
+    """The last run made: the network's device position (its window's plan committed further), the harness's."""
+    return obj[0].position(p).run_id if path == "network" else p.run_id
 
 
 def record(path, out, ms, G, block=None, in_flight=None):
@@ -101,16 +106,17 @@ def record(path, out, ms, G, block=None, in_flight=None):
             rt = _runtime(path, p)
             rt.settle()  # (a stopped run rerun before its spikes are read)
             h = rt.history
-            for run in range(last.get(name, 0) + 1, rt.run_id + 1):  # a network step may hold several rounds
+            made = _last_run(path, obj, p)
+            for run in range(last.get(name, 0) + 1, made + 1):  # a network step may hold several rounds
                 runs.setdefault(name, []).append(
                     (h.round_of(run), h.window_end(run), sorted(h.spikes(run), key=lambda s: s[1])))
-            last[name] = rt.run_id
+            last[name] = made
         if r % 1000 == 0:
             print(f"  {path}: round {r} ({r * RES:.0f} ms), {time.time() - t0:.0f} s", flush=True)
     for p in _runtimes(path, obj).values():
         _runtime(path, p).check()
     sizes = {name: _runtime(path, p).n for name, p in _runtimes(path, obj).items()}
-    rounds = obj[0].round_id if path == "network" else n_rounds
+    rounds = n_rounds
     growths = {name: _runtime(path, p).sizer.growths for name, p in _runtimes(path, obj).items()}
     resizes = {name: _runtime(path, p).sizer.resizes for name, p in _runtimes(path, obj).items()}
     stops = {name: _runtime(path, p).sizer.stops for name, p in _runtimes(path, obj).items()}

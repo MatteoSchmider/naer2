@@ -17,7 +17,10 @@ arguments, then its constexprs (+ the kernel's own, FusedKernel.consts).
               the slotted ring or queues, either for any sources (SPIKES.md)
   run()       one run over [t_start, t_end) in round round_id: the sources'
               runs of earlier rounds taken in, every slot due by
-              deliver_until delivered, update, send, emission
+              deliver_until delivered, update, send, emission -- a direct
+              run, outside any network (the kernel tests' and the PD14
+              harness's: tools/pd14_setup.py; a population runs through
+              Network.step)
   launch()    one run's kernel launch, from its RunParams (a direct run, a
               planned one, a rerun)
 
@@ -115,8 +118,8 @@ class PopulationRuntime:
         self.seed = 0  # random.*'s stream (the population's own seed: Population.seed)
         self.trace = None
         self.overrun = torch.zeros(1, device=self.device, dtype=torch.int32)
-        self.ring_pos_on_device = False  # (its delivery position the device's: after a planned window, a stepped
-        # intake run -- their gated runs decide what they deliver; read back when needed, sync_ring_pos)
+        self.ring_pos_on_device = False  # (its delivery position the device's: after a window's gated runs --
+        # they decide what they deliver; read back when needed, sync_ring_pos)
         self._launchers = {}
         self.recovery = recovery(self.device)
         self.ledger = Ledger(self, self.n_groups, self.device)
@@ -165,11 +168,11 @@ class PopulationRuntime:
 
     def direct_params(self, t_start, t_end, deliver_until=None, round_id=None, num_warps=None,
                       gated: int = 0) -> RunParams:
-        """The next run's launch from the direct schedule (run()'s; a stepped round's, naer2/sim/executor.py):
-        its entry written into its status slot's row of the ledger's pinned host schedule (the slot judged
-        free first), the run id and the ring's delivery position moved on. gated 2: an intake run
-        (naer2/sim/scheduler.py: Scheduler.take) -- its kernel decides whether it delivers, so the delivery
-        position comes back from the device before it is used next (sync_ring_pos)."""
+        """The next run's launch from the direct schedule (run()'s): its entry written into its status slot's
+        row of the ledger's pinned host schedule (the slot judged free first), the run id and the ring's
+        delivery position moved on (after a window's gated runs: the device's first, sync_ring_pos). gated:
+        its kernel decides whether it delivers, so the delivery position comes back from the device before it
+        is used next."""
         num_warps = self._warps(num_warps)
         self.ledger.judge_pending(wait=False)
         if self.ring_pos_on_device:
@@ -178,10 +181,6 @@ class PopulationRuntime:
         self.ledger.free_slot()  # (the slot this run's kernel writes)
         self.run_id += 1
         k_lo, k_hi = self.ring.ring_pos, self.delivers_until(deliver_until if deliver_until is not None else t_end)
-        if self.ring.first_pending is not None:  # its ring empty before: from its first pending slot, at most
-            # its own start's (an event-driven population idle past its ring's length; gated runs: _run_from)
-            k_lo = max(k_lo, min(self.ring.first_pending, int(t_start // self.ring.slot_width), k_hi))
-            self.ring.first_pending = None  # (this run's pull adds records)
         slot = self.ledger.slot(self.run_id)
         write_entry(self.ledger.sched_np[slot], self.run_id, round_id if round_id is not None else self.run_id,
                     k_lo, k_hi, t_start, t_end, gated)
@@ -315,19 +314,10 @@ class PopulationRuntime:
         return int(self.ev[(run_id + 1) % 2, 1]) if run_id else 0
 
     def sync_ring_pos(self) -> None:
-        """The ring's delivery position from the device (after planned gated runs, a stepped intake run: only
-        their kernels know which ran; a sync)."""
+        """The ring's delivery position from the device (after gated runs: only their kernels know which ran;
+        a sync)."""
         self.ring.ring_pos = int(self.ev[(self.run_id + 1) % 2, 0])
         self.ring_pos_on_device = False
-
-    def next_arrival(self) -> float:
-        """A queue population (queues): its queues' next arrival after its last run -- every group's earliest head's
-        e + D_c, from the run's event state (fused.py _ev_close); inf: nothing queued. A readback."""
-        if self.run_id == 0:
-            return math.inf
-        row = self.ev[1 - self.run_id % 2, 2:].view(torch.float32)
-        row = torch.where(torch.isnan(row), torch.full_like(row, math.inf), row)
-        return float(row.min()) if len(row) else math.inf
 
     def delivers_until(self, t: float) -> int:
         """The last ring slot a run delivering up to time t delivers (its slots end by t)."""

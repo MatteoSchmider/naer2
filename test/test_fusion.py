@@ -3,7 +3,7 @@ Fused rounds (naer2/fusion.py, Network.fuse_rounds): a round in which every popu
 launch, each population's share its own generated body -- the same runs as unfused, so the same results
 (the links received exactly, the node state up to float rounding: _same_state): the mini E/I network
 (test/networks/mini_ei: two populations of PD14 neurons counting what they receive, all four connections,
-both clocked) through planned and captured windows, fused and not, every node attr compared.
+both clocked) through captured windows (step), fused and not, every node attr compared.
 """
 
 import pytest
@@ -16,18 +16,17 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def _run(mode: str, fuse: bool):
+def _run(fuse: bool):
     torch.manual_seed(0)
     network, pops = build(counted=True)
     for pop in pops.values():
         pop.potential = torch.normal(-52.0, 4.0, pop.potential.shape)  # (some fire from the start)
         for conn in pop.incoming:
             conn.delay = 0.5
-    network.run_stepped(0.1)  # the first round: every runtime built
     network.fuse_rounds = fuse
-    run = network.run_planned if mode == "planned" else network.run_graph
+    network.step_window = 10
     for _ in range(3):
-        run(max_launches=10)
+        network.step(rounds=10)
     for pop in pops.values():
         pop.check()
     launches = network.executor.fused.launches if network.executor.fused is not None else 0
@@ -35,12 +34,11 @@ def _run(mode: str, fuse: bool):
     return state, launches
 
 
-@pytest.mark.parametrize("mode", ["planned", "graph"])
-def test_fused_rounds_run_what_unfused_ones_do(mode):
-    state, none = _run(mode, fuse=False)
-    state_f, launches = _run(mode, fuse=True)
-    # every round one fused launch: the planned windows' 30; a graph's at its captures (two, then replays)
-    assert none == 0 and launches == (30 if mode == "planned" else 20)
+def test_fused_rounds_run_what_unfused_ones_do():
+    state, none = _run(fuse=False)
+    state_f, launches = _run(fuse=True)
+    # every round one fused launch, counted at the window graph's captures (two turns, then replays)
+    assert none == 0 and launches == 20
     assert _delivered(state), "links were delivered"
     _same_state(state, state_f)
 
@@ -73,11 +71,11 @@ def test_rounds_not_every_population_runs_launch_per_population():
             pop.potential = torch.normal(-52.0, 4.0, pop.potential.shape)
             for conn in pop.incoming:
                 conn.delay = 0.5
-        network.run_stepped(0.2)
         network.fuse_rounds = fuse
         rounds = network.plan(max_launches=10)
         mixed = sum(1 for r in rounds if len(r) == 1)
-        network.run_planned(max_launches=10)
+        network.step_window = 10
+        network.step(rounds=10)
         for pop in pops.values():
             pop.check()
         launches = network.executor.fused.launches if network.executor.fused is not None else 0
@@ -85,5 +83,6 @@ def test_rounds_not_every_population_runs_launch_per_population():
                 launches, mixed, len(rounds))
     state, _, _, _ = run(False)
     state_f, launches, mixed, n_rounds = run(True)
-    assert 0 < mixed < n_rounds and launches == n_rounds - mixed
+    # (the fused launches counted at the window graph's captures: once a turn captured)
+    assert 0 < mixed < n_rounds and launches > 0 and launches % (n_rounds - mixed) == 0
     _same_state(state, state_f)

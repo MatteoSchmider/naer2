@@ -58,14 +58,15 @@ def _run(network, pops, until, D=1.5):
     spikes, read = {k: [] for k in pops}, {k: 0 for k in pops}
     t = 0.0
     while t < until - 1e-9:
-        network.run_stepped(D)
+        network.step(D)
         t += D
         for k, p in pops.items():
             rt = p.runtime
             rt.settle()
-            for run in range(read[k] + 1, rt.run_id + 1):
+            last = network.position(p).run_id  # (the device's last run: the window's plan is committed further)
+            for run in range(read[k] + 1, last + 1):
                 spikes[k] += rt.history.spikes(run)
-            read[k] = rt.run_id
+            read[k] = last
     return spikes, t
 
 
@@ -113,7 +114,7 @@ def test_brunel_connects_without_a_resolution_warning():
     network, pops = build(2000)
     with warnings.catch_warnings():
         warnings.simplefilter("error", RuntimeWarning)
-        network.run_stepped(1.5)
+        network.step(1.5)
     assert all(p.runtime.queues for p in pops.values() if p.incoming)
     assert pops["E"]._slot_width_from() == (pytest.approx(1.5), "derived clock")
 
@@ -124,8 +125,9 @@ def test_brunel_in_captured_windows_from_its_start_runs_fused_rounds():
     first arrival, a round between P's: twice the rounds, none fused)."""
     torch.manual_seed(0)
     network, pops = build(2000)
+    network.step_window = 20
     for _ in range(3):
-        network.run_graph(max_launches=20)
+        network.step(rounds=20)
     for p in pops.values():
         p.check()
     assert network.round_id == 60  # (60 rounds: t the last one's, 88.5 ms)

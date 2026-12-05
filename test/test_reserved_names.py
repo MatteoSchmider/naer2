@@ -77,10 +77,9 @@ def test_template_named_attrs_hold_their_values():
     src.fire_now = torch.ones(8)
     src.timestep = dst.timestep = 0.1
     src >> all_to_all >> dst
-    dst.network.run_stepped(0.5)
+    dst.network.step(0.5)  # (five runs: 0.0 to 0.4)
     assert torch.equal(dst.log.cpu(), torch.full((8,), 8.0))
-    runs = dst.network.scheduler.state(dst).run_id
-    assert runs > 1 and torch.equal(dst.plan.cpu(), torch.full((8,), 2.0 * runs))
+    assert dst.network.position(dst).run_id == 5 and torch.equal(dst.plan.cpu(), torch.full((8,), 2.0 * 5))
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a real GPU (CUDA/ROCm) to launch the kernel")
@@ -93,8 +92,9 @@ def test_the_lowering_s_names_hold_their_values():
     conn = src >> all_to_all >> dst
     conn.delay = 0.1
     src.fire_now = torch.ones(8)
-    dst.network.run_stepped(0.6)
-    runs = dst.network.scheduler.state(dst).run_id
+    dst.network.step(0.6)  # (six runs: 0.0 to 0.5)
+    runs = 6
+    assert dst.network.position(dst).run_id == runs
     t_end = 0.1 * runs
     assert torch.equal(dst.mask.cpu(), torch.full((8,), 2.0 * runs + 3.0 * 8))
     assert torch.allclose(dst.offs.cpu(), torch.full((8,), t_end + 1.0), atol=1e-5), (dst.offs, t_end)

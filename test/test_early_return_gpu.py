@@ -25,13 +25,11 @@ def test_early_returns_in_receive_and_update(per_link):
     conn.weight = weight
     conn.delay = (0.2 + 0.1 * (torch.rand(conn.shape) < 0.5).float()) if per_link else 0.2
     dst.resolution = 0.1
+    src.timestep = dst.timestep = 0.1
     fires = torch.rand(200, generator=torch.Generator().manual_seed(1)) < 0.3
+    src.fire_now = fires.float()  # (round 0's command: consumed by its run)
     n_rounds = 8
-    for r in range(n_rounds):
-        t = round(1.0 + 0.1 * r, 6)
-        src.fire_now = (fires if r == 0 else torch.zeros(200, dtype=torch.bool)).float()
-        src.run(t, t + 0.1, round_id=r)
-        dst.run(t, t + 0.1, round_id=r)
+    src.network.step(0.1 * n_rounds)
     dst.check()
     assert dst.runtime.queues != per_link
     # every link of a firing source of weight 0.5 or more, summed into its target -- the lighter ones returned

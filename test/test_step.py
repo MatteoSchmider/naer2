@@ -1,7 +1,7 @@
 """
 Network.step (Executor.advance, naer2/graph.py): every round starting in [T, T + dt), T where the simulation
 resumes -- windows planned whole on a fixed grid, captured once per shape, run in pieces as far as each step
-reaches. Its results are the whole windows' (run_graph up to the same time), bit for bit, however the steps cut
+reaches. Its results are one step's up to the same time (whole windows), bit for bit, however the steps cut
 the windows:
 
   counted   a window whose every round runs the same populations (mini_ei): blocks of 2^j rounds wherever the
@@ -51,14 +51,10 @@ def _state(pops) -> dict:
 
 
 def _whole(coarse: bool, until: float):
-    """The reference: whole windows of W rounds (run_graph), every round starting before until."""
+    """The reference: one step to until -- whole windows of W rounds (each its own graph), the last cut at
+    until."""
     network, pops = _network(coarse, small=False)
-    rounds = 0
-    while True:
-        n = network.run_graph(max_launches=W, until=until - 1e-9)
-        rounds += n
-        if n < W:
-            break
+    rounds = network.step(until)
     return _state(pops), rounds
 
 
@@ -143,15 +139,16 @@ def test_time_is_where_the_simulation_stands():
     assert network.time == pytest.approx(2.5)
 
 
-def test_run_graph_finishes_a_window_run_in_part():
-    """run_graph after a step that ended inside a window: the window's remaining rounds first (its plan is
-    committed), then run_graph's own -- the rounds are the whole windows'."""
+def test_finish_window_and_steps_by_rounds():
+    """finish_window after a step that ended inside a window: the window's remaining rounds (its plan is
+    committed); step(rounds=n): the next n rounds -- the rounds are the whole windows'."""
     network, pops = _network(coarse=False, small=False)
     assert network.step(1.2) == 3
-    assert network.run_graph(max_launches=W) == (W - 3) + W
-    assert network.executor.partial is None and network.time == pytest.approx(2 * W * 0.5)
-    state, rounds = _whole(False, 2 * W * 0.5)
-    assert rounds == 2 * W
+    assert network.finish_window() == W - 3 and network.finish_window() == 0
+    assert network.step(rounds=W + 2) == W + 2 and network.step(rounds=W - 2) == W - 2
+    assert network.executor.partial is None and network.time == pytest.approx(3 * W * 0.5)
+    state, rounds = _whole(False, 3 * W * 0.5)
+    assert rounds == 3 * W
     _equal(state, _state(pops))
 
 
@@ -163,8 +160,10 @@ def test_assigning_state_mid_window_takes_effect_at_the_next_round():
         network, pops = _network(coarse=False, small=False)
         if pieces:
             network.step(1.4)  # (3 rounds: inside the first window)
-        else:
-            network.run_graph(max_launches=3)
+        else:  # (a window of 3 rounds: the assignment between windows, the runtime's tensor replaced)
+            network.step_window = 3
+            network.step(rounds=3)
+            network.step_window = W
         pops["E"].potential = torch.full(pops["E"].potential.shape, -50.0)  # (near threshold: E fires)
         if pieces:
             for dt in (2.0, 3.3, 4.0):
@@ -173,8 +172,7 @@ def test_assigning_state_mid_window_takes_effect_at_the_next_round():
             until = network.time
         else:
             until = 0.5 * (3 + 4 + 7 + 8)
-            while network.run_graph(max_launches=W, until=until - 1e-9):
-                pass
+            network.step(until - network.time)
             captures = None
         return _state(pops), captures, until
 
@@ -186,7 +184,7 @@ def test_assigning_state_mid_window_takes_effect_at_the_next_round():
 
 def test_adding_a_population_mid_window_raises():
     """A population merged in while a window is run in part: the window's plan is committed without it, so
-    neither the next step nor run_graph can go on (finish the window before changing the network). (A
+    neither the next step nor finish_window can go on (finish the window before changing the network). (A
     connection added between populations that have runtimes isn't picked up at all yet: TODO.md.)"""
     from test.networks.PD14.counted import PD14_counted
     network, pops = _network(coarse=False, small=False)
@@ -195,7 +193,7 @@ def test_adding_a_population_mid_window_raises():
     with pytest.raises(RuntimeError, match="network changed"):
         network.step(1.0)
     with pytest.raises(RuntimeError, match="network changed"):
-        network.run_graph(max_launches=W)
+        network.finish_window()
 
 
 def test_position_is_the_devices_mid_window():

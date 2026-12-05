@@ -1,8 +1,8 @@
 """
 Periodic windows (naer2/periodic.py, Network.periodic_windows): a clock-only network's captured windows, once
 three planned ones in a row repeat, extrapolated instead of planned -- the same entries as planning gives (the
-integer columns exactly, the times as float32), so the same results; something else running in between
-(step()) makes it plan again; an event-driven network never uses them.
+integer columns exactly, the times as float32), so the same results; a window of another length in between
+makes it plan again; an event-driven network never uses them.
 """
 
 import numpy as np
@@ -27,24 +27,26 @@ def _mini(periodic: bool):
         pop.potential = torch.normal(-52.0, 4.0, pop.potential.shape)
         for conn in pop.incoming:
             conn.delay = 0.5
-    network.run_stepped(0.1)
     network.periodic_windows = periodic
     return network, pops
 
 
 def _windows(network, pops, n, between=None, monkeypatch=None):
-    """n windows of 10 rounds through run_graph, every one's entries recorded (by population: E's, I's)."""
+    """n windows of 10 rounds through step, every one's entries recorded (by population: E's, I's)."""
     rows = []
 
-    def recording(self, schedule):
+    def recording(self, schedule, rounds=None):
         rows.append({name: schedule.rows[id(p.runtime)].copy() for name, p in pops.items()})
-        return _REPLAY(self, schedule)
+        return _REPLAY(self, schedule, rounds)
 
     monkeypatch.setattr(graph.WindowGraph, "replay", recording)
+    network.step_window = 10
     for w in range(n):
-        network.run_graph(max_launches=10)
-        if between is not None and w == between:
-            network.run_stepped(0.3)
+        network.step(rounds=10)
+        if between is not None and w == between:  # (a window of 3 rounds: another shape)
+            network.step_window = 3
+            network.step(rounds=3)
+            network.step_window = 10
     for pop in pops.values():
         pop.check()
     state = {(n_, a): t.detach().cpu().clone() for n_, p in pops.items() for a, t in p.runtime.state.items()}
@@ -58,7 +60,7 @@ def _same_rows(a: dict, b: dict) -> None:
         assert np.array_equal(a[key][:, 4:6], b[key][:, 4:6]), "times (float32)"
 
 
-@pytest.mark.parametrize("between", [None, 4], ids=["windows only", "a step in between"])
+@pytest.mark.parametrize("between", [None, 4], ids=["windows only", "a shorter window in between"])
 def test_periodic_windows_are_the_planned_ones(between, monkeypatch):
     planned_net, planned_pops = _mini(periodic=False)
     rows_p, state_p = _windows(planned_net, planned_pops, 9, between, monkeypatch)
@@ -74,8 +76,8 @@ def test_periodic_windows_are_the_planned_ones(between, monkeypatch):
 def test_an_event_driven_network_plans_every_window():
     from test.test_network_step import _net
     network, A, B, conn, fires = _net(0.5)
-    network.run_stepped(0.05)
     network.periodic_windows = True
+    network.step_window = 2
     for _ in range(4):
-        network.run_graph(max_launches=2)
+        network.step(rounds=2)
     assert network.executor.periodic._shift is None and network.executor.periodic._k == 0

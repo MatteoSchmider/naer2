@@ -1,5 +1,5 @@
 """
-Captured windows (Network.run_graph, naer2/graph.py) whose runs stop: a ring too small for a run inside a
+Captured windows (Network.step, naer2/graph.py) whose runs stop: a ring too small for a run inside a
 replayed window -- the window's runs are pending as one per runtime and judged together (naer2/sim/ledger.py: WindowPart),
 its journal entry one for the whole window (naer2/sim/recovery.py: Window): the stop found when the window is judged, every
 run not known complete rerun through its population's own kernel, in launch order, the ring grown -- and the
@@ -29,10 +29,10 @@ def _run(small: bool, fuse: bool):
             conn.delay = 0.5
     if small:  # E's arena at its minimum: 4-record blocks, nothing for spikes in flight
         pops["E"].ring_block, pops["E"].ring_in_flight = 4, 0.0
-    network.run_stepped(0.1)
     network.fuse_rounds = fuse
+    network.step_window = 10
     for _ in range(4):
-        network.run_graph(max_launches=10)
+        network.step(rounds=10)
     for pop in pops.values():
         pop.check()
     state = {(n, a): t.detach().cpu().clone() for n, p in pops.items() for a, t in p.runtime.state.items()}
@@ -69,24 +69,23 @@ def test_a_stop_inside_a_captured_window_is_rerun(fuse, monkeypatch):
 
 
 def test_a_fresh_network_goes_straight_into_captured_windows():
-    """run_graph on a network nothing has run yet: its runtimes built (Network._ensure_runtimes), then planned,
-    captured and replayed from t = 0 -- the links received and the state those of stepping it as long."""
-    def run(graph: bool):
+    """step on a network nothing has run yet: its runtimes built (Network._ensure_runtimes), then planned,
+    captured and replayed from t = 0 -- the links received and the state the same whatever the windows'
+    length (one window of the step's six rounds and more; a window a round)."""
+    def run(window: int):
         torch.manual_seed(0)
         network, pops = build(counted=True)
         for pop in pops.values():
             pop.potential = torch.normal(-52.0, 4.0, pop.potential.shape)
             for conn in pop.incoming:
                 conn.delay = 0.5
-        if graph:
-            network.run_graph(until=3.0)  # (rounds before 3.0: six of 0.5 ms)
-        else:
-            network.run_stepped(2.5)  # (step's rounds up to its end, the one at 2.5 too: the same six)
+        network.step_window = window
+        assert network.step(3.0) == 6  # (rounds before 3.0: six of 0.5 ms)
         for pop in pops.values():
             pop.check()
             pop.runtime.settle()
         return {(n, a): t.detach().cpu().clone() for n, p in pops.items() for a, t in p.runtime.state.items()}
 
-    state_g, state_s = run(True), run(False)
+    state_g, state_s = run(128), run(1)
     assert _delivered(state_s)
     _same_state(state_g, state_s)

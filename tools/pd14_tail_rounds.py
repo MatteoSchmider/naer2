@@ -36,7 +36,7 @@ for _ in range(3):  # (the traced variants compiled outside a capture)
 if "--unfused" in sys.argv:  # (else as PD14's definition sets it: net.py)
     net.fuse_rounds = False
 for _ in range(3):
-    net.run_graph(max_launches=1)
+    net.step(rounds=1)
 torch.cuda.synchronize()
 
 
@@ -58,7 +58,7 @@ def program(prog):
 
 rounds = []
 for _ in range(ROUNDS):
-    net.run_graph(max_launches=1)
+    net.step(rounds=1)
     torch.cuda.synchronize()
     t0, last, total = None, None, collections.Counter()
     durs = {}

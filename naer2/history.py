@@ -47,8 +47,8 @@ finds and raises its overrun flag.
 # cap: a neuron can fire any number of times per run (in receive, after every delivery, at several send sites --
 #   D-3), so cap is sized per population (Population.history_cap; default one spike per neuron), a run beyond it
 #   raising the overflow flag (PopulationRuntime.check raises)
-# What an event-driven consumer's scheduling needs of a source run (spike count, earliest e)
-#   is the slot header, read on the host -- a sync per run, kept for now (D-13)
+# What a gated run of an event-driven consumer needs of a source run (spike count, earliest e) is the slot
+#   header, read by its kernel (fused.py _gate_skip)
 import math
 
 import torch

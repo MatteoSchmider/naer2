@@ -66,8 +66,6 @@ class Population:
         # (its scheduling -- last run, horizon, pending run times: the network's, naer2/sim/scheduler.py)
         self._min_delays: dict = {}
         self._max_delays: dict = {}
-        # (its last run's emission summary, read back once per run: _emission_summary)
-        self._summary: tuple[int, int, float] | None = None
 
         # The fused kernel's runtime (naer2/sim/runtime.py), built on the first
         # run: the kernel generated from this population's hooks
@@ -206,46 +204,6 @@ class Population:
     def last_update(self) -> float:
         """The start of this population's last run as the network scheduled it (-inf: none yet)."""
         return self.network.scheduler.state(self).last_update
-
-    # ---- the device's feedback to the scheduler (naer2/sim/scheduler.py): readbacks, host syncs (TODO.md, D-13)
-
-    def _emission_summary(self) -> tuple[int, float]:
-        """(number of spikes, earliest emission time) of this population's
-        last run: its history's header, read back once per run and shared by
-        all consumers."""
-        rt = self._runtime
-        if rt is None or rt.run_id == 0:
-            return 0, math.inf  # no kernel ran: nothing emitted
-        if self._summary is None or self._summary[0] != rt.run_id:
-            rt.settle()  # (a stopped run rerun first)
-            self._summary = (rt.run_id, *rt.history.summary(rt.run_id))
-        return self._summary[1], self._summary[2]
-
-    def _pending_arrival(self) -> tuple[float, float] | None:
-        """An event-driven population runs when an arrival is due: its ring
-        knows the next one after a run -- the first slot still holding
-        records (later per-link arrivals of spikes already taken in). A run
-        at that slot's end is the first that can deliver it: (that run time,
-        its earliest spike -- the slot's start); a queue population's, exact
-        (its queues' next arrival, from the run's event state: fused.py
-        _ev_close). None: nothing pending. After the round's join
-        (Network.step): the run is on this population's stream."""
-        if self._runtime is None:
-            return None  # no kernel ran: nothing pending
-        self._runtime.settle()  # (a stopped run rerun first)
-        if self._runtime.ring_pos_on_device:  # (gated runs: whether they delivered, their kernels know)
-            self._runtime.sync_ring_pos()
-        ring = self._runtime.ring
-        if self._runtime.queues:
-            nxt = self._runtime.next_arrival()
-            return (nxt, nxt) if math.isfinite(nxt) else None
-        pending = ring.run_count.view(ring.n_groups, ring.n_slots).amax(0).tolist()  # (per slot, over the groups)
-        ring.first_pending = math.inf  # (none: the ring is empty -- its next run starts from its own start)
-        for k in range(ring.ring_pos, ring.ring_pos + ring.n_slots):
-            if pending[k % ring.n_slots]:
-                ring.first_pending = k
-                return (k + 1) * ring.slot_width, k * ring.slot_width  # (a run at the slot's end)
-        return None
 
     def _max_delay(self, conn) -> float:
         """Largest delay on `conn` (0.0 if it has none), cached (as _min_delay)."""
@@ -463,23 +421,17 @@ class Population:
                                   arena=self._ring_arena(topologies, n_slots), min_delays=min_delays)
         self._connected = True
 
-    def run(self, t_start: float, t_end: float, deliver_until: float | None = None, round_id: int | None = None,
-            stream=None) -> None:
-        """One run of the fused kernel over [t_start, t_end) in round
-        `round_id`: what the sources emitted in earlier rounds taken in,
-        every slot due by deliver_until (default t_end) delivered, update,
-        send, emission into the history -- the direct one (a stepped round's:
-        naer2/sim/executor.py)."""
-        self.runtime.run(t_start, t_end, deliver_until=deliver_until, round_id=round_id, stream=stream)
-
     def check(self) -> None:
         """Raise on what the last runs flagged (ring overflow, far-future arrivals, history overrun)."""
         if self._runtime is not None:
             self._runtime.check()
 
     def emitted(self) -> list[tuple[float, int]]:
-        """The last run's spikes, [(e, node)] in flat-list order."""
-        return self._runtime.emitted()
+        """The spikes of its last run made (the device's: Network.position -- mid-window, its window's plan
+        is committed further), [(e, node)] in flat-list order."""
+        rt = self._runtime
+        rt.settle()
+        return rt.history.spikes(self.network.position(self).run_id)
 
     def __setattr__(self, name, value):
         if name[0] == "_":  # the internal bookkeeping (the scheduler sets these every round): never a dynamic attr

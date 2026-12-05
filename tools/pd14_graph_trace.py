@@ -8,7 +8,7 @@ between dependent graph nodes, the barrier).
     python tools/pd14_graph_trace.py analyze OUT_cuda_gpu_trace.csv [--window=100]
 (cloud/remote run: the three in one go, see the commit's notes)
 
-run: warm up stepped, three windows through run_graph (captured, replayed), then one more with the profiler on.
+run: warm up stepped, three windows through step(rounds=W) (captured, replayed), then one more with the profiler on.
 analyze: the trace's kernels in start order, split into rounds (by the barrier kernel, else 9 kernels a round).
 """
 
@@ -27,6 +27,7 @@ if sys.argv[1] == "run":
     import pd14_network as P
 
     obj = P._network(256)
+    obj[0].step_window = WINDOW
     net = obj[0]
     net.executor.barrier = "--barrier" in sys.argv
     for r in range(WARMUP):
@@ -36,11 +37,11 @@ if sys.argv[1] == "run":
     if "--fuse" in sys.argv or "--unfused" in sys.argv:  # (else as PD14's definition sets it: net.py)
         net.fuse_rounds = "--fuse" in sys.argv
     for _ in range(3):
-        net.run_graph(max_launches=WINDOW)
+        net.step(rounds=WINDOW)
     torch.cuda.synchronize()
     torch.cuda.profiler.start()
     for _ in range(opts.get("windows", 1)):
-        net.run_graph(max_launches=WINDOW)
+        net.step(rounds=WINDOW)
     torch.cuda.synchronize()
     torch.cuda.profiler.stop()
     print("traced one window; captures:", net.executor.captures)

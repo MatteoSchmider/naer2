@@ -4,7 +4,7 @@ the round's fused kernel -- each population's share -- on one wall-clock axis, a
     python tools/trace_brunel.py [--N=12500] [--rounds=60] [--warm=100] [--level=1|2|3] [--cap=4096] [--G=256] [--maxnreg=R] [--owner=OW]
                                  [--intervals]
 
-Brunel (test/networks/Brunel) runs in captured windows from its start (Network.run_graph: one fused kernel a
+Brunel (test/networks/Brunel) runs in captured windows from its start (Network.step: one fused kernel a
 round), --warm rounds untraced past the transient; then traced, one round a window (a 1-round window's graph:
 the same fused kernel, replayed), --rounds of them, each read back after its window. Brunel's activity
 oscillates (a round's span ~10x from quiet to burst): what throughput sees is the mean, so reported are means over
@@ -41,7 +41,7 @@ US = 0.01  # the wall-clock stamps' tick: 10 ns
 med = st.median
 
 network, pops = build(N, desc=dict(description, **({"group_size": G} if G else {})))
-network.run_graph(max_launches=WARM)  # (every runtime built, the fused kernel compiled: rounds aligned from t = 0)
+network.step(rounds=WARM)  # (every runtime built, the fused kernel compiled: rounds aligned from t = 0)
 torch.cuda.synchronize()
 for p in pops.values():
     p.runtime.set_trace(CAP, level=LEVEL)
@@ -53,7 +53,7 @@ if MAXNREG:
     network.executor.fused = None  # (the fused round rebuilt: it takes the runtimes' compile options)
 network.executor.graphs = {}  # (the windows captured anew: the traced kernel)
 for _ in range(3):  # (the traced kernel compiled, its 1-round window captured)
-    network.run_graph(max_launches=1)
+    network.step(rounds=1)
 torch.cuda.synchronize()
 fused = network.executor.fused_round()
 if fused is None or not fused.covers([p.runtime for p in pops.values()]):
@@ -64,7 +64,7 @@ rounds = []
 for _ in range(ROUNDS):
     for p in pops.values():
         p.runtime.trace.buf.zero_()
-    network.run_graph(max_launches=1)  # (a replay: fused.launches counts the capture only)
+    network.step(rounds=1)  # (a replay: fused.launches counts the capture only)
     torch.cuda.synchronize()
     rd = {k: [q for q in pops[k].runtime.traced() if q["end"] > 0] for k in order}
     if any(len(rd[k]) != pops[k].runtime.n_groups for k in order):

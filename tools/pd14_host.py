@@ -1,4 +1,4 @@
-"""The host's share of PD14's captured windows (run_graph): where a window's host time goes, part by part --
+"""The host's share of PD14's captured windows (Network.step(rounds=W)): where a window's host time goes, part by part --
 planning (Network.plan), the schedule's entries (naer2/schedule.py), making room for the window's statuses
 (judging the older window's: waits for it), the replay (entries copied, graph launched), the runs'
 bookkeeping (Ledger.launched_window), the commit -- and cProfile's top functions over the same windows.
@@ -29,6 +29,7 @@ opts = {a.split("=")[0][2:]: int(a.split("=")[1]) for a in sys.argv if a.startsw
 WINDOW, WINDOWS, WARMUP = opts.get("window", 100), opts.get("windows", 20), opts.get("warmup", 1000)
 
 obj = P._network(256)
+obj[0].step_window = WINDOW
 net = obj[0]
 net.executor.barrier = True
 for r in range(WARMUP):
@@ -36,7 +37,7 @@ for r in range(WARMUP):
     if r % 500 == 0:
         torch.cuda.synchronize()
 for _ in range(3):
-    net.run_graph(max_launches=WINDOW)
+    net.step(rounds=WINDOW)
 torch.cuda.synchronize()
 
 parts = {}
@@ -81,8 +82,8 @@ t0 = time.perf_counter()
 n = 0
 for _ in range(WINDOWS):
     t = time.perf_counter()
-    n += net.run_graph(max_launches=WINDOW)
-    parts["run_graph (all)"] = parts.get("run_graph (all)", 0.0) + time.perf_counter() - t
+    n += net.step(rounds=WINDOW)
+    parts["step (all)"] = parts.get("step (all)", 0.0) + time.perf_counter() - t
 torch.cuda.synchronize()
 wall = time.perf_counter() - t0
 if prof:

@@ -48,7 +48,7 @@ GRAPH = "--graph" in sys.argv  # one-round graphs (naer2/graph.py, the barrier):
 if GRAPH:
     net.executor.barrier = True
     for _ in range(3):
-        net.run_graph(max_launches=1)
+        net.step(rounds=1)
     torch.cuda.synchronize()
 if MHZ is None:
     try:
@@ -104,7 +104,7 @@ stats = {n: {ph: [] for ph in PHASES + ("total", "blocks", "slots")} for n in po
 worst = {n: (0, None) for n in pops}
 for k in range(1010, 1010 + ROUNDS):
     if GRAPH:
-        net.run_graph(max_launches=1)
+        net.step(rounds=1)
     else:
         P._advance("network", obj, k)
     torch.cuda.synchronize()

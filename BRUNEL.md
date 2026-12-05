@@ -70,8 +70,8 @@ Order (2026-11-22): 1, 3, 2, 4, 5 -- the user's turn between every step.
    with test/nodes/periodic_source.py): an update() population without inputs runs every min outgoing delay.
    Tests: a Poisson source with no timestep set. Three gaps it exposed, closed with it (they hit any clocked
    source with precise spike times): the ring now covers a source's run (one intake can take in a whole run:
-   `_ring_window`), an idle event-driven consumer starts from its own run, not its last one's end (stepped:
-   `Ring.first_pending`; gated: fused.py `_run_from`), and a gated run skips only with nothing due in its window
+   `_ring_window`), an idle event-driven consumer starts from its own run, not its last one's end (fused.py
+   `_run_from`), and a gated run skips only with nothing due in its window
    -- else it starts at the due time (fused.py `_gate_skip`: a launch planned at the earliest possible time,
    a precise source's arrival a little later, skipped before).
 5. **Brunel A**: the neuron, the Poisson source, a fixed in-degree pattern, build(); tests at small N (exact

@@ -70,10 +70,9 @@ GR.WindowGraph.replay = _timed_replay
 
 def measure(depth: int) -> dict:
     net, dst, srcs = build(depth)
-    net.run_stepped(0.1)  # (every runtime built)
     dst.runtime.sizer.shrink_window = 1 << 30
     for _ in range(4):  # warm-up: the windows' captures, the compiles (rounds 1 .. ~40)
-        net.run_graph(max_launches=10)
+        net.step(rounds=10)
     torch.cuda.synchronize()
     runs0, rounds0, captures0 = dst.runtime.run_id, net.round_id, net.executor.captures
     walls = []  # (wall, captured anew) a window
@@ -81,7 +80,7 @@ def measure(depth: int) -> dict:
     while net.round_id - rounds0 < ROUNDS:
         torch.cuda.synchronize()
         t0, c0 = time.perf_counter(), net.executor.captures
-        net.run_graph(max_launches=100)
+        net.step(rounds=100)
         torch.cuda.synchronize()
         walls.append((time.perf_counter() - t0, net.executor.captures > c0))
     n = net.round_id - rounds0
@@ -89,7 +88,7 @@ def measure(depth: int) -> dict:
     quiet = [w for w, c in walls if not c]  # (the windows replayed only)
     for p in (dst, *srcs):
         p.check()
-    assert net.t < DELAY, "an arrival came due in the measurement: more rounds than the delay allows"
+    assert net.time <= DELAY, "an arrival came due in the measurement: more rounds than the delay allows"
     hist = sum(p.runtime.history.buf.numel() * 4 for p in srcs)
     return dict(K=depth, rounds=n, wall=sum(quiet) / (len(quiet) * 100) * 1e6 if quiet else float("nan"),
                 gpu=gpu / n * 1e6, dst_runs=dst.runtime.run_id - runs0, hist=hist / 2**20,

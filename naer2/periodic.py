@@ -6,7 +6,7 @@ length). Once three planned windows in a row show it, the next ones are extrapol
 dry run of the populations' scheduling, no entries written one by one -- window k after the last planned one
 is that one + k x the shift, in one numpy step per runtime (from the last planned window, not accumulated:
 no drift), the network's and every population's scheduling state set the same way. Optional, for networks
-whose populations are all clocked (no event-driven one, no gated launch); Network.run_graph uses it where it
+whose populations are all clocked (no event-driven one, no gated launch); Network.step uses it where it
 applies and plans otherwise.
 
     Periodic()                   learns from planned windows (learn), extrapolates trusted ones (next)
@@ -118,7 +118,7 @@ class _Shift:
 
 
 class ShiftedSchedule:
-    """Window k after a planned one (base), its shift applied k times: what a Schedule offers run_graph and
+    """Window k after a planned one (base), its shift applied k times: what a Schedule offers Executor.advance and
     naer2/graph.py -- the entries (rows), the runtimes, the runs per runtime, the signature, commit() -- its
     launches (the runs' list) only built if asked for (a capture, a recovery)."""
 

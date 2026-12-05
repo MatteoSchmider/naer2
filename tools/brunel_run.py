@@ -4,7 +4,7 @@
                                [--unfused]
 
 --owner: delivery's owner width for the queue populations (PopulationRuntime.owner_width). --graph: captured
-windows of --window rounds (Network.run_graph) after the first step, nothing read back -- the speed alone: T in windows twice, the first a warm-up, so the timed pass replays its windows' graphs (a window's
+windows of --window rounds (Network.step) after the first step, nothing read back -- the speed alone: T in windows twice, the first a warm-up, so the timed pass replays its windows' graphs (a window's
 shape captured anew costs ~6 ms a round -- a 532-round window ~3.4 s, Brunel 10k on the 4090: timed, it hid a
 ~300 us round, 2026-11-30); the timed pass's captures reported; --unfused: a round's populations each its own kernel (build's default: fused,
 Network.fuse_rounds).
@@ -35,6 +35,7 @@ D, T0 = 1.5, 50.0
 t_build = time.time()
 from test.networks.Brunel import description
 network, pops = build(N, K=K, desc=description)
+network.step_window = WINDOW
 if FLIGHT is not None:  # (a population's setting, read when its runtime connects: before the first run)
     for p in pops.values():
         p.ring_in_flight = FLIGHT
@@ -45,9 +46,9 @@ print("theory", theory(N, K=K), {k: len(p.shape) for k, p in pops.items()})
 spikes, read = {k: [] for k in pops}, {k: 0 for k in pops}
 t_first = time.time()
 if GRAPH:  # (straight into a window: every runtime built, the fused kernel compiled -- its rounds aligned from t = 0)
-    network.run_graph(max_launches=WINDOW)
+    network.step(rounds=WINDOW)
 else:
-    network.run_stepped(D)  # (every runtime built, every kernel compiled)
+    network.step(D)  # (every runtime built, every kernel compiled)
 torch.cuda.synchronize()
 t_first = time.time() - t_first
 links = sum(len(c.fabric.topology) for p in pops.values() for c in p.incoming)
@@ -67,13 +68,13 @@ if GRAPH and ("owner" in opts or "maxnreg" in opts):  # (compiled in the warm-up
     network.executor.fused, network.executor.graphs = None, {}
 if GRAPH:
     def windows(t_end):
-        while network.t < t_end - 1e-6 and network.run_graph(max_launches=WINDOW):
+        while network.time < t_end - 1e-6 and network.step(rounds=WINDOW):
             pass
 
-    windows(network.t + T)  # (warm-up: the windows' shapes captured, compiled)
+    windows(network.time + T)  # (warm-up: the windows' shapes captured, compiled)
     torch.cuda.synchronize()
     sz0 = {k: (len(p.runtime.sizer.resizes), len(p.runtime.sizer.stops)) for k, p in pops.items()}
-    t0, ts, r0, c0 = time.time(), network.t, network.round_id, network.executor.captures
+    t0, ts, r0, c0 = time.time(), network.time, network.round_id, network.executor.captures
     windows(ts + T)
     torch.cuda.synchronize()
     wall = time.time() - t0
@@ -82,7 +83,7 @@ if GRAPH:
     stopped = sum(len(p.runtime.sizer.stops) - sz0[k][1] for k, p in pops.items())
     for p in pops.values():
         p.check()
-    sim = network.t - ts
+    sim = network.time - ts
     print(f"graph: simulated {sim:.1f} ms in {wall:.2f} s ({1000 * wall / sim:.2f} ms wall per ms, "
           f"{1e6 * wall / max(network.round_id - r0, 1):.0f} us per round, {network.round_id - r0} rounds, "
           f"{captures} captures, {resized} resizes, {stopped} runs stopped); runs",
@@ -113,9 +114,9 @@ if GRAPH:
     counts, seen = {k: [] for k in pops}, {k: set() for k in pops}
     for k, p in pops.items():  # (the runs before the sample)
         seen[k] = {r for r, _ in p.runtime.history.header[:, [0, 2]].tolist()}
-    t_end = network.t + SAMPLE
-    while network.t < t_end - 1e-6:
-        if not network.run_graph(max_launches=max(depth - 2, 1)):
+    t_end = network.time + SAMPLE
+    while network.time < t_end - 1e-6:
+        if not network.step(rounds=max(depth - 2, 1)):
             break
         torch.cuda.synchronize()
         for k, p in pops.items():
@@ -130,20 +131,21 @@ if GRAPH:
     sys.exit(0)
 t0, t = time.time(), D
 while t < T - 1e-9:
-    network.run_stepped(D)
+    network.step(D)
     t += D
     for k, p in pops.items():
         rt = p.runtime
         rt.settle()
-        for run in range(read[k] + 1, rt.run_id + 1):
+        last = network.position(p).run_id  # (the device's last run: the window's plan is committed further)
+        for run in range(read[k] + 1, last + 1):
             spikes[k] += rt.history.spikes(run)
-        read[k] = rt.run_id
+        read[k] = last
 torch.cuda.synchronize()
 wall = time.time() - t0
 for p in pops.values():
     p.check()
 print(f"simulated {t - D:.1f} ms in {wall:.1f} s ({1000 * wall / (t - D):.1f} ms wall per ms); runs",
-      {k: p.runtime.run_id for k, p in pops.items()})
+      {k: network.position(p).run_id for k, p in pops.items()})
 for k in ("E", "I", "P") if t > T0 + 10 else ():  # (statistics only past the transient)
     n = len(pops[k].shape)
     times = torch.tensor([e for e, _ in spikes[k]])

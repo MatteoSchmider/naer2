@@ -1,15 +1,12 @@
 """
 Running what the scheduler decides (naer2/sim/scheduler.py), one network's: a round's runs launched -- one fused
 kernel where the round's runtimes are exactly the fused round's (naer2/fusion.py), else each population's own
-kernel on its own stream, joined -- three ways:
+kernel on its own stream, joined:
 
-  step(runs, round_id)         a stepped round: each run's entry in its runtime's direct schedule (pinned host
-                               memory), the runs launched now (PopulationRuntime.direct_params)
-  planned(launches, round0)    a planned window: every run's entry in device memory (naer2/schedule.py: one
-                               upload), every round launched from it
-  captured(launches, ...)      a captured window: the window's launches recorded once per shape as a device
-                               graph (naer2/graph.py), every window of that shape a replay -- its entries
-                               written first; a clock-only network's windows extrapolated (naer2/periodic.py)
+  advance(until, ...)          captured windows: each window's launches recorded once per shape as device
+                               graphs (naer2/graph.py), every window of that shape replayed -- in pieces, as far
+                               as each step reaches; a clock-only network's windows extrapolated
+                               (naer2/periodic.py)
 
 Every launch the same bookkeeping (launch_round): its status slot judged free, the run pending and journaled
 until known complete (naer2/sim/ledger.py, recovery.py) -- a captured window's runs as one part per runtime
@@ -52,9 +49,9 @@ class Executor:
         self.captures = 0
         self.periodic = Periodic()
         self.fused = None
-        self._schedule = None  # (a planned window's entries: alive until the next window's)
         self.partial = None  # [schedule, graph, next round, positions before it]: a window advance() ran part of
         # (its plan committed)
+        self._learn = None  # (a planned window not yet committed: its (launches, start), Periodic.learn after)
         self._streams: dict = {}
         self._done: dict = {}
         self._ready = None
@@ -122,67 +119,8 @@ class Executor:
         for key in launched:
             main.wait_event(self._done[key])
 
-    # ---- the three ways
-
-    def step(self, runs: list, round_id: int) -> None:
-        """A stepped round: Scheduler.take's runs [(population, t_start, t_end, gated)], each from its runtime's
-        direct schedule (its runtime built and connected first), launched per population (the stepped path
-        unfused: its first rounds compile every population's own kernel, not the fused one)."""
-        launch = []
-        for pop, t_start, t_end, gated in runs:
-            rt = pop.runtime
-            # (an intake run gated, so it may skip: Scheduler.take; every other stepped run ungated)
-            launch.append((rt, rt.direct_params(t_start, t_end, round_id=round_id, gated=2 if gated == 2 else 0)))
-        self.launch_round(launch)
-
-    def planned(self, launches: list, round0: int) -> int:
-        """A planned window (Network.plan's launches, from round round0 on) launched round by round from its
-        entries in device memory. Returns the rounds made."""
-        schedule = Schedule(self.network, launches, self.device, round0=round0)
-        self._slots(schedule, room=False)
-        fused = self.fused_round()
-        for runs in schedule.launches:
-            self.launch_round([(pop._runtime, pop._runtime.entry_params(schedule.entries(pop._runtime), i, run_id))
-                               for pop, i, run_id in runs], fused)
-        self._done_window(schedule)
-        self._schedule = schedule
-        return len(launches)
-
-    def captured(self, max_launches: int, until: float | None, periodic: bool) -> int:
-        """A captured window: extrapolated (periodic, where learned) or planned (Network.plan), then replayed
-        from its shape's graph (captured first if there is none, or it no longer fits). Returns the rounds
-        made."""
-        from ..graph import WindowGraph
-
-        net = self.network
-        # (periodic: a window extrapolated where it ends before until -- else planned, up to until)
-        schedule = self.periodic.next(net, max_launches, until) if periodic else None
-        if schedule is None:
-            start = (net.t, net.round_id)
-            launches = net.plan(max_launches, until, commit=True)
-            if not launches:
-                return 0
-            schedule = Schedule(net, launches, self.device, round0=start[1], upload=False)
-            n_rounds = len(launches)
-        else:
-            start, launches, n_rounds = None, None, schedule.base.n
-        self._slots(schedule, room=True)
-        sig = schedule.signature()
-        graph = self.graphs.get(sig)
-        if graph is None or not graph.valid(schedule):
-            graph = self.graphs[sig] = WindowGraph(self, schedule, barrier=self.barrier, fused=self.fused_round())
-            self.captures += 1
-        graph.replay(schedule)
-        self._done_window(schedule)
-        if launches is not None:  # (planned: a sample for the periodic windows, where they apply)
-            if periodic and Periodic.applies(net, launches):
-                self.periodic.learn(net, schedule, start)
-            else:
-                self.periodic.forget()
-        return n_rounds
-
-    def advance(self, until: float, window: int, periodic: bool) -> int:
-        """Every round starting before `until`, in captured windows of `window` rounds on a fixed grid -- each
+    def advance(self, until: float | None, window: int, periodic: bool, rounds: int | None = None) -> int:
+        """Every round starting before `until` (or the next `rounds` rounds), in captured windows of `window` rounds on a fixed grid -- each
         window planned (or extrapolated: periodic) whole and captured once per shape, then replayed in pieces: a
         piece its rounds before until (graph.replay: the aligned blocks covering them, each captured once), the
         next call resuming the same window where this one stopped. So any step length replays the same
@@ -194,9 +132,11 @@ class Executor:
 
         net, made = self.network, 0
         while True:
+            if rounds is not None and made >= rounds:
+                return made
             if self.partial is None:
-                if self.resume_time() >= until - _EPS:  # (a step ending at a window's end: the next window not
-                    return made  # planned yet -- its plan committed only once a step runs into it)
+                if until is not None and self.resume_time() >= until - _EPS:  # (a step ending at a window's end:
+                    return made  # the next window not planned yet -- its plan committed once a step runs into it)
                 before = {pop: self.position(pop) for pop in net.populations}  # (Executor.position)
                 schedule = self.periodic.next(net, window) if periodic else None
                 launches, start = None, (net.t, net.round_id)
@@ -204,7 +144,7 @@ class Executor:
                     launches = net.plan(window, None, commit=True)
                     if not launches:
                         return made
-                    schedule = Schedule(net, launches, self.device, round0=start[1], upload=False,
+                    schedule = Schedule(net, launches, round0=start[1],
                                         round_times=net.last_plan_times)
                 sig = schedule.signature()
                 graph = self.graphs.get(sig)
@@ -212,23 +152,29 @@ class Executor:
                     graph = self.graphs[sig] = WindowGraph(self, schedule, barrier=self.barrier,
                                                            fused=self.fused_round())
                     self.captures += 1
-                if launches is not None:
-                    if periodic and Periodic.applies(net, launches):
-                        self.periodic.learn(net, schedule, start)
-                    else:
-                        self.periodic.forget()
+                # (planned: a sample for the periodic windows, where they apply -- learned once committed)
+                self._learn = (launches, start) if launches is not None else None
                 self.partial = [schedule, graph, 0, before]
             schedule, graph, m, _ = self.partial
             n = len(schedule.round_times)
-            end = int(np.searchsorted(schedule.round_times, until - _EPS, side="left"))  # (rounds before until)
+            end = n if until is None else int(np.searchsorted(schedule.round_times, until - _EPS, side="left"))
+            if rounds is not None:  # (rounds before until, or the rounds left)
+                end = min(end, m + rounds - made)
             if end <= m:
                 return made
             piece = (m, min(end, n))
             if m == 0:  # (a window starts: the one two turns back judged -- its turn's buffers this one's)
-                self._slots(schedule, room=True)
+                self._slots(schedule)
             graph.replay(schedule, rounds=None if piece == (0, n) else piece)
             if m == 0:
                 self._done_window(schedule)  # (the window's plan committed: its runtimes at its end)
+                if self._learn is not None:
+                    launches, start = self._learn
+                    if periodic and Periodic.applies(net, launches):
+                        self.periodic.learn(net, schedule, start)
+                    else:
+                        self.periodic.forget()
+                    self._learn = None
             made += piece[1] - piece[0]
             if end < n:
                 self.partial[2] = end
@@ -277,17 +223,16 @@ class Executor:
     # ---- a window's before and after
 
     @staticmethod
-    def _slots(schedule, room: bool) -> None:
-        """Status slots for two windows' runs (one window in flight while the next launches); room (a captured
-        window: its runs' statuses judged together, after the replay): the older runs judged until this
-        window's fit, and the window two turns back judged -- its capture turn's buffers are this window's
-        next (status slots rounded up could otherwise leave it pending, its entries overwritten)."""
+    def _slots(schedule) -> None:
+        """Status slots for two windows' runs (one window in flight while the next launches; a captured
+        window's statuses judged together, after the replay): the older runs judged until this window's fit,
+        and the window two turns back judged -- its capture turn's buffers are this window's next (status
+        slots rounded up could otherwise leave it pending, its entries overwritten)."""
         for key, rt in schedule.runtimes.items():
             n = schedule.n_runs.get(key, 0)
             rt.ledger.ensure(2 * n)
-            if room:
-                rt.ledger.make_room(n)
-                rt.ledger.judge_windows(keep=1)
+            rt.ledger.make_room(n)
+            rt.ledger.judge_windows(keep=1)
 
     def _done_window(self, schedule) -> None:
         """After a window's launches: the runtimes moved on past it (run ids, ring positions); an event-driven

@@ -38,9 +38,7 @@ easier on the new structure. Sizes: **S** hours, **M** a day or two, **L** a pro
   rounds on a fixed grid, run in pieces (2026-12-05: Executor.advance; a piece's rounds in counted blocks of 2^j
   from the window's round counter, fused.py _entry_index; test_step.py). PD14 script (tools/step_script.py):
   0.70 s vs 1.90 s for windows per step; loops of 1 / 5 / 25 / 250 rounds a step at 31 / 22.5 / 22.8 / 21.5 us a
-  round. The host-stepped path is run_stepped() (exact ends: its last round capped at T + dt), still what
-  test_network_step.py, test_scheduling.py and others use. To remove it, step() needs the special cases those
-  tests cover:
+  round. The special cases it handles (the host-stepped path run_stepped() removed 2026-12-05):
   - host state mid-window: a window's plan is committed as it starts, so network.t, a runtime's run_id and
     the scheduler's states are at its end while the device is at the piece's (network.time is where it
     stands) -- what reads them (a history by run id, test_brunel_gpu's _run; the scheduler tests) needs the
@@ -49,11 +47,21 @@ easier on the new structure. Sizes: **S** hours, **M** a day or two, **L** a pro
   - a state attr assigned mid-window: the pending runs settled first (a drain: a rerun must read the values its
     launch read), then copied into the runtime's tensor (the window's graphs hold its address) -- a script
     assigning between every step pays a drain each (Population.__setattr__)
-  - without CUDA: planned windows (no graphs)
+  - without CUDA: raises (the windows are device graphs)
   - a step's windows of 128 rounds -- the shortest scripts pay their capture (~75 ms PD14, both turns, 16 blocks)
+  The order (2026-12-05): (1) run_graph moved into step(rounds=n) -- done; the device's position:
+  Network.position / runs_made; (2) run_planned removed (step raises without CUDA) -- done; (3) run_stepped and the
+  stepping scheduler removed, their tests on step() (run counts derived, run ids read via position) -- done;
+  (4) Population.run removed, its tests (test_population_fused_gpu, test_early_return_gpu) on small networks
+  driven by step() -- done; PopulationRuntime.run stays (2026-12-05, the user's call): the runtime-level
+  kernel tests (hand-built runtimes, reference kernels: test_fused_gpu, test_fused_generated_gpu, ...) and the
+  PD14 harness (tools/pd14_setup.py and the tools on it) run runtimes directly.
+- **[S] A network whose groups' warps differ can't fuse its rounds**: FusedRound raises (one launch, one block
+  size) -- e.g. a 512-neuron group size next to 32 (test_pairs_past_256_links_take_two_byte_offsets turns
+  fusion off). Fall back to a kernel per population for such rounds, or give every program the most warps.
 - **[S] A connection added once runtimes exist isn't picked up**: `_ensure_runtime` connects a population once
   (`_connected`); a connection made afterwards between populations that have runtimes is ignored by every path
-  (step, run_graph, run_stepped) without a word. Either reconnect (the plan, the ring rebuilt; the windows
+  (step) without a word. Either reconnect (the plan, the ring rebuilt; the windows
   captured anew) or raise.
 
 ## 2. Before refactor B -- features whose implementation shapes it
@@ -207,5 +215,5 @@ easier on the new structure. Sizes: **S** hours, **M** a day or two, **L** a pro
   connections require**; the coarser-resolution case may be optimized
   later.
 - **D-13 event-driven scheduling reads the source's summary (count,
-  earliest e) from the history header on the host** -- a sync per run,
-  fine for now.
+  earliest e) from the history header on the host** -- gone with the stepped path (2026-12-05): planned
+  windows assume every possible arrival, a gated run reads the header on the device (fused.py _gate_skip).

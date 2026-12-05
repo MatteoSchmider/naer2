@@ -26,7 +26,7 @@ import importlib.util
 import torch
 
 from .sim.runtime import _direct_launch
-from .transpiler.templates.fused_template import CONSTEXPRS, DO_NOT_SPECIALIZE, FIXED_ARGS, module_path
+from .transpiler.templates.fused_template import CONSTEXPRS, DO_NOT_SPECIALIZE, FIXED_ARGS, USER_PREFIX, module_path
 
 
 class FusedRound:
@@ -63,7 +63,9 @@ class FusedRound:
         args, consts, calls = [], [], []
         off = 0
         for i, rt in enumerate(self.runtimes):
-            own = [f"{a}_ptr" for a in rt.kernel.attrs] + list(FIXED_ARGS)
+            # (an attr's pointer prefixed as in the population's own kernel: an attr may be named like the
+            # template's own arguments -- log, plan: test_reserved_names.py)
+            own = [f"{USER_PREFIX}{a}_ptr" for a in rt.kernel.attrs] + list(FIXED_ARGS)
             args += [f"p{i}_{a}" for a in own]
             consts += [f"p{i}_{c}: gl.constexpr" for c in CONSTEXPRS]
             names = ", ".join([f"p{i}_{a}" for a in own] + [f"p{i}_{c}" for c in CONSTEXPRS])

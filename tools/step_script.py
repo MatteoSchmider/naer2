@@ -8,18 +8,14 @@ every round starting in [T, T + D), T where the simulation resumes (the next rou
 
 Score: the total wall time of the four phases (the fused kernel compiled before, untimed); the loop's own time
 apart. Per phase: wall, rounds, us a round, captures, windows extrapolated (naer2/periodic.py). The state's
-fingerprint at the end (every population's attrs summed: every strategy runs the same rounds -- the same bits).
+fingerprint at the end (every population's attrs summed: the same rounds, the same bits -- whatever the window).
 
-    python tools/step_script.py [--strategy=windows] [--window=128] [--cap=1000] [--G=256] [--loop=25x40]
+    python tools/step_script.py [--window=128] [--G=256] [--loop=25x40]
 
---loop=DxN: the loop's N steps of D ms. The init steps each timed on its own too (synced after each). Per phase also the aligned blocks a window run in pieces captured
-(naer2/graph.py: each the first time a piece needs it) and their capture time.
-
-Strategies (how one step's rounds are launched):
-  windows    captured windows of --window rounds, the last one shorter (until T + D)
-  one        the step's rounds as one captured window up to --cap rounds, longer steps in windows of --cap
-  resume     windows of --window rounds on a fixed grid, each planned (or extrapolated) whole and captured once,
-             replayed in pieces as far as each step reaches -- the next step resumes it (Network.step)
+--window: Network.step_window. --loop=DxN: the loop's N steps of D ms. The init steps each timed on its own too
+(synced after each). Per phase also the blocks the windows run in pieces captured (naer2/graph.py: each the first
+time a piece needs it) and their capture time. (2026-12-05: windows per step 1.90 s, one window per step 2.15,
+step's windows run in pieces 0.70 -- the strategies compared before step() was the last.)
 """
 
 import itertools
@@ -33,30 +29,15 @@ import torch
 import naer2.population
 
 opts = {a.split("=")[0][2:]: a.split("=")[1] for a in sys.argv if a.startswith("--") and "=" in a}
-STRATEGY, W, CAP = opts.get("strategy", "windows"), int(opts.get("window", 128)), int(opts.get("cap", 1000))
+W = int(opts.get("window", 128))
 LOOP_D, LOOP_N = (float(x) for x in opts.get("loop", "25x40").split("x"))  # (the loop's step, its steps)
 SCRIPT = [("init", [0.5, 1.2, 3.3, 0.1]), ("warmup", [1000.0]), ("loop", [LOOP_D] * int(LOOP_N)),
           ("analysis", [7.3, 2.0, 13.7, 50.0, 0.4])]
 
 
-def resume_time(net) -> float:
-    """Where the simulation resumes: the next round's time (a fresh network: 0)."""
-    return net.scheduler.next_time(net._prepare(), net.t)
-
-
 def step(net, d: float) -> int:
     """Every round starting in [T, T + d); returns the rounds made."""
-    if STRATEGY == "resume":
-        net.step_window = W
-        return net.step(d)
-    until = resume_time(net) + d - 1e-9
-    size = W if STRATEGY == "windows" else CAP
-    made = 0
-    while True:
-        n = net.run_graph(max_launches=size, until=until)
-        made += n
-        if n < size:
-            return made
+    return net.step(d)
 
 
 extrapolated = [0]
@@ -93,7 +74,9 @@ torch.manual_seed(0)
 naer2.population._SEEDS = itertools.count(1)
 net, pops = _network(int(opts.get("G", 256)))
 pops = dict(pops)
-net.run_graph(max_launches=1)  # (every runtime built, the fused kernel compiled: untimed)
+net.step_window = 1  # (a one-round window: every runtime built, the fused kernel compiled -- untimed)
+net.step(rounds=1)
+net.step_window = W
 torch.cuda.synchronize()
 ex = net.executor
 count_periodic(ex.periodic)
@@ -120,7 +103,7 @@ for phase, sizes in SCRIPT:
 for p in pops.values():
     p.check()
 fp = sum(float(getattr(p, a).double().sum()) for p in pops.values() for a in p.dynamic_attrs)
-print(f"PD14, strategy {STRATEGY} (window {W}, cap {CAP}): total {total:.3f} s, loop "
+print(f"PD14, window {W}: total {total:.3f} s, loop "
       f"{next(r[3] for r in rows if r[0] == 'loop'):.3f} s; fingerprint {fp:.9e}")
 for phase, n, sim, wall, rounds, caps, ext, nb, tb in rows:
     print(f"  {phase:9s} {n:3d} steps, {sim:7.1f} ms: {wall:7.3f} s, {rounds:6d} rounds, "

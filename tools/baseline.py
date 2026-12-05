@@ -145,27 +145,28 @@ recurrent = sum(len(c.fabric.topology) for p in net.populations for c in p.incom
 
 # ---- the first step, the first window
 t0 = time.perf_counter()
-net.run_stepped(dt)
-phase("first step", time.perf_counter() - t0)
+net.step_window = WINDOW
+net._ensure_runtimes()  # (every runtime built and connected: what the windows launch)
+phase("runtimes", time.perf_counter() - t0)
 if "owner" in opts:  # (delivery's owner width, every population: compiled for the windows from here)
     for p in net.populations:
         p.runtime.owner_width = int(opts["owner"])
 t0 = time.perf_counter()
-net.run_graph(max_launches=WINDOW)
+net.step(rounds=WINDOW)
 phase("first window", time.perf_counter() - t0)
 events["resize"].clear()
 events["capture"].clear()
 gpu.clear()
 
 # ---- steady state (and the resizes on the way): --T ms past the first window
-t_sim0, rounds0 = net.t, net.round_id
-T += net.t
+t_sim0, rounds0 = net.time, net.round_id
+T += net.time
 windows = []
 t_steady = time.perf_counter()
-while net.t < T - 1e-9:
+while net.time < T - 1e-9:
     n_rs, n_cap, n_gpu, r0 = len(events["resize"]), len(events["capture"]), len(gpu), net.round_id
     tw = time.perf_counter()
-    n = net.run_graph(max_launches=WINDOW)
+    n = net.step(rounds=WINDOW)
     torch.cuda.synchronize()
     wall = time.perf_counter() - tw
     if not n:
@@ -177,7 +178,7 @@ steady_s = time.perf_counter() - t_steady
 phase("steady", steady_s)
 for p in net.populations:
     p.check()
-sim_ms, rounds = net.t - t_sim0, net.round_id - rounds0
+sim_ms, rounds = net.time - t_sim0, net.round_id - rounds0
 
 # ---- the device's memory by kind, at the end -- what is held: an old ring buffer (resized away) counts as allocated
 # until the allocator processes its stream events (Ring: _hold_until_done), and nothing allocates after the last

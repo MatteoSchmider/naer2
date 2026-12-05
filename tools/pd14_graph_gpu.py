@@ -1,4 +1,4 @@
-"""PD14 through captured windows (run_graph, the barrier between rounds), the replays' GPU time per round
+"""PD14 through captured windows (Network.step(rounds=W), the barrier between rounds), the replays' GPU time per round
 (events around the graph launch alone) and the wall clock -- for a kernel configuration: group size, warps
 per program, NVIDIA's register cap. One configuration per process.
 
@@ -39,6 +39,7 @@ def recording(kernel, n_programs, consts):
 R._direct_launch = recording
 
 obj = P._network(G)
+obj[0].step_window = WINDOW
 net = obj[0]
 net.executor.barrier = True
 # fused rounds (naer2/fusion.py): as PD14's definition sets them (net.py: on), --fuse / --unfused to override
@@ -108,7 +109,7 @@ GR.WindowGraph.replay = replay
 t_fuse = time.perf_counter()
 net.fuse_rounds = FUSE
 for _ in range(3):
-    net.run_graph(max_launches=WINDOW)
+    net.step(rounds=WINDOW)
 torch.cuda.synchronize()
 if FUSE:
     k = net.executor.fused.compiled
@@ -118,7 +119,7 @@ if FUSE:
 if "--status-device" in sys.argv:  # (after the windows' status slots are allocated; the graphs captured anew)
     status_on_device()
     net.executor.graphs = {}
-    net.run_graph(max_launches=WINDOW)
+    net.step(rounds=WINDOW)
     torch.cuda.synchronize()
 if "--steady" in sys.argv:  # no shrinking from here on (each resize drains, copies and recaptures: its cost not a round's)
     for p in pops.values():
@@ -131,7 +132,7 @@ n = 0
 per_window = []  # (wall per round of each window, host side: launch-to-launch, the queue bounded by the judging)
 while n < N_WINDOWS * WINDOW:
     tw = time.perf_counter()
-    k_w = net.run_graph(max_launches=WINDOW)
+    k_w = net.step(rounds=WINDOW)
     n += k_w
     per_window.append((time.perf_counter() - tw) / max(k_w, 1) * 1e6)
 torch.cuda.synchronize()
@@ -221,8 +222,8 @@ if "--trace" in sys.argv:  # one stepped round against one replayed round, trace
         P._advance("network", obj, 0)
     stepped, crit_s = rounds(lambda: P._advance("network", obj, 0))
     for _ in range(3):
-        net.run_graph(max_launches=1)
-    graphed, crit_g = rounds(lambda: net.run_graph(max_launches=1))
+        net.step(rounds=1)
+    graphed, crit_g = rounds(lambda: net.step(rounds=1))
     for label, c in (("stepped", crit_s), ("one-round graphs", crit_g)):
         print(f"  {label}: a round's last end after its first start, over {len(c)} rounds: median "
               f"{statistics.median(c):.1f} us, p90 {c[int(len(c) * .9)]:.1f}, max {c[-1]:.1f}")
@@ -257,12 +258,12 @@ if "--slowest" in sys.argv:  # each round's slowest programs, level-2 traced: wh
     for _ in range(3):  # (the traced variants compiled: not inside a capture)
         P._advance("network", obj, 0)
     for _ in range(3):
-        net.run_graph(max_launches=1)
+        net.step(rounds=1)
     torch.cuda.synchronize()
     progs_all, typical = [], collections.defaultdict(list)
     stalls = []  # (round, wall time of a gap > 10 us after the round's first start, its length, pop, group)
     for r in range(opts.get("trace_rounds", 40)):
-        net.run_graph(max_launches=1)
+        net.step(rounds=1)
         torch.cuda.synchronize()
         traced = {name: P._runtime("network", p).traced() for name, p in pops.items()}
         t0 = min(g["start"] for ps in traced.values() for g in ps if g["start"])

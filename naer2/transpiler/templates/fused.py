@@ -549,10 +549,10 @@ def _gate_skip(gated, plan, n_conns, ev, run_id, round_id, t_start, t_end, slot_
     """(skip, start) of a gated run (an event-driven population's planned launch: Network.plan): its due time,
     as the host would decide it (naer2/sim/scheduler.py: PopSchedule.next_run_time), is the earliest of (A) every fresh source run with
     spikes -- its earliest emission + its connection's minimum delay (intake's) -- and (B) the end of the first
-    slot still holding records after the population's last run (any group's: Population._pending_arrival's). Nothing
+    slot still holding records after the population's last run (any group's: _ev_close). Nothing
     due before its window's end: skip. Else the run starts at the due time, if later than its planned start --
     a launch is planned at the earliest time an arrival could be due (sources with precise spike times: a little
-    later), and covers its window: the run exactly the stepped one (its start, its bare spikes, its first
+    later), and covers its window: the run exactly the one due (its start, its bare spikes, its first
     slot). Every program decides alike (from the same headers and event state). An ungated run never skips,
     starts as planned."""
     skip = gated != 0
@@ -636,7 +636,7 @@ def _run_from(ev, parity, pid, n_groups, k_lo, k_hi, t_start, slot_width):
     population's last run left off), or later where the group's ring holds nothing before -- its first slot
     still holding records (_ev_close), at most the run's planned start's slot (and k_hi). An event-driven
     population idle for a while starts at its run, not at its last run's end: the slots between are empty,
-    and arrivals a ring's length past that end aren't far. (A stepped run: the host's, Ring.first_pending.)"""
+    and arrivals a ring's length past that end aren't far."""
     first = gl.load(ev + parity * (EV_HDR + n_groups) + EV_HDR + pid)
     ks = gl.floor(t_start / slot_width).to(gl.int32)
     return gl.maximum(k_lo, gl.minimum(gl.minimum(first, ks), k_hi))

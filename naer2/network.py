@@ -1,7 +1,6 @@
 """
 A network: its populations and connections, its time and round, and the ways to advance it -- step() (captured
-windows run in pieces: what a script calls), run_planned() and run_graph() (planned and captured windows),
-run_stepped() (round by round from the host: the scheduler's own reference), plan() (a dry run). What runs when
+windows run in pieces: what a script calls), plan() (a dry run: the windows' rounds). What runs when
 is the scheduler's (naer2/sim/scheduler.py), running it the executor's (naer2/sim/executor.py).
 """
 
@@ -105,71 +104,35 @@ class Network:
     def __iadd__(self, other):
         return self.merge(other)
 
-    def step(self, t_step: float) -> int:
-        """Every round starting in [T, T + t_step), T where the simulation stands (time) -- in captured windows
+    def step(self, t_step: float | None = None, *, rounds: int | None = None) -> int:
+        """Every round starting in [T, T + t_step), T where the simulation stands (time) -- or the next `rounds`
+        rounds -- in captured windows
         of step_window rounds on a fixed grid, each planned whole (or extrapolated: periodic_windows) and captured
         once per shape, run in pieces as far as each step reaches (Executor.advance: a piece's rounds in at most
         log2(step_window) + 1 launches) -- so steps of any size, repeated or not, replay the same windows, and a
         window's host work is paid once whatever the steps. Builds the runtimes it misses first. A window run in
-        part is finished before run_graph, run_planned, run_stepped or a committed plan go on; a network
-        changed in the middle of one (a population or connection added) raises. Without CUDA: planned windows
-        up to T + t_step. Returns the rounds made."""
+        part is finished before a committed plan goes on (finish_window); a network
+        changed in the middle of one (a population or connection added) raises. Needs a GPU (CUDA or ROCm:
+        the windows are device graphs). Returns the rounds made."""
+        if (t_step is None) == (rounds is None):
+            raise ValueError("Network.step: a duration or rounds=, one of them")
         with self._lock:
             if self.executor.partial is not None and self._runtimes_missing():
                 raise RuntimeError("Network.step: the network changed (a population or connection added) while a "
                                    "window step() ran in part was unfinished -- its plan is committed, its "
                                    "remaining rounds can't run: finish it before changing the network "
-                                   "(run_graph(max_launches=0))")
-            self._ensure_runtimes()
-            until = self.executor.resume_time() + t_step
+                                   "(finish_window)")
             if self.device.type != "cuda":
-                made = 0
-                while n := self.run_planned(self.step_window, until - 1e-9):
-                    made += n
-                return made
-            return self.executor.advance(until, self.step_window, periodic=self.periodic_windows)
+                raise RuntimeError(f"Network.step: needs a GPU (CUDA or ROCm) -- the network is on {self.device}")
+            self._ensure_runtimes()
+            until = self.executor.resume_time() + t_step if t_step is not None else None
+            return self.executor.advance(until, self.step_window, periodic=self.periodic_windows, rounds=rounds)
 
-    def run_stepped(self, t_step: float):
-        """Advance the network by t_step round by round from the host, exactly: network time moves from one
-        population run time to the next, not on a fixed grid -- the last round's window capped at T + t_step
-        (so its rounds aren't step()'s windows' once t_step is off their grid). The scheduler's reference
-        (debugging, its tests); every round's runs launched per population, unfused.
-
-        Every round (naer2/sim/scheduler.py):
-          1. Horizons: every population relaxes its input bound (and, if
-             event-driven, its own horizon) from its sources' horizons until
-             nothing changes -- a shortest-path fixed point anchored at the
-             clocked populations. Then each population says when it next
-             wants to run (inf for not yet); the round's time is the
-             earliest of these, capped at t_end (Scheduler.next_time).
-          2. Run: every population whose time it is takes its run
-             (Scheduler.take; Executor.step) -- its kernel, with the round's
-             id, on its own stream: it pulls what its sources emitted in earlier rounds
-             (their emission histories) into its ring, delivers the due
-             slots, updates, sends, and emits into its own history. The runs
-             of a round are independent and run concurrently; the round
-             joins before the next.
-          3. Host bookkeeping, after the join: an event-driven population
-             that ran notes its ring's next pending arrival
-             (Scheduler.arrived), and every consumer notes its sources' new
-             runs (Scheduler.intake: the emission summary, read only for an
-             event-driven consumer), so the next round's run times already
-             account for them.
-
-        Emission delay, transmission delay and waiting for a slower
-        consumer all live in the consumer's ring; a source's history keeps
-        its runs until every consumer has pulled them (its depth:
-        Scheduler.history_depth).
-        """
+    def finish_window(self) -> int:
+        """A window step() ran in part run to its end (step's windows: its plan committed as it started) --
+        before the network is changed. Returns the rounds made."""
         with self._lock:
-            self._finish()
-            self._run_stepped(t_step)
-
-    def _run_stepped(self, t_step: float) -> None:
-        states = self._prepare()
-        for self.t, runs in self.scheduler.rounds(states, self.t, until=self.t + t_step):
-            self.round_id += 1  # every run of this round reads its sources' earlier rounds only
-            self.executor.step(runs, self.round_id)
+            return self._finish()
 
     def _prepare(self) -> list:
         """Before a step or plan: the scheduler's states for the populations (Scheduler.prepare); the histories'
@@ -200,52 +163,19 @@ class Network:
         then (not implemented yet). Every run step() makes is among them, at the same time; the window ends
         of a population whose sources are event-driven too are conservative (their pending arrivals unknown,
         every possible one assumed). commit: the plan on the scheduling state itself, left where the plan
-        ends (run_planned then makes the planned runs), else on a copy."""
+        ends (Executor.advance then captures and runs its window), else on a copy."""
         if commit:
             self._finish()
         self._prepare()
         states = self.scheduler.states(copy=not commit)
         t, launches = self.t, []
         self.last_plan_times = []  # (each planned round's time: Schedule.round_times)
-        for t, runs in self.scheduler.rounds(states, t, until, planning=True, max_rounds=max_launches):
+        for t, runs in self.scheduler.rounds(states, t, until, max_rounds=max_launches):
             launches.append(runs)
             self.last_plan_times.append(t)
         if commit:
             self.t, self.round_id = t, self.round_id + len(launches)
         return launches
-
-    def run_planned(self, max_launches: int = 1000, until: float | None = None) -> int:
-        """Up to max_launches rounds (or to network time `until`) as ONE planned window: plan them
-        (plan(commit=True)), their runs' entries as a Schedule (naer2/schedule.py: in device memory, one
-        upload), then every round's runs launched straight from it -- no per-round host scheduling, and every
-        launch the same but its entry's index. The window's statuses are judged before the next window's runs
-        reuse their slots. An event-driven population's runs are gated (plan): its kernel decides whether it
-        runs (fused.py: _gate_skip, from its sources' headers and its event state), a skipped run an empty
-        one; its ring's delivery position comes back from the device after the window. Its host-side
-        scheduling then holds the plan's view (every possible arrival assumed): further windows plan from
-        it, step() would schedule it more often than needed. Builds the runtimes it misses first
-        (_ensure_runtimes). Returns the rounds made."""
-        with self._lock:
-            made = self._finish()
-            self._ensure_runtimes()
-            round0 = self.round_id
-            launches = self.plan(max_launches, until, commit=True) if max_launches else []
-            return made + (self.executor.planned(launches, round0) if launches else 0)
-
-    def run_graph(self, max_launches: int = 1000, until: float | None = None) -> int:
-        """As run_planned, but the window replayed from a captured device graph (naer2/graph.py): captured
-        once per window shape (which populations run in which round, gated or not), every window of that
-        shape then a replay -- its entries written first, no launch from the host. One window may be in
-        flight while the next is planned and filled: status slots for two windows' runs, the older one
-        judged (waited for) when its slots are needed. A clock-only network's windows, with periodic_windows,
-        extrapolated once learned (naer2/periodic.py). A fresh network too: its runtimes built first
-        (_ensure_runtimes), then planned, captured, replayed. Returns the rounds made (a window step() ran in
-        part finished first: its rounds too)."""
-        with self._lock:
-            made = self._finish()
-            self._ensure_runtimes()
-            return made + (self.executor.captured(max_launches, until, periodic=self.periodic_windows)
-                           if max_launches else 0)
 
     def _finish(self) -> int:
         """A window step() ran in part: its remaining rounds (Executor.finish) -- its plan is committed, so
@@ -255,7 +185,7 @@ class Network:
         if self._runtimes_missing():
             raise RuntimeError("the network changed (a population or connection added) while a window step() "
                                "ran in part was unfinished -- its plan is committed, its remaining rounds can't run: "
-                               "finish it before changing the network (run_graph(max_launches=0))")
+                               "finish it before changing the network (finish_window)")
         return self.executor.finish()
 
     def _runtimes_missing(self) -> bool:
