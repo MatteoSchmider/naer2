@@ -157,7 +157,7 @@ class Network:
 
         Exact for clocked and update() populations: their run times and windows follow from timesteps and
         minimum delays alone. An event-driven population's runs depend on its arrivals -- data: it gets a
-        GATED launch at every time an arrival could make a run due (Scheduler.possible_run_times: per
+        GATED launch at every time an arrival could make a run due (Scheduler.intake: per
         source run, its start + the minimum delay, and the end of every slot its arrivals can land in), its
         window ending at its input bound as step() computes it; its kernel is to skip when nothing is due
         then (not implemented yet). Every run step() makes is among them, at the same time; the window ends

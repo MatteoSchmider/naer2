@@ -11,7 +11,7 @@ Network.step captures and runs), on a copy of the state or on the live one, comm
      run of the round pulls what its sources emitted in earlier rounds (their emission histories) into its
      ring, delivers the due slots, updates, sends, and emits into its own history.
   3. Intake: every consumer notes its sources' new runs; an event-driven one every time an arrival of such a
-     run could make a run of it due (possible_run_times) -- the device's data unknown ahead, every possible
+     run could make a run of it due (intake) -- the device's data unknown ahead, every possible
      arrival is assumed.
 
 Emission delay, transmission delay and waiting for a slower consumer all live in the consumer's ring; a
@@ -53,7 +53,7 @@ class PopSchedule:
       their last run computed to; event-driven ones: derived every round from their inputs).
     bound: no input arrival before it is still unknown.
     run_times: pending run times of an event-driven population, sorted -- intake adds every time an arrival of
-      a source run could make one due (possible_run_times).
+      a source run could make one due (Scheduler.intake).
     floors: a run time's earliest spike where it is earlier (a slot-end run: its slot's records arrive, and
       fire, anywhere in the slot -- D-1's exact times; the horizon must be no later); an exact run time is its
       own.
@@ -83,6 +83,10 @@ class PopSchedule:
     read_run: dict = dataclasses.field(default_factory=dict)
     depth: int = 3
     pulled: dict = dataclasses.field(default_factory=dict)
+    # fixed for a plan, an event-driven consumer's (Scheduler.prepare): its ring's slot width, per incoming
+    # connection the maximum delay (Scheduler.intake)
+    slot_width: float = 0.0
+    max_delays: dict = dataclasses.field(default_factory=dict)
 
     def copy(self) -> PopSchedule:
         return dataclasses.replace(self, run_times=list(self.run_times), floors=dict(self.floors),
@@ -123,13 +127,20 @@ class PopSchedule:
         return math.inf
 
     def note_run_time(self, r: float, floor: float) -> None:
-        """A pending run time (one already there within rounding: that one), its earliest spike floor."""
+        """A pending run time (one already there within rounding -- same_time -- that one), its earliest spike
+        floor. r finite."""
         rt = self.run_times  # (sorted: a time within rounding of r is a neighbour of its place -- planning notes
         # every slot an arrival could land in, mostly times already pending: no scan of them all)
         i = bisect.bisect_left(rt, r)
-        q = rt[i] if i < len(rt) and same_time(rt[i], r) else rt[i - 1] if i and same_time(rt[i - 1], r) else None
-        if q is None:
-            rt.insert(i, q := r)
+        a = abs(r)
+        # (same_time inlined: the planner's most frequent call -- a pending time is finite too)
+        if i < len(rt) and abs(rt[i] - r) <= 1e-9 * max(1.0, abs(rt[i]), a):
+            q = rt[i]
+        elif i and abs(rt[i - 1] - r) <= 1e-9 * max(1.0, abs(rt[i - 1]), a):
+            q = rt[i - 1]
+        else:
+            rt.insert(i, r)
+            q = r
         if floor < self.floors.get(q, q):
             self.floors[q] = floor
 
@@ -166,6 +177,9 @@ class Scheduler:
             s.ins = [(c, index[c._source], pop._min_delay(c)) for c in pop.incoming]
             s.event_driven = pop._event_driven
             s.autonomous = pop.has_autonomous_dynamics
+            if s.event_driven and pop.incoming:
+                s.slot_width = pop._slot_width()
+                s.max_delays = {c: pop._max_delay(c) for c in pop.incoming}
             states.append(s)
         self.pops, self._states = list(pops), states
         return states
@@ -319,11 +333,11 @@ class Scheduler:
     def intake(self, states: list[PopSchedule]) -> None:
         """End of every round: every consumer takes in what every source that ran since it last read it
         emitted -- each source run read once; an event-driven consumer a run at every time an arrival of the
-        source run could make one due (possible_run_times)."""
+        source run could make one due."""
         for s in states:
             if not s.ins:
                 continue
-            read = s.read_run
+            read, spans = s.read_run, None
             for conn, j, min_delay in s.ins:
                 src = states[j]
                 if src.run_id == 0 or read.get(conn) == src.run_id:
@@ -331,24 +345,25 @@ class Scheduler:
                 read[conn] = src.run_id
                 if not s.event_driven:
                     continue  # its own clock or its inputs' horizon runs it
-                for r, floor in self.possible_run_times(s, conn, src, min_delay):
-                    s.note_run_time(r, floor)
+                # every time a spike of the source's last run [ts, te) through conn could make the consumer's
+                # run due, without knowing its spikes: ts + the minimum delay (exact for a source emitting at its
+                # window's start), and the end of every slot an arrival in [ts + min delay, te + max delay] can
+                # land in (a run there the first to deliver it) -- each with its earliest spike (a slot's start,
+                # at least ts + the minimum delay). A span already noted this round, the same notes: skipped
+                # (sources running together through one delay -- Brunel's every connection)
+                ts, te = src.window
+                lo, hi = ts + min_delay, te + s.max_delays[conn]
+                if spans is None:
+                    spans = set()
+                elif (lo, hi) in spans:
+                    continue
+                spans.add((lo, hi))
+                s.note_run_time(lo, lo)
+                w = s.slot_width
+                for k in range(math.floor(lo / w + 1e-9), math.floor(hi / w + 1e-9) + 1):
+                    s.note_run_time(round((k + 1) * w, 12), max(round(k * w, 12), lo))
         # (the spikes themselves: the fused kernel's pull takes them in at the consumer's next run, straight
         # from the sources' histories)
-
-    @staticmethod
-    def possible_run_times(s: PopSchedule, conn, src: PopSchedule, min_delay: float) -> list[tuple[float, float]]:
-        """Every time a spike of the source's last run [ts, te) through conn could make this
-        event-driven population's run due, without knowing its spikes: ts + the minimum delay (intake's,
-        exact for a source emitting at its window's start), and the end of every slot an arrival in
-        [ts + min delay, te + max delay] can land in (a run there the first to deliver it) -- each with its earliest
-        spike (a slot's: its start, or ts + the minimum delay)."""
-        ts, te = src.window
-        w = s.pop._slot_width()
-        k0 = math.floor((ts + min_delay) / w + 1e-9)
-        k1 = math.floor((te + s.pop._max_delay(conn)) / w + 1e-9)
-        return [(ts + min_delay, ts + min_delay)] + [(round((k + 1) * w, 12), max(round(k * w, 12), ts + min_delay))
-                                                     for k in range(k0, k1 + 1)]
 
 
 def _check_schedulable(pop) -> None:

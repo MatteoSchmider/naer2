@@ -26,46 +26,9 @@ easier on the new structure. Sizes: **S** hours, **M** a day or two, **L** a pro
 
 ## 1. Now -- small, long open, independent of the front end
 
-- **[S] Planning and execution in one pass**: a captured or planned window walks its rounds twice (plan(), then
-  the entries: Schedule); one pass could do both. Brunel 10k, windows of 100 rounds (2026-12-04): plan() 47.7 us
-  a round, the Schedule 16.5 -- 64 us of host a round, hidden under the GPU's 276 (the next window is planned
-  while one runs). Matters only where a round's GPU time is shorter: one pass would spare part of the 16.5, the
-  scheduler's own 48 the larger share (clock-only networks extrapolate instead: naer2/periodic.py).
 - **[S] Empty source runs needn't be read**: the consumer's overrun check counts any gap in run ids; a run's
   header naming its source's previous run with spikes would let a gap of empty runs pass, and spare the intake
   runs for them (`Scheduler.take`) -- a detail, for event-driven networks with mostly silent sources.
-- **[x] step() the only path** (2026-12-05): step(dt) runs the rounds starting in [T, T + dt) in captured windows of 128
-  rounds on a fixed grid, run in pieces (2026-12-05: Executor.advance; a piece's rounds in counted blocks of 2^j
-  from the window's round counter, fused.py _entry_index; test_step.py). PD14 script (tools/step_script.py):
-  0.70 s vs 1.90 s for windows per step; loops of 1 / 5 / 25 / 250 rounds a step at 31 / 22.5 / 22.8 / 21.5 us a
-  round. The special cases it handles (the host-stepped path run_stepped() removed 2026-12-05):
-  - host state mid-window: a window's plan is committed as it starts, so network.t, a runtime's run_id and
-    the scheduler's states are at its end while the device is at the piece's (network.time is where it
-    stands) -- what reads them (a history by run id, test_brunel_gpu's _run; the scheduler tests) needs the
-    device's position instead
-  - a network changed mid-window raises (a population merged in); finishing first is the user's
-  - a state attr assigned mid-window: the pending runs settled first (a drain: a rerun must read the values its
-    launch read), then copied into the runtime's tensor (the window's graphs hold its address) -- a script
-    assigning between every step pays a drain each (Population.__setattr__)
-  - without CUDA: raises (the windows are device graphs)
-  - a step's windows of 128 rounds -- the shortest scripts pay their capture (~75 ms PD14, both turns, 16 blocks)
-  The order (2026-12-05): (1) run_graph moved into step(rounds=n) -- done; the device's position:
-  Network.position / runs_made; (2) run_planned removed (step raises without CUDA) -- done; (3) run_stepped and the
-  stepping scheduler removed, their tests on step() (run counts derived, run ids read via position) -- done;
-  (4) Population.run removed, its tests (test_population_fused_gpu, test_early_return_gpu) on small networks
-  driven by step() -- done; PopulationRuntime.run stays (2026-12-05, the user's call): the runtime-level
-  kernel tests (hand-built runtimes, reference kernels: test_fused_gpu, test_fused_generated_gpu, ...) and the
-  PD14 harness (tools/pd14_setup.py and the tools on it) run runtimes directly.
-- **[x] A network whose groups' warps differ can't fuse its rounds** (2026-12-05): FusedRound raised (one
-  launch, one block size) -- e.g. a 512-neuron group size next to the default 32, so step() failed. Now fused
-  per class (naer2/fusion.py FusedRounds: warps and compile options alike), a class of one its own kernel, a
-  round one launch per class it runs whole (test_fusion::test_populations_of_different_warps_fuse_per_class).
-- **[x] A connection added once runtimes exist isn't picked up** (2026-12-05): a connection into a population
-  whose runtime exists, or a delay or edge attr set on one, was ignored without a word (its kernel bakes a
-  homogeneous delay and constant edge attrs in, its ring and device topologies are built once). Now it raises
-  (naer2/connection.py `_check_not_running`; test_step.py). Reconnecting instead -- the consumer's kernel,
-  ring and plan rebuilt, what its ring holds carried over, the windows captured anew -- would be an [L] of its
-  own, worth it only with a use for networks growing while they run.
 
 ## 2. Before refactor B -- features whose implementation shapes it
 

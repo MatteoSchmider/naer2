@@ -48,33 +48,53 @@ class Schedule:
         round0 = network.round_id if round0 is None else round0
         # (each round's time, float64, as planned: where a window run in pieces resumes -- Executor.advance)
         self.round_times = np.asarray(round_times if round_times is not None else [], dtype=np.float64)
+        # one pass over the launches: per runtime its runs' columns (start, end, gated, launch); then each
+        # runtime's entries at once (numpy) -- what writing them run by run (write_entry) gives
         self.launches = []
-        rows, times, run_ids, ring_pos = {}, {}, {}, {}
+        cols: dict = {}
         for i, launch in enumerate(launches):
-            round_id = round0 + i + 1
             runs = []
             for pop, t_start, t_end, gated in launch:
                 rt = pop._runtime
-                if rt is None:
-                    raise RuntimeError("Schedule: every population needs its runtime (run a round first)")
-                key = id(rt)
-                run_id = run_ids.get(key, rt.run_id) + 1
-                k_lo = ring_pos.get(key, rt.ring.ring_pos)
-                k_hi = rt.delivers_until(t_end)
-                run_ids[key], ring_pos[key] = run_id, max(k_lo, k_hi + 1)
-                row = np.zeros(RUN_WORDS, dtype=np.int32)
-                write_entry(row, run_id, round_id, k_lo, k_hi, t_start, t_end, int(gated))
-                rows.setdefault(key, (rt, []))[1].append(row)
-                times.setdefault(key, []).append((t_start, t_end))
-                runs.append((pop, len(rows[key][1]) - 1, run_id))
+                c = cols.get(id(rt))
+                if c is None:
+                    if rt is None:
+                        raise RuntimeError("Schedule: every population needs its runtime (run a round first)")
+                    c = cols[id(rt)] = (rt, [], [], [], [])
+                n = len(c[1])
+                c[1].append(t_start)
+                c[2].append(t_end)
+                c[3].append(gated)
+                c[4].append(i)
+                runs.append((pop, n, rt.run_id + n + 1))
             self.launches.append(runs)
-        self.rows = {key: np.stack(r) for key, (rt, r) in rows.items()}  # (host: [runs, RUN_WORDS] int32)
-        # (the runs' (t_start, t_end) as the scheduler computed them, float64: what a periodic window shifts --
-        # its float32 entries' differences would carry their rounding into every window after, naer2/periodic.py)
-        self.times = {key: np.array(t, dtype=np.float64) for key, t in times.items()}
-        self._ends = {key: (rows[key][0], run_ids[key], ring_pos[key]) for key in rows}
-        self.runtimes = {key: rt for key, (rt, _) in rows.items()}  # (runtime id -> runtime)
-        self.n_runs = {key: len(r) for key, (rt, r) in rows.items()}
+        self.rows, self.times, self._ends = {}, {}, {}
+        for key, (rt, starts, ends, gated, launch) in cols.items():
+            n = len(starts)
+            times = np.empty((n, 2), dtype=np.float64)
+            times[:, 0], times[:, 1] = starts, ends
+            # (a run delivers the slots ending by its end -- PopulationRuntime.delivers_until; from where the
+            # ring's position stands after the runs before it: the latest of its start and their k_hi + 1)
+            k_hi = ((times[:, 1] + 1e-6) // rt.ring.slot_width).astype(np.int64) - 1
+            k_lo = np.empty(n, dtype=np.int64)
+            k_lo[0] = rt.ring.ring_pos
+            k_lo[1:] = k_hi[:-1] + 1
+            np.maximum.accumulate(k_lo, out=k_lo)
+            rows = np.empty((n, RUN_WORDS), dtype=np.int32)
+            rows[:, 0] = rt.run_id + np.arange(1, n + 1)
+            rows[:, 1] = round0 + 1 + np.asarray(launch, dtype=np.int64)
+            rows[:, 2], rows[:, 3] = k_lo, k_hi
+            rows[:, 4:6] = times.astype(np.float32).view(np.int32)
+            rows[:, 6] = gated
+            rows[:, 7] = -1  # (status slot -1: the run id's, fused.py _status_slot)
+            self.rows[key] = rows  # (host: [runs, RUN_WORDS] int32)
+            # (the runs' (t_start, t_end) as the scheduler computed them, float64: what a periodic window
+            # shifts -- its float32 entries' differences would carry their rounding into every window after,
+            # naer2/periodic.py)
+            self.times[key] = times
+            self._ends[key] = (rt, rt.run_id + n, int(max(k_lo[-1], k_hi[-1] + 1)))
+        self.runtimes = {key: c[0] for key, c in cols.items()}  # (runtime id -> runtime)
+        self.n_runs = {key: len(c[1]) for key, c in cols.items()}
 
     def signature(self) -> tuple:
         """The window's shape: per launch, which runtimes run (in order), their entries' indices, gated --
