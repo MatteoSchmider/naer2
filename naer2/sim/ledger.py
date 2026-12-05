@@ -37,20 +37,78 @@ class RunParams:
     status: torch.Tensor | None = None
 
 
+class Extent:
+    """How far a window run in pieces has launched (naer2/graph.py): rounds .. m, sealed once a part of it is
+    taken to be judged -- its parts end at m then, the next piece starts a new extent (new parts, a new journal
+    entry: the reruns in launch order). Its statuses reach the host once, by flush (the graph's: their copy, then
+    done, an event past it) -- at the window's last piece, or as it is sealed: no copy, no event per piece."""
+
+    __slots__ = ("m", "done", "sealed", "flush")
+
+    def __init__(self, m: int, flush):
+        self.m, self.done, self.sealed, self.flush = m, None, False, flush
+
+    def seal(self) -> None:
+        if not self.sealed:
+            self.sealed = True
+            self.flush()
+
+
 class WindowPart:
-    """One runtime's runs of a replayed window (naer2/graph.py), pending as one: their run ids (in order), their
-    entries' indices in the window's entry buffer, the status rows its kernels wrote (device) and the window's
-    last node copied to the host -- judged together."""
+    """One runtime's runs of a replayed window, or of an extent of one (naer2/graph.py), pending as one: their
+    run ids (in order), their entries' indices in the window's entry buffer, the window's status buffer its
+    kernels wrote (device), its host copy (numpy) and the runs' words in it ([runs, 4 n_groups]: each run's
+    status) -- judged together; serial: the window's (its pieces one window: judge_windows). With an extent:
+    the arrays are the runtime's runs from the extent's start on, the part those launched so far (its runtime's
+    runs before round m: cum[m] - a) -- a piece extends every part at once, no bookkeeping per runtime."""
 
-    __slots__ = ("window", "run_ids", "entries", "sched", "status", "status_host", "done")
+    __slots__ = ("window", "_run_ids", "_entries", "sched", "status", "host", "_words", "_done", "serial",
+                 "group", "extent", "cum", "a")
 
-    def __init__(self, window, run_ids, entries, sched, status, status_host, done=None):
-        self.window, self.run_ids, self.entries = window, run_ids, entries
-        self.sched, self.status, self.status_host = sched, status, status_host
-        self.done = done  # (a CUDA event past the window's last node: its statuses on the host by then)
+    def __init__(self, window, run_ids, entries, sched, status, host, words, done=None, serial=None,
+                 extent=None, cum=None, a=0):
+        self.window, self._run_ids, self._entries = window, run_ids, entries
+        self.sched, self.status, self.host, self._words = sched, status, host, words
+        self._done = done  # (a CUDA event past the piece's last node: its statuses on the host by then)
+        self.serial = serial
+        self.group = None  # (merged: the parts it stands for, Ledger._take)
+        self.extent, self.cum, self.a = extent, cum, a
 
     def __len__(self) -> int:
-        return len(self.run_ids)
+        return len(self._run_ids) if self.extent is None else int(self.cum[self.extent.m]) - self.a
+
+    @property
+    def run_ids(self) -> np.ndarray:
+        return self._run_ids if self.extent is None else self._run_ids[:len(self)]
+
+    @property
+    def entries(self) -> np.ndarray:
+        return self._entries if self.extent is None else self._entries[:len(self)]
+
+    @property
+    def words(self) -> np.ndarray:
+        return self._words if self.extent is None else self._words[:len(self)]
+
+    @property
+    def done(self):
+        return self._done if self.extent is None else self.extent.done
+
+    @staticmethod
+    def merged(parts: list) -> "WindowPart":
+        """Consecutive parts of one window (its pieces: one turn's buffers) as one, judged together: their runs
+        in order, the last one's event (the pieces in stream order)."""
+        first, last = parts[0], parts[-1]
+        part = WindowPart(None, np.concatenate([p.run_ids for p in parts]),
+                          np.concatenate([p.entries for p in parts]), first.sched, first.status, first.host,
+                          np.concatenate([p.words for p in parts]), last.done, first.serial)
+        part.group = parts
+        return part
+
+    @property
+    def status_host(self) -> np.ndarray:
+        """The runs' statuses as the host has them: [runs, n_groups, 4] (a gather: once per judging)."""
+        words = self.words
+        return self.host.take(words).reshape(len(words), -1, 4)
 
 
 class Ledger:
@@ -104,38 +162,60 @@ class Ledger:
     def n_pending(self) -> int:
         return sum(len(p) if isinstance(p, WindowPart) else 1 for p in self.pending)
 
+    def _take(self, wait: bool = True):
+        """The oldest pending run, off the list -- a window part with the parts of its window right after it
+        (a window run in pieces: judged as one, WindowPart.merged; wait False: those landed) -- an extent still
+        growing sealed (its parts end where it stands)."""
+        run = self.pending.popleft()
+        if isinstance(run, WindowPart):
+            if run.extent is not None:
+                run.extent.seal()
+            group = [run]
+            while (self.pending and isinstance(self.pending[0], WindowPart) and run.serial is not None
+                   and self.pending[0].serial == run.serial and (wait or self._landed(self.pending[0]))):
+                group.append(self.pending.popleft())
+                if group[-1].extent is not None:
+                    group[-1].extent.seal()
+            if len(group) > 1:
+                run = WindowPart.merged(group)
+        return run
+
     def free_slot(self) -> None:
         """Before a run that writes a status slot: the slot judged free (the oldest pending runs judged)."""
         if self.cuda:
             while len(self.pending) >= self.slots:
-                self.judge(self.pending.popleft())
+                self.judge(self._take())
 
     def make_room(self, n: int) -> None:
         """Status slots for n more runs: the oldest pending runs judged (waited for) until n fit."""
         while self.pending and self.n_pending() + n > self.slots:
-            self.judge(self.pending.popleft())
+            self.judge(self._take())
 
     def judge_windows(self, keep: int = 1) -> None:
         """Replayed windows pending at most `keep` (judged, waited for, oldest first, with any runs before
         them): a capture turn's buffers (its entries, its statuses) are the window's until it is judged, and
         every other window reuses them (naer2/graph.py) -- a window two turns back must be judged before the
-        next replay writes its entries."""
-        while sum(isinstance(p, WindowPart) for p in self.pending) > keep:
-            self.judge(self.pending.popleft())
+        next replay writes its entries. A window run in pieces is one window (its parts' serial)."""
+        while len({p.serial if p.serial is not None else id(p) for p in self.pending
+                   if isinstance(p, WindowPart)}) > keep:
+            self.judge(self._take())
 
     def judge_pending(self, wait: bool) -> None:
         """Every pending run whose status has landed (wait: every one), in run order."""
         while self.pending and (wait or self._landed(self.pending[0])):
-            self.judge(self.pending.popleft())
+            self.judge(self._take(wait))
 
     # ---- judging
 
     def _landed(self, run) -> bool:
         """Every group of run `run` wrote its done word (finished or stopped) into the run's host slot
         (fused.py: _run_status -- 2 run_id, + 1 if stopped; the slot's earlier runs wrote less); a window part:
-        every group of every one of its runs, into the window's host copy."""
+        every group of every one of its runs, into the window's host copy (not before its event: nothing to
+        read before the piece's copies are done)."""
         if isinstance(run, WindowPart):
-            return bool((run.status_host[:, :, 3] >= 2 * run.run_ids[:, None]).all())
+            if run.done is not None and not run.done.query():
+                return False
+            return bool((run.host.take(run.words[:, 3::4]) >= 2 * run.run_ids[:, None]).all())
         return int(self._status_np[run % self.slots, :, 3].min()) >= 2 * run
 
     def _wait_landed(self, run) -> None:
@@ -164,6 +244,10 @@ class Ledger:
         kernels wrote no status) raises -- once: the runtime's other runs
         are dropped with it (abandon), not left for whoever settles the device next (another network's runs:
         the recovery is the device's)."""
+        if isinstance(run, WindowPart) and not len(run):  # (an extent sealed before any run of this runtime)
+            for part in run.group or (run,):
+                self.owner.recovery.window_complete(part.window, self.owner)
+            return
         try:
             self._wait_landed(run)
             if isinstance(run, WindowPart):
@@ -188,7 +272,8 @@ class Ledger:
             owner.recovery.recover()
             return
         if isinstance(run, WindowPart):
-            owner.recovery.window_complete(run.window, owner)
+            for part in run.group or (run,):
+                owner.recovery.window_complete(part.window, owner)
         else:
             owner.recovery.complete(owner, run)
         owner.ran(blocks, lost, run_id, n_runs, need)
@@ -196,5 +281,5 @@ class Ledger:
     def abandon(self) -> None:
         """Every run of this runtime still pending dropped, and its journal entries (nothing to rerun: its
         results are broken)."""
-        self.pending.clear()
+        self.clear()
         self.owner.recovery.forget(self.owner)

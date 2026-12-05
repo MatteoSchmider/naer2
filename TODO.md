@@ -34,11 +34,27 @@ easier on the new structure. Sizes: **S** hours, **M** a day or two, **L** a pro
 - **[S] Empty source runs needn't be read**: the consumer's overrun check counts any gap in run ids; a run's
   header naming its source's previous run with spikes would let a gap of empty runs pass, and spare the intake
   runs for them (`Scheduler.take`) -- a detail, for event-driven networks with mostly silent sources.
-- **[M] step() through planned and captured windows**: run_graph plans, captures and replays a fresh network
-  (2026-11-30: its runtimes built first, rounds aligned from t = 0 -- Brunel's fused); step() still schedules
-  and launches round by round, unfused (a debugging and correctness path for now). To do it as a window:
-  plan to its end, capture (or reuse a shape), replay. Note the ends: step(T) also runs the round starting at T
-  (mini_ei: step(3.0) 7 rounds of 0.5 ms, run_graph(until=3.0) 6) -- to settle which is meant first.
+- **[M] step() the only path**: step(dt) runs the rounds starting in [T, T + dt) in captured windows of 128
+  rounds on a fixed grid, run in pieces (2026-12-05: Executor.advance; a piece's rounds in counted blocks of 2^j
+  from the window's round counter, fused.py _entry_index; test_step.py). PD14 script (tools/step_script.py):
+  0.70 s vs 1.90 s for windows per step; loops of 1 / 5 / 25 / 250 rounds a step at 31 / 22.5 / 22.8 / 21.5 us a
+  round. The host-stepped path is run_stepped() (exact ends: its last round capped at T + dt), still what
+  test_network_step.py, test_scheduling.py and others use. To remove it, step() needs the special cases those
+  tests cover:
+  - host state mid-window: a window's plan is committed as it starts, so network.t, a runtime's run_id and
+    the scheduler's states are at its end while the device is at the piece's (network.time is where it
+    stands) -- what reads them (a history by run id, test_brunel_gpu's _run; the scheduler tests) needs the
+    device's position instead
+  - a network changed mid-window raises (a population merged in); finishing first is the user's
+  - a state attr assigned mid-window: the pending runs settled first (a drain: a rerun must read the values its
+    launch read), then copied into the runtime's tensor (the window's graphs hold its address) -- a script
+    assigning between every step pays a drain each (Population.__setattr__)
+  - without CUDA: planned windows (no graphs)
+  - a step's windows of 128 rounds -- the shortest scripts pay their capture (~75 ms PD14, both turns, 16 blocks)
+- **[S] A connection added once runtimes exist isn't picked up**: `_ensure_runtime` connects a population once
+  (`_connected`); a connection made afterwards between populations that have runtimes is ignored by every path
+  (step, run_graph, run_stepped) without a word. Either reconnect (the plan, the ring rebuilt; the windows
+  captured anew) or raise.
 
 ## 2. Before refactor B -- features whose implementation shapes it
 

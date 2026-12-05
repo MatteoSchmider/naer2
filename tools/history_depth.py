@@ -57,22 +57,12 @@ _replays = []  # (start, end) events around every graph replay: the GPU time, ca
 _replay = GR.WindowGraph.replay
 
 
-def _timed_replay(self, schedule):
-    g = self.graphs[self._turn]
-    real = g.replay
-
-    def timed():
-        s, e = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
-        s.record()
-        real()
-        e.record()
-        _replays.append((s, e))
-
-    g.replay = timed
-    try:
-        _replay(self, schedule)
-    finally:
-        g.replay = real
+def _timed_replay(self, schedule, rounds=None):
+    s, e = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+    s.record()  # (the replay's entry copy too: one copy a window)
+    _replay(self, schedule, rounds)
+    e.record()
+    _replays.append((s, e))
 
 
 GR.WindowGraph.replay = _timed_replay
@@ -80,7 +70,7 @@ GR.WindowGraph.replay = _timed_replay
 
 def measure(depth: int) -> dict:
     net, dst, srcs = build(depth)
-    net.step(0.1)  # (every runtime built)
+    net.run_stepped(0.1)  # (every runtime built)
     dst.runtime.sizer.shrink_window = 1 << 30
     for _ in range(4):  # warm-up: the windows' captures, the compiles (rounds 1 .. ~40)
         net.run_graph(max_launches=10)

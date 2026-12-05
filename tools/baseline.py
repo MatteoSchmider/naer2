@@ -145,7 +145,7 @@ recurrent = sum(len(c.fabric.topology) for p in net.populations for c in p.incom
 
 # ---- the first step, the first window
 t0 = time.perf_counter()
-net.step(dt)
+net.run_stepped(dt)
 phase("first step", time.perf_counter() - t0)
 if "owner" in opts:  # (delivery's owner width, every population: compiled for the windows from here)
     for p in net.populations:

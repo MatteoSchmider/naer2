@@ -77,7 +77,7 @@ def test_template_named_attrs_hold_their_values():
     src.fire_now = torch.ones(8)
     src.timestep = dst.timestep = 0.1
     src >> all_to_all >> dst
-    dst.network.step(0.5)
+    dst.network.run_stepped(0.5)
     assert torch.equal(dst.log.cpu(), torch.full((8,), 8.0))
     runs = dst.network.scheduler.state(dst).run_id
     assert runs > 1 and torch.equal(dst.plan.cpu(), torch.full((8,), 2.0 * runs))
@@ -93,7 +93,7 @@ def test_the_lowering_s_names_hold_their_values():
     conn = src >> all_to_all >> dst
     conn.delay = 0.1
     src.fire_now = torch.ones(8)
-    dst.network.step(0.6)
+    dst.network.run_stepped(0.6)
     runs = dst.network.scheduler.state(dst).run_id
     t_end = 0.1 * runs
     assert torch.equal(dst.mask.cpu(), torch.full((8,), 2.0 * runs + 3.0 * 8))

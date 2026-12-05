@@ -1,11 +1,13 @@
 """
-A network: its populations and connections, its time and round, and the four ways to advance it -- step(),
-plan() (a dry run), run_planned() and run_graph() (planned and captured windows). What runs when is the
-scheduler's (naer2/sim/scheduler.py), running it the executor's (naer2/sim/executor.py).
+A network: its populations and connections, its time and round, and the ways to advance it -- step() (captured
+windows run in pieces: what a script calls), run_planned() and run_graph() (planned and captured windows),
+run_stepped() (round by round from the host: the scheduler's own reference), plan() (a dry run). What runs when
+is the scheduler's (naer2/sim/scheduler.py), running it the executor's (naer2/sim/executor.py).
 """
 
 from __future__ import annotations
 
+import threading
 from typing import TYPE_CHECKING, Set
 
 import torch
@@ -23,6 +25,8 @@ class Network:
     def __init__(self, population: Population):
         self.populations: Set[Population] = {population}
         self.connections: Set[Connection] = set()
+        # The scheduling time: the last round planned or made (a window step() runs in part: its end, the
+        # plan committed -- where the simulation stands is time, Executor.resume_time)
         self.t: float = 0.0
         # The time resolution of every population's ring (its slots: per-link
         # delays quantized at it, a slot's links received at one time, D-1); a
@@ -48,7 +52,19 @@ class Network:
         # Periodic windows (naer2/periodic.py): a clock-only network's captured windows extrapolated once
         # learned, not planned -- off by default; PD14 turns it on (its tune)
         self.periodic_windows = False
+        # step()'s windows (Executor.advance): rounds a captured window, planned whole and run in pieces -- 128 hides
+        # the host's per-window work under PD14's short rounds; larger: the committed plan further ahead of the
+        # device mid-window, more to capture per shape (2 (log2 + 1) graphs); smaller: more host work a round. An
+        # internal knob (tests: short windows to cross their ends cheaply), set before the first step()
+        self.step_window = 128
+        # (one caller at a time: a window step() runs in part is the network's until it is finished)
+        self._lock = threading.RLock()
 
+    @property
+    def time(self) -> float:
+        """Where the simulation stands: the time of the next round to run (every round before it made) -- after
+        step(dt) from T, the first round at or past T + dt."""
+        return self.executor.resume_time()
     @property
     def fuse_rounds(self) -> bool:
         """Fused rounds (naer2/fusion.py): a round in which every population runs as ONE kernel launch, in
@@ -77,9 +93,35 @@ class Network:
     def __iadd__(self, other):
         return self.merge(other)
 
-    def step(self, t_step: float):
-        """Advance the network by t_step, exactly: network time moves from
-        one population run time to the next, not on a fixed grid.
+    def step(self, t_step: float) -> int:
+        """Every round starting in [T, T + t_step), T where the simulation stands (time) -- in captured windows
+        of step_window rounds on a fixed grid, each planned whole (or extrapolated: periodic_windows) and captured
+        once per shape, run in pieces as far as each step reaches (Executor.advance: a piece's rounds in at most
+        log2(step_window) + 1 launches) -- so steps of any size, repeated or not, replay the same windows, and a
+        window's host work is paid once whatever the steps. Builds the runtimes it misses first. A window run in
+        part is finished before run_graph, run_planned, run_stepped or a committed plan go on; a network
+        changed in the middle of one (a population or connection added) raises. Without CUDA: planned windows
+        up to T + t_step. Returns the rounds made."""
+        with self._lock:
+            if self.executor.partial is not None and self._runtimes_missing():
+                raise RuntimeError("Network.step: the network changed (a population or connection added) while a "
+                                   "window step() ran in part was unfinished -- its plan is committed, its "
+                                   "remaining rounds can't run: finish it before changing the network "
+                                   "(run_graph(max_launches=0))")
+            self._ensure_runtimes()
+            until = self.executor.resume_time() + t_step
+            if self.device.type != "cuda":
+                made = 0
+                while n := self.run_planned(self.step_window, until - 1e-9):
+                    made += n
+                return made
+            return self.executor.advance(until, self.step_window, periodic=self.periodic_windows)
+
+    def run_stepped(self, t_step: float):
+        """Advance the network by t_step round by round from the host, exactly: network time moves from one
+        population run time to the next, not on a fixed grid -- the last round's window capped at T + t_step
+        (so its rounds aren't step()'s windows' once t_step is off their grid). The scheduler's reference
+        (debugging, its tests); every round's runs launched per population, unfused.
 
         Every round (naer2/sim/scheduler.py):
           1. Horizons: every population relaxes its input bound (and, if
@@ -107,6 +149,11 @@ class Network:
         its runs until every consumer has pulled them (its depth:
         Scheduler.history_depth).
         """
+        with self._lock:
+            self._finish()
+            self._run_stepped(t_step)
+
+    def _run_stepped(self, t_step: float) -> None:
         states = self._prepare()
         for self.t, runs in self.scheduler.rounds(states, self.t, until=self.t + t_step):
             self.round_id += 1  # every run of this round reads its sources' earlier rounds only
@@ -142,11 +189,15 @@ class Network:
         of a population whose sources are event-driven too are conservative (their pending arrivals unknown,
         every possible one assumed). commit: the plan on the scheduling state itself, left where the plan
         ends (run_planned then makes the planned runs), else on a copy."""
+        if commit:
+            self._finish()
         self._prepare()
         states = self.scheduler.states(copy=not commit)
         t, launches = self.t, []
+        self.last_plan_times = []  # (each planned round's time: Schedule.round_times)
         for t, runs in self.scheduler.rounds(states, t, until, planning=True, max_rounds=max_launches):
             launches.append(runs)
+            self.last_plan_times.append(t)
         if commit:
             self.t, self.round_id = t, self.round_id + len(launches)
         return launches
@@ -162,9 +213,12 @@ class Network:
         scheduling then holds the plan's view (every possible arrival assumed): further windows plan from
         it, step() would schedule it more often than needed. Builds the runtimes it misses first
         (_ensure_runtimes). Returns the rounds made."""
-        self._ensure_runtimes()
-        round0 = self.round_id
-        return self.executor.planned(self.plan(max_launches, until, commit=True), round0)
+        with self._lock:
+            made = self._finish()
+            self._ensure_runtimes()
+            round0 = self.round_id
+            launches = self.plan(max_launches, until, commit=True) if max_launches else []
+            return made + (self.executor.planned(launches, round0) if launches else 0)
 
     def run_graph(self, max_launches: int = 1000, until: float | None = None) -> int:
         """As run_planned, but the window replayed from a captured device graph (naer2/graph.py): captured
@@ -173,9 +227,27 @@ class Network:
         flight while the next is planned and filled: status slots for two windows' runs, the older one
         judged (waited for) when its slots are needed. A clock-only network's windows, with periodic_windows,
         extrapolated once learned (naer2/periodic.py). A fresh network too: its runtimes built first
-        (_ensure_runtimes), then planned, captured, replayed. Returns the rounds made."""
-        self._ensure_runtimes()
-        return self.executor.captured(max_launches, until, periodic=self.periodic_windows)
+        (_ensure_runtimes), then planned, captured, replayed. Returns the rounds made (a window step() ran in
+        part finished first: its rounds too)."""
+        with self._lock:
+            made = self._finish()
+            self._ensure_runtimes()
+            return made + (self.executor.captured(max_launches, until, periodic=self.periodic_windows)
+                           if max_launches else 0)
+
+    def _finish(self) -> int:
+        """A window step() ran in part: its remaining rounds (Executor.finish) -- its plan is committed, so
+        nothing else may run before them. Returns the rounds made."""
+        if self.executor.partial is None:
+            return 0
+        if self._runtimes_missing():
+            raise RuntimeError("the network changed (a population or connection added) while a window step() "
+                               "ran in part was unfinished -- its plan is committed, its remaining rounds can't run: "
+                               "finish it before changing the network (run_graph(max_launches=0))")
+        return self.executor.finish()
+
+    def _runtimes_missing(self) -> bool:
+        return any(pop._runtime is None or not pop._connected for pop in self.populations)
 
     def _ensure_runtimes(self) -> None:
         """Every population's runtime built and connected (as a stepped round's launches build their runs'),
@@ -183,7 +255,7 @@ class Network:
         round, aligned from its start (Brunel: the fused round -- a first step() put an event-driven
         population's runs at its first arrival, a fraction of a run behind its sources' for good, and its rounds
         unfused: 2026-11-30)."""
-        if any(pop._runtime is None or not pop._connected for pop in self.populations):
+        if self._runtimes_missing():
             self._prepare()
             for pop in self.populations:
                 pop._ensure_runtime()  # (built and connected)

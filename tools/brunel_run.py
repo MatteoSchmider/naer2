@@ -47,7 +47,7 @@ t_first = time.time()
 if GRAPH:  # (straight into a window: every runtime built, the fused kernel compiled -- its rounds aligned from t = 0)
     network.run_graph(max_launches=WINDOW)
 else:
-    network.step(D)  # (every runtime built, every kernel compiled)
+    network.run_stepped(D)  # (every runtime built, every kernel compiled)
 torch.cuda.synchronize()
 t_first = time.time() - t_first
 links = sum(len(c.fabric.topology) for p in pops.values() for c in p.incoming)
@@ -130,7 +130,7 @@ if GRAPH:
     sys.exit(0)
 t0, t = time.time(), D
 while t < T - 1e-9:
-    network.step(D)
+    network.run_stepped(D)
     t += D
     for k, p in pops.items():
         rt = p.runtime

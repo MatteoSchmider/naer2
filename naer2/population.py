@@ -485,13 +485,28 @@ class Population:
         if name[0] == "_":  # the internal bookkeeping (the scheduler sets these every round): never a dynamic attr
             object.__setattr__(self, name, value)
             return
-        # a dynamic attr assigned once the runtime exists: the runtime's state follows (same tensor)
+        # a dynamic attr assigned once the runtime exists: the runtime's state follows -- its tensor replaced
+        # (a run still pending keeps the one it was launched with: a rerun reads what its launch read; a window
+        # captured with the old one is captured anew). While a window step() ran in part is unfinished (its
+        # graphs hold the old tensor's address): the pending runs settled first (any rerun done, with the old
+        # values -- a drain), then the value copied into the runtime's tensor where it fits (its shape, or
+        # broadcast to it), so the window goes on with it
         runtime = self.__dict__.get("_runtime")
         if runtime is not None and name == "seed":
             runtime.seed = int(value)
         if runtime is not None and name in runtime.state:
-            value = torch.as_tensor(value).to(runtime.device)
-            runtime.state[name] = value
+            value, old = torch.as_tensor(value), runtime.state[name]
+            try:
+                fits = torch.broadcast_shapes(value.shape, old.shape) == old.shape
+            except RuntimeError:
+                fits = False
+            if value is not old and fits and self.network.executor.partial is not None:
+                runtime.recovery.settle()
+                old.copy_(value)
+                value = old
+            else:
+                value = value.to(runtime.device)
+                runtime.state[name] = value
         object.__setattr__(self, name, value)
 
     def __rshift__(self, right):

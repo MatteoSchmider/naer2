@@ -1,5 +1,5 @@
 """
-Network.step() driving the fused kernels end to end (TODO.md, runtime
+Network.run_stepped() driving the fused kernels end to end (TODO.md, runtime
 integration step 4): the horizon scheduling deciding who runs when, every
 run of a round launched with the round's id (a run reads its sources'
 earlier rounds only) on its population's stream through one event hub, the
@@ -57,9 +57,9 @@ def _delivered(B, conn, fires):
 
 def test_an_event_driven_consumer_runs_when_its_input_arrives():
     network, A, B, conn, fires = _net(0.5)
-    network.step(0.4)
+    network.run_stepped(0.4)
     assert int(B.runtime.state["n_received"].sum()) == 0  # the arrival (0.5) isn't due yet
-    network.step(1.6)
+    network.run_stepped(1.6)
     _delivered(B, conn, fires)
     A.check()
     B.check()
@@ -71,10 +71,10 @@ def test_later_per_link_arrivals_are_scheduled_from_the_ring():
     1.5 -- and only its ring knows the 2.5 arrivals are still pending (the
     source's later runs emit nothing)."""
     network, A, B, conn, fires = _net(lambda c: torch.where(torch.rand(c.shape) < 0.5, 0.5, 2.5))
-    network.step(2.0)
+    network.run_stepped(2.0)
     count, _ = _expected(conn, fires, 60)
     assert 0 < int(B.runtime.state["n_received"].sum()) < int(count.sum())  # the 0.5 links only, so far
-    network.step(2.0)
+    network.run_stepped(2.0)
     _delivered(B, conn, fires)
 
 
@@ -87,9 +87,9 @@ def test_planned_windows_gate_an_event_driven_consumer(delay, mode):
     due (fused.py: _gate_skip); every link arrives, exactly, among many gated launches that skipped."""
     d = 0.5 if delay == "0.5" else (lambda c: torch.where(torch.rand(c.shape) < 0.5, 0.5, 2.5))
     stepped, _, B_step, _, _ = _net(d)  # the same network stepped: how many runs B makes there
-    stepped.step(4.0)
+    stepped.run_stepped(4.0)
     network, A, B, conn, fires = _net(d)
-    network.step(0.05)  # the first round (t = 0): every runtime built
+    network.run_stepped(0.05)  # the first round (t = 0): every runtime built
     gated = sum(1 for launch in network.plan(until=4.0) for pop, *_, g in launch if pop is B and g)
     (network.run_planned if mode == "planned" else network.run_graph)(until=4.0)
     A.check()
@@ -123,13 +123,13 @@ def test_several_homogeneous_delays_through_the_network(mode):
     and through planned and captured windows."""
     network, B, conns, fires = _two_delay_net()
     if mode == "step":
-        network.step(2.0)
+        network.run_stepped(2.0)
         assert B.runtime.queues and B.runtime.ring.n_slots == 2  # (a queue per connection: SPIKES.md)
         first, _ = _expected(conns[0], fires[0], 60)
         assert int(B.runtime.state["n_received"].sum()) == int(first.sum())  # the 0.5 links only, so far
-        network.step(2.0)
+        network.run_stepped(2.0)
     else:
-        network.step(0.05)
+        network.run_stepped(0.05)
         (network.run_planned if mode == "planned" else network.run_graph)(until=4.0)
     B.check()
     count = sum(_expected(c, f, 60)[0] for c, f in zip(conns, fires))
@@ -180,9 +180,9 @@ def test_a_source_runs_every_smallest_outgoing_delay(mode):
     planned and captured."""
     network, A, Bs, conns, phases = _periodic_net(delays=(0.5, 0.3))
     if mode == "step":
-        network.step(5.0)
+        network.run_stepped(5.0)
     else:
-        network.step(0.05)
+        network.run_stepped(0.05)
         (network.run_planned if mode == "planned" else network.run_graph)(until=5.0)
     assert A.timestep is None and A._own_timestep() == 0.3
     assert A.runtime.runs_made() == round(network.scheduler.state(A).horizon / 0.3)
@@ -199,7 +199,7 @@ def test_a_source_without_outgoing_delay_needs_a_timestep():
 
     A = periodic_source() * 10
     with pytest.raises(ValueError, match="set population.timestep"):
-        A.network.step(1.0)
+        A.network.run_stepped(1.0)
 
 
 @pytest.mark.parametrize("mode", ["step", "planned", "graph"])
@@ -210,9 +210,9 @@ def test_an_event_driven_consumer_idle_longer_than_its_ring(mode):
     (Idle much longer, its sources' runs outgrow its history: the slow-consumer gap, test_gap_history_grows.)"""
     network, A, (B,), (conn,), phases = _periodic_net(delays=(0.5,), period=3.0)
     if mode == "step":
-        network.step(5.0)
+        network.run_stepped(5.0)
     else:
-        network.step(0.05)
+        network.run_stepped(0.05)
         (network.run_planned if mode == "planned" else network.run_graph)(until=5.0)
     B.check()
     assert B.runtime.ring.n_slots * B.runtime.ring.slot_width < 2.0
@@ -225,7 +225,7 @@ def test_an_event_driven_consumer_idle_longer_than_its_ring(mode):
 def test_tensors_move_to_the_network_device_lazily():
     network, A, B, _, _ = _net(0.5)
     assert A.fire_now.device.type == "cpu"
-    network.step(1.0)
+    network.run_stepped(1.0)
     assert A.fire_now.device.type == network.device.type
     assert B.current.device.type == network.device.type
 
@@ -239,7 +239,7 @@ def test_the_history_depth_follows_the_timesteps():
     conn = A >> PD14_connection(0.3) >> B
     conn.weight = torch.rand(conn.shape)
     conn.delay = 0.5
-    A.network.step(1.0)
+    A.network.run_stepped(1.0)
     assert A.runtime.history.K == B.runtime.history.K == 7
     A.check()
     B.check()
@@ -257,7 +257,7 @@ def test_every_run_of_a_round_carries_its_id(monkeypatch):
         return direct(self, *args, **kw)
 
     monkeypatch.setattr(PopulationRuntime, "direct_params", spy)
-    network.step(2.0)
+    network.run_stepped(2.0)
     ids = [r for _, r, _ in rounds]
     assert ids and all(r == current for _, r, current in rounds)  # the round's id, at launch
     assert ids[0] == 1 and ids == sorted(ids) and len(set(ids)) > 1
@@ -290,9 +290,9 @@ def _slow_consumer(monkeypatch, per_link: bool, depth: int, mode: str):
 
     monkeypatch.setattr(Scheduler, "take", staticmethod(spy))
     if mode == "step":
-        network.step(6.0)
+        network.run_stepped(6.0)
     else:
-        network.step(0.05)
+        network.run_stepped(0.05)
         (network.run_planned if mode == "planned" else network.run_graph)(until=6.0)
     A.check()
     B.check()
@@ -331,7 +331,7 @@ def test_a_receive_reading_no_edge_attr_loads_none():
     fires = torch.rand(40, generator=torch.Generator().manual_seed(1)) < 0.4
     A.fire_now = fires.float()
     assert "BLOCK, False, T_A" in B.fused_kernel().source  # (the delivery: no per-link attr staged)
-    A.network.step(2.0)
+    A.network.run_stepped(2.0)
     offs, tgt = conn.fabric.topology.source_offsets, conn.fabric.topology.target_indices.long()
     count = torch.zeros(60)
     for s in fires.nonzero().flatten().tolist():

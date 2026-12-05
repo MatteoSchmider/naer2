@@ -499,6 +499,16 @@ RUN_WORDS = gl.constexpr(8)
 
 
 @gluon.jit
+def _entry_index(sched, sched_i):
+    """The run's entry index: sched_i itself if >= 0 -- else -sched_i rows past the schedule's counter (word 0
+    of a captured window's schedule: the rounds its earlier blocks ran, naer2/graph.py), so one captured block
+    runs wherever the window stands. The counter read only then (a direct run's schedule: pinned host
+    memory)."""
+    base = gl.load(sched, mask=sched_i < 0, other=0)
+    return gl.where(sched_i < 0, base - sched_i, sched_i)
+
+
+@gluon.jit
 def _run_entry(sched, sched_i):
     """Entry sched_i of a run schedule: (run_id, round_id, k_lo, k_hi, t_start, t_end, gated) -- read by every
     program before anything else (the schedule: device memory for a planned window, pinned host memory for a
@@ -516,12 +526,12 @@ def _run_entry(sched, sched_i):
 
 @gluon.jit
 def _status_slot(status, sched, sched_i, run_id, n_status, n_groups):
-    """This run's status slot (4 n_groups words, _run_status): the entry's word 7 -- a captured window's runs
-    each their own, in device memory (naer2/graph.py) -- or, -1, slot run_id mod n_status (a direct run's or
-    a planned window's: the runtime's pinned host slots, written straight from the kernel)."""
+    """This run's status slot (4 n_groups words, _run_status): the entry's word 7, its offset in words -- a
+    captured window's runs each their own, in one device buffer in launch order (naer2/graph.py) -- or, -1,
+    slot run_id mod n_status (a direct run's or a planned window's: the runtime's pinned host slots, written
+    straight from the kernel)."""
     slot = gl.load(sched + RUN_WORDS * sched_i + 7)
-    slot = gl.where(slot >= 0, slot, run_id % n_status)
-    return status + slot * (4 * n_groups)
+    return status + gl.where(slot >= 0, slot, (run_id % n_status) * (4 * n_groups))
 
 
 # A runtime's event state, [2, EV_HDR + n_groups] int32 double-buffered by run parity (run r reads row r % 2,

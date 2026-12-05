@@ -46,7 +46,8 @@ _STMTS = lambda src: ast.parse(src).body
 
 # the entry's fixed arguments after the node attrs' pointers (the template's phases take them)
 # (a run's own values -- run id, round, the slots it delivers, its window -- come from its schedule entry,
-# sched[sched_i]: fused.py _run_entry, naer2/schedule.py; the status slot the entry's, else the run id mod
+# sched[sched_i]: fused.py _run_entry, naer2/schedule.py -- sched_i < 0: from a captured window's round counter,
+# _entry_index; the status slot the entry's, else the run id mod
 # n_status: fused.py _status_slot)
 # (seed: the population's own, for random.*: RandomLoweringTransformer)
 FIXED_ARGS = ("n_neurons", "plan", "n_conns", "ring", "wmark_ptr", "oflags", "ctl", "status", "n_status", "sched",
@@ -324,7 +325,7 @@ from naer2.trace import mark, trace_begin
 from naer2.transpiler.templates.fused import (_any_lane, _deliver, _emit_close, _emit_ctx, _emit_delivered, _emit_spikes,
                                               _merge_if_last, _region_reset,
                                               _pin_first, _pull, _pull_headers,
-                                              _rand, _randn, _run_done, _run_entry, _status_slot, _run_gate,
+                                              _rand, _randn, _run_done, _entry_index, _run_entry, _status_slot, _run_gate,
                                               _run_status, _gate_skip, _ev_close, _run_from, RUN_WORDS)
 
 
@@ -347,7 +348,9 @@ def fused_run(
     if TRACE:
         trace = trace_begin(trace_ptr, pid, TRACE_CAP)
         n_ev = mark(trace, n_ev, 0, 0, TRACE_CAP)
-    # the pull's first reads -- plan -> history -> run headers -- issued before anything else (_pull_headers)
+    # the run's entry index (a captured block's: from its window's round counter, _entry_index) -- its load
+    # issued first, with the pull's first reads -- plan -> history -> run headers (_pull_headers)
+    sched_i = _entry_index(sched, sched_i)
     hdrs = _pull_headers(plan, n_conns, SK, KP, MAX_CONNS, NUM_WARPS)
     lane = gl.arange(0, GROUP_SIZE, layout=LN)
     offs = pid * GROUP_SIZE + lane

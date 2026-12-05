@@ -80,7 +80,7 @@ def _runtimes(path, obj):
 def _advance(path, obj, r):
     """Round r of the path: the network's next step of one resolution, or the harness's round r."""
     if path == "network":
-        obj[0].step(RES)
+        obj[0].run_stepped(RES)
     else:
         obj.round(r)
 

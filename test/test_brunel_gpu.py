@@ -58,7 +58,7 @@ def _run(network, pops, until, D=1.5):
     spikes, read = {k: [] for k in pops}, {k: 0 for k in pops}
     t = 0.0
     while t < until - 1e-9:
-        network.step(D)
+        network.run_stepped(D)
         t += D
         for k, p in pops.items():
             rt = p.runtime
@@ -113,7 +113,7 @@ def test_brunel_connects_without_a_resolution_warning():
     network, pops = build(2000)
     with warnings.catch_warnings():
         warnings.simplefilter("error", RuntimeWarning)
-        network.step(1.5)
+        network.run_stepped(1.5)
     assert all(p.runtime.queues for p in pops.values() if p.incoming)
     assert pops["E"]._slot_width_from() == (pytest.approx(1.5), "derived clock")
 

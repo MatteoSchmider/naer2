@@ -70,22 +70,12 @@ gpu = []
 _replay = GR.WindowGraph.replay
 
 
-def replay(self, schedule):
-    g = self.graphs[self._turn]
-    real = g.replay
-
-    def timed():
-        s, e = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
-        s.record()
-        real()
-        e.record()
-        gpu.append((s, e))
-
-    g.replay = timed
-    try:
-        _replay(self, schedule)
-    finally:
-        g.replay = real
+def replay(self, schedule, rounds=None):
+    s, e = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+    s.record()  # (the replay's entry copy too: one copy a window, a few us of its ~2 ms)
+    _replay(self, schedule, rounds)
+    e.record()
+    gpu.append((s, e))
 
 
 GR.WindowGraph.replay = replay
@@ -93,7 +83,7 @@ GR.WindowGraph.replay = replay
 from pd14_network import _network  # noqa: E402
 
 net, pops = _network(G)
-net.step(DT)
+net.run_stepped(DT)
 while net.t < WARM - 1e-9:  # (the warm-up: compiles, captures, ring growths, the thalamic volley if before WARM)
     net.run_graph(max_launches=min(WINDOW, round((WARM - net.t) / DT)))
 torch.cuda.synchronize()

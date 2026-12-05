@@ -23,7 +23,7 @@ def _run(mode: str, fuse: bool):
         pop.potential = torch.normal(-52.0, 4.0, pop.potential.shape)  # (some fire from the start)
         for conn in pop.incoming:
             conn.delay = 0.5
-    network.step(0.1)  # the first round: every runtime built
+    network.run_stepped(0.1)  # the first round: every runtime built
     network.fuse_rounds = fuse
     run = network.run_planned if mode == "planned" else network.run_graph
     for _ in range(3):
@@ -73,7 +73,7 @@ def test_rounds_not_every_population_runs_launch_per_population():
             pop.potential = torch.normal(-52.0, 4.0, pop.potential.shape)
             for conn in pop.incoming:
                 conn.delay = 0.5
-        network.step(0.2)
+        network.run_stepped(0.2)
         network.fuse_rounds = fuse
         rounds = network.plan(max_launches=10)
         mixed = sum(1 for r in rounds if len(r) == 1)

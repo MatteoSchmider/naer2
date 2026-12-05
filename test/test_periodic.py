@@ -27,7 +27,7 @@ def _mini(periodic: bool):
         pop.potential = torch.normal(-52.0, 4.0, pop.potential.shape)
         for conn in pop.incoming:
             conn.delay = 0.5
-    network.step(0.1)
+    network.run_stepped(0.1)
     network.periodic_windows = periodic
     return network, pops
 
@@ -44,7 +44,7 @@ def _windows(network, pops, n, between=None, monkeypatch=None):
     for w in range(n):
         network.run_graph(max_launches=10)
         if between is not None and w == between:
-            network.step(0.3)
+            network.run_stepped(0.3)
     for pop in pops.values():
         pop.check()
     state = {(n_, a): t.detach().cpu().clone() for n_, p in pops.items() for a, t in p.runtime.state.items()}
@@ -74,7 +74,7 @@ def test_periodic_windows_are_the_planned_ones(between, monkeypatch):
 def test_an_event_driven_network_plans_every_window():
     from test.test_network_step import _net
     network, A, B, conn, fires = _net(0.5)
-    network.step(0.05)
+    network.run_stepped(0.05)
     network.periodic_windows = True
     for _ in range(4):
         network.run_graph(max_launches=2)

@@ -18,10 +18,13 @@ filled); after it, the runtimes move on past it and an event-driven population's
 the device when the host needs it (only its gated kernels know which ran).
 """
 
+import numpy as np
 import torch
 
 from ..periodic import Periodic
 from ..schedule import Schedule
+
+_EPS = 1e-9  # (a round at until is not before it: Executor.advance)
 
 
 class Executor:
@@ -38,6 +41,7 @@ class Executor:
         self.periodic = Periodic()
         self.fused = None
         self._schedule = None  # (a planned window's entries: alive until the next window's)
+        self.partial = None  # [schedule, graph, next round]: a window advance() ran part of (its plan committed)
         self._streams: dict = {}
         self._done: dict = {}
         self._ready = None
@@ -138,8 +142,8 @@ class Executor:
         from ..graph import WindowGraph
 
         net = self.network
-        periodic = periodic and until is None
-        schedule = self.periodic.next(net, max_launches) if periodic else None
+        # (periodic: a window extrapolated where it ends before until -- else planned, up to until)
+        schedule = self.periodic.next(net, max_launches, until) if periodic else None
         if schedule is None:
             start = (net.t, net.round_id)
             launches = net.plan(max_launches, until, commit=True)
@@ -163,6 +167,79 @@ class Executor:
             else:
                 self.periodic.forget()
         return n_rounds
+
+    def advance(self, until: float, window: int, periodic: bool) -> int:
+        """Every round starting before `until`, in captured windows of `window` rounds on a fixed grid -- each
+        window planned (or extrapolated: periodic) whole and captured once per shape, then replayed in pieces: a
+        piece its rounds before until (graph.replay: the aligned blocks covering them, each captured once), the
+        next call resuming the same window where this one stopped. So any step length replays the same
+        windows -- no capture per length, no round launched outside the piece, the periodic extrapolation never
+        cut short. A window's plan is
+        committed as it starts: the host's scheduling state is at its end while the device is at the piece's
+        (resume_time: where the simulation resumes). Returns the rounds made."""
+        from ..graph import WindowGraph
+
+        net, made = self.network, 0
+        while True:
+            if self.partial is None:
+                if self.resume_time() >= until - _EPS:  # (a step ending at a window's end: the next window not
+                    return made  # planned yet -- its plan committed only once a step runs into it)
+                schedule = self.periodic.next(net, window) if periodic else None
+                launches, start = None, (net.t, net.round_id)
+                if schedule is None:
+                    launches = net.plan(window, None, commit=True)
+                    if not launches:
+                        return made
+                    schedule = Schedule(net, launches, self.device, round0=start[1], upload=False,
+                                        round_times=net.last_plan_times)
+                sig = schedule.signature()
+                graph = self.graphs.get(sig)
+                if graph is None or not graph.valid(schedule):
+                    graph = self.graphs[sig] = WindowGraph(self, schedule, barrier=self.barrier,
+                                                           fused=self.fused_round())
+                    self.captures += 1
+                if launches is not None:
+                    if periodic and Periodic.applies(net, launches):
+                        self.periodic.learn(net, schedule, start)
+                    else:
+                        self.periodic.forget()
+                self.partial = [schedule, graph, 0]
+            schedule, graph, m = self.partial
+            n = len(schedule.round_times)
+            end = int(np.searchsorted(schedule.round_times, until - _EPS, side="left"))  # (rounds before until)
+            if end <= m:
+                return made
+            piece = (m, min(end, n))
+            if m == 0:  # (a window starts: the one two turns back judged -- its turn's buffers this one's)
+                self._slots(schedule, room=True)
+            graph.replay(schedule, rounds=None if piece == (0, n) else piece)
+            if m == 0:
+                self._done_window(schedule)  # (the window's plan committed: its runtimes at its end)
+            made += piece[1] - piece[0]
+            if end < n:
+                self.partial[2] = end
+                return made
+            self.partial = None
+
+    def finish(self) -> int:
+        """The rest of a window advance() ran in part (its plan committed: before anything else runs). Returns
+        the rounds made."""
+        if self.partial is None:
+            return 0
+        schedule, graph, m = self.partial
+        n = len(schedule.round_times)
+        graph.replay(schedule, rounds=(m, n))
+        self.partial = None
+        return n - m
+
+    def resume_time(self) -> float:
+        """Where the simulation resumes: the next round not run yet -- in a window advance() ran part of, its
+        round; else the scheduler's next round (a fresh network: 0)."""
+        if self.partial is not None:
+            schedule, _graph, m = self.partial
+            return float(schedule.round_times[m])
+        net = self.network
+        return net.scheduler.next_time(net._prepare(), net.t)
 
     # ---- a window's before and after
 

@@ -29,7 +29,7 @@ def _run(small: bool, fuse: bool):
             conn.delay = 0.5
     if small:  # E's arena at its minimum: 4-record blocks, nothing for spikes in flight
         pops["E"].ring_block, pops["E"].ring_in_flight = 4, 0.0
-    network.step(0.1)
+    network.run_stepped(0.1)
     network.fuse_rounds = fuse
     for _ in range(4):
         network.run_graph(max_launches=10)
@@ -81,7 +81,7 @@ def test_a_fresh_network_goes_straight_into_captured_windows():
         if graph:
             network.run_graph(until=3.0)  # (rounds before 3.0: six of 0.5 ms)
         else:
-            network.step(2.5)  # (step's rounds up to its end, the one at 2.5 too: the same six)
+            network.run_stepped(2.5)  # (step's rounds up to its end, the one at 2.5 too: the same six)
         for pop in pops.values():
             pop.check()
             pop.runtime.settle()

@@ -6,7 +6,8 @@ the entry's index, and a planned window of runs can be filled ahead (and capture
 
 One entry is RUN_WORDS int32 words:
   [run id, round id, first slot delivered (k_lo), last slot delivered (k_hi), t_start (float32 bits),
-   t_end (float32 bits), gated, status slot (-1: the run id mod the runtime's status slots)]
+   t_end (float32 bits), gated, status (-1: slot run id mod the runtime's status slots; else the run's
+   offset in words in a captured window's status buffer, naer2/graph.py)]
 
   - a direct run (PopulationRuntime.direct_params): one entry in the runtime's own pinned host schedule, its slot the
     run id mod the runtime's status slots (the kernel reads it from host memory; a slot is reused only
@@ -44,10 +45,13 @@ class Schedule:
     launches[i]: launch i's runs as (population, entry index), in the plan's order. commit() moves the
     runtimes on past the window (run ids, ring positions), as if its runs had been made one by one."""
 
-    def __init__(self, network, launches: list, device, upload: bool = True, round0: int | None = None):
+    def __init__(self, network, launches: list, device, upload: bool = True, round0: int | None = None,
+                 round_times=None):
         round0 = network.round_id if round0 is None else round0
+        # (each round's time, float64, as planned: where a window run in pieces resumes -- Executor.advance)
+        self.round_times = np.asarray(round_times if round_times is not None else [], dtype=np.float64)
         self.launches = []
-        rows, run_ids, ring_pos = {}, {}, {}
+        rows, times, run_ids, ring_pos = {}, {}, {}, {}
         for i, launch in enumerate(launches):
             round_id = round0 + i + 1
             runs = []
@@ -63,9 +67,13 @@ class Schedule:
                 row = np.zeros(RUN_WORDS, dtype=np.int32)
                 write_entry(row, run_id, round_id, k_lo, k_hi, t_start, t_end, int(gated))
                 rows.setdefault(key, (rt, []))[1].append(row)
+                times.setdefault(key, []).append((t_start, t_end))
                 runs.append((pop, len(rows[key][1]) - 1, run_id))
             self.launches.append(runs)
         self.rows = {key: np.stack(r) for key, (rt, r) in rows.items()}  # (host: [runs, RUN_WORDS] int32)
+        # (the runs' (t_start, t_end) as the scheduler computed them, float64: what a periodic window shifts --
+        # its float32 entries' differences would carry their rounding into every window after, naer2/periodic.py)
+        self.times = {key: np.array(t, dtype=np.float64) for key, t in times.items()}
         self.buf = {key: torch.from_numpy(r).to(device) for key, r in self.rows.items()} if upload else {}
         self._ends = {key: (rows[key][0], run_ids[key], ring_pos[key]) for key in rows}
         self.runtimes = {key: rt for key, (rt, _) in rows.items()}  # (runtime id -> runtime)

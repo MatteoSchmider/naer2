@@ -83,6 +83,9 @@ class _Snapshot:
         self.pops = {id(p): (p, network.scheduler.state(p).state()) for p in network.populations}
         self.runtimes = {key: (rt.run_id, rt.ring.ring_pos) for key, rt in schedule.runtimes.items()}
         self.rows = schedule.rows
+        self.times = schedule.times  # (float64: Schedule)
+        # (its first round's time: its runs' earliest start -- where a window cut short by an end begins)
+        self.first = min(float(t[:, 0].min()) for t in schedule.times.values())
 
 
 class _Shift:
@@ -101,8 +104,7 @@ class _Shift:
             ints = d[:, [0, 1, 2, 3]]
             if (ints != ints[0]).any() or (d[:, [6, 7]] != 0).any():
                 raise ValueError("entries")
-            t = b.rows[key][:, 4:6].view(np.float32).astype(np.float64) - \
-                a.rows[key][:, 4:6].view(np.float32).astype(np.float64)
+            t = b.times[key] - a.times[key]  # (float64, as the scheduler computed them)
             if np.abs(t - t[0, 0]).max() > _TOL * max(1.0, abs(t[0, 0])):
                 raise ValueError("times")
             self.rows[key] = (ints[0], float(t[0, 0]))
@@ -125,12 +127,13 @@ class ShiftedSchedule:
         self.runtimes = base.schedule.runtimes
         self.n_runs = base.schedule.n_runs
         self._signature = base.signature
+        self.round_times = base.schedule.round_times + k * shift.network[0]
         self.rows = {}
         for key, rows in base.rows.items():
             ints, dt = shift.rows[key]
             r = rows.copy()
             r[:, 0:4] += (k * ints).astype(np.int32)
-            t = rows[:, 4:6].view(np.float32).astype(np.float64) + k * dt
+            t = base.times[key] + k * dt  # (in float64, rounded to the entries' float32 once: as a plan does)
             r[:, 4:6] = t.astype(np.float32).view(np.int32)
             self.rows[key] = r
 
@@ -184,23 +187,32 @@ class Periodic:
             if s1.same(s2):
                 self._shift = s2
 
-    def next(self, network, n: int) -> ShiftedSchedule | None:
+    def next(self, network, n: int, until: float | None = None) -> ShiftedSchedule | None:
         """The next window (n rounds) extrapolated -- its schedule, the network's and populations' scheduling
         state set to where it ends (as plan(commit=True) leaves them) -- or None (not trusted yet, another
-        length, or the network not the one learned from)."""
+        length, the network not the one learned from, or -- until -- a round of it at or past until: plan
+        that one)."""
         if self._shift is None:
             return None
         base = self._samples[-1]
         if (network.t, network.round_id) != self._end:  # (something else ran in between: plan again)
             self.forget()
             return None
-        if n != base.n or {id(p) for p in network.populations} != base.pops.keys() \
+        if {id(p) for p in network.populations} != base.pops.keys() \
                 or any(base.schedule.runtimes.get(id(p._runtime)) is not p._runtime for p in network.populations):
             return None
-        self._k += 1
-        k = self._k
+        k = self._k + 1
+        end = _shifted(base.network, self._shift.network, k)  # (its last round's time, the round after)
+        if until is not None and end[0] >= until - _TOL:
+            return None
+        if n != base.n:
+            # (a window of fewer rounds than asked for: the plan's too only where until cuts it right after them --
+            # the next window's first round at or past until; e.g. steps of a fixed length, each one window)
+            if until is None or base.n > n or base.first + (k + 1) * self._shift.network[0] < until - _TOL:
+                return None
+        self._k = k
         schedule = ShiftedSchedule(base, self._shift, k)
-        network.t, network.round_id = _shifted(base.network, self._shift.network, k)
+        network.t, network.round_id = end
         for key, (pop, state) in base.pops.items():
             network.scheduler.state(pop).set_state(_shifted(state, self._shift.pops[key], k))
         self._end = (network.t, network.round_id)

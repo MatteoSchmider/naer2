@@ -1,5 +1,5 @@
 """
-Network.step()'s horizon scheduling (naer2/sim/scheduler.py: the horizons'
+Network.run_stepped()'s horizon scheduling (naer2/sim/scheduler.py: the horizons'
 fixed point, next_run_time, the runs a round takes), on one network
 covering every kind of population:
 
@@ -122,7 +122,7 @@ def test_every_kind_of_population_runs_exactly_when_and_as_far_as_it_may(stand_i
     (p["E2"] >> all_to_all >> p["E1"]).fabric.delay = 0.3
     network = p["A"].network + p["B"].network + p["E1"].network
 
-    network.step(1.3)
+    network.run_stepped(1.3)
 
     names = {pop: name for name, pop in pops.items()}
     got: dict[float, list[str]] = {}
@@ -164,7 +164,7 @@ def test_a_plan_is_step_s_runs_ahead_of_time(stand_ins):
         for pop, start, end, gated in launch:
             assert gated == pop._event_driven
             planned.setdefault(names[pop], []).append((round(start, 6), round(end, 6)))
-    network.step(1.3)
+    network.run_stepped(1.3)
     ran = {}
     for start, pop, end in stand_ins:
         ran.setdefault(names[pop], []).append((round(start, 6), round(end, 6)))
@@ -193,7 +193,7 @@ def test_derived_widths_plan_as_they_step(stand_ins):
     for launch in network.plan(max_launches=1000, until=1.3 + 1e-9):
         for pop, start, end, gated in launch:
             planned.setdefault(names[pop], set()).add(round(start, 6))
-    network.step(1.3)
+    network.run_stepped(1.3)
     for start, pop, end in stand_ins:
         assert round(start, 6) in planned[names[pop]], (names[pop], start)
 
@@ -213,7 +213,7 @@ def test_a_source_run_without_spikes_schedules_nothing(monkeypatch):
     B.timestep = 0.3
     C = delay_probe() * 2
     (B >> all_to_all >> C).fabric.delay = 0.5
-    B.network.step(2.0)
+    B.network.run_stepped(2.0)
 
     assert [t for t, pop in runs if pop is C] == [0.0]
     assert len([t for t, pop in runs if pop is B]) == 7  # 0.0, 0.3, ..., 1.8
@@ -223,4 +223,4 @@ def test_a_source_run_without_spikes_schedules_nothing(monkeypatch):
 def test_update_population_without_timestep_or_inputs_is_rejected():
     lonely = counter() * 2
     with pytest.raises(ValueError, match="set population.timestep"):
-        lonely.network.step(1.0)
+        lonely.network.run_stepped(1.0)
