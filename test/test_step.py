@@ -17,6 +17,7 @@ import torch
 
 import naer2.graph as GR
 import naer2.sim.ledger as LG
+from test.networks.PD14.connection import PD14_connection
 from test.networks.mini_ei import build
 from test.test_fusion import _delivered
 
@@ -212,3 +213,22 @@ def test_position_is_the_devices_mid_window():
     assert network.position(E).t_end == pytest.approx(0.5 * W) and network.runs_made(E) == W
     network.step(0.5)  # (the next window's first round)
     assert network.position(E).run_id == W + 1 and network.runs_made(E) == W + 1
+
+
+def test_a_running_consumer_s_connections_are_fixed():
+    """A consumer's incoming connections are built into its runtime (kernel, ring, links on the device) as it
+    is: a connection into it, or a delay or weight of one, changed once it runs raises -- the network as it
+    was -- instead of being ignored."""
+    network, pops = _network(coarse=False, small=False)
+    E, I = pops["E"], pops["I"]
+    conn = next(iter(E.incoming))
+    network.step(1.0)
+    n_in = len(E.incoming)
+    with pytest.raises(RuntimeError, match="already runs"):
+        I >> PD14_connection(0.1) >> E
+    assert len(E.incoming) == n_in
+    with pytest.raises(RuntimeError, match="already runs"):
+        conn.delay = 0.3
+    with pytest.raises(RuntimeError, match="already runs"):
+        conn.weight = torch.ones(conn.shape)
+    network.step(1.0)  # (and it runs on)

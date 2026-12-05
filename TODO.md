@@ -3,9 +3,9 @@
 Every population runs one fused Gluon kernel per run (pull intake, delivery, update, send, emission),
 generated from its hooks (`naer2/transpiler/templates/fused.py` the fixed template -- what limits optimizing it
 further: `limitations.md` next to it -- and `fused_template.py` its generator). The host side (`naer2/sim/`): the
-scheduler decides who runs when (horizons, rounds), the executor launches it -- stepped rounds, planned windows,
-windows replayed from captured device graphs (`naer2/schedule.py`, `naer2/graph.py`), every round's populations
-fused into one kernel by default (`naer2/fusion.py`), a clock-only network's windows extrapolated
+scheduler plans who runs when (horizons, rounds), the executor launches it -- `Network.step` runs windows
+replayed from captured device graphs in pieces (`naer2/schedule.py`, `naer2/graph.py`), every round's populations
+fused into one kernel by default (`naer2/fusion.py`, one per warps class), a clock-only network's windows extrapolated
 (`naer2/periodic.py`); each population's runtime holds its state, emission history (`naer2/history.py`), ring
 (`naer2/ring.py`: per group an arena of blocks) and plan of incoming `SimulationTopology`s, its ledger judges the
 runs' statuses, its sizer follows their need, the device's recovery reruns a stopped run. `Network` is the
@@ -34,7 +34,7 @@ easier on the new structure. Sizes: **S** hours, **M** a day or two, **L** a pro
 - **[S] Empty source runs needn't be read**: the consumer's overrun check counts any gap in run ids; a run's
   header naming its source's previous run with spikes would let a gap of empty runs pass, and spare the intake
   runs for them (`Scheduler.take`) -- a detail, for event-driven networks with mostly silent sources.
-- **[M] step() the only path**: step(dt) runs the rounds starting in [T, T + dt) in captured windows of 128
+- **[x] step() the only path** (2026-12-05): step(dt) runs the rounds starting in [T, T + dt) in captured windows of 128
   rounds on a fixed grid, run in pieces (2026-12-05: Executor.advance; a piece's rounds in counted blocks of 2^j
   from the window's round counter, fused.py _entry_index; test_step.py). PD14 script (tools/step_script.py):
   0.70 s vs 1.90 s for windows per step; loops of 1 / 5 / 25 / 250 rounds a step at 31 / 22.5 / 22.8 / 21.5 us a
@@ -60,10 +60,12 @@ easier on the new structure. Sizes: **S** hours, **M** a day or two, **L** a pro
   launch, one block size) -- e.g. a 512-neuron group size next to the default 32, so step() failed. Now fused
   per class (naer2/fusion.py FusedRounds: warps and compile options alike), a class of one its own kernel, a
   round one launch per class it runs whole (test_fusion::test_populations_of_different_warps_fuse_per_class).
-- **[S] A connection added once runtimes exist isn't picked up**: `_ensure_runtime` connects a population once
-  (`_connected`); a connection made afterwards between populations that have runtimes is ignored by every path
-  (step) without a word. Either reconnect (the plan, the ring rebuilt; the windows
-  captured anew) or raise.
+- **[x] A connection added once runtimes exist isn't picked up** (2026-12-05): a connection into a population
+  whose runtime exists, or a delay or edge attr set on one, was ignored without a word (its kernel bakes a
+  homogeneous delay and constant edge attrs in, its ring and device topologies are built once). Now it raises
+  (naer2/connection.py `_check_not_running`; test_step.py). Reconnecting instead -- the consumer's kernel,
+  ring and plan rebuilt, what its ring holds carried over, the windows captured anew -- would be an [L] of its
+  own, worth it only with a use for networks growing while they run.
 
 ## 2. Before refactor B -- features whose implementation shapes it
 

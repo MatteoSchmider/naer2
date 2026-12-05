@@ -98,6 +98,7 @@ class ConnectionBuilder:
             raise ValueError(
                 f"target_port '{self._target_port}' not in {self._target!r}"
             )
+        _check_not_running(self._target, "connect into it")
 
         self._source.network += self._target.network
         conn = Connection(self)
@@ -223,6 +224,7 @@ class Connection:
         if name == "resolution":  # (the framework's word, never an edge attr)
             raise ValueError("a connection's delays are quantized at its consumer's ring resolution: set the "
                              "target population's resolution (or Network.resolution)")
+        _check_not_running(self.builder._target, f"set its connections' {name}")
         if name == "delay":
             # delay is read directly off fabric by the framework itself
             # (Population._min_delay, Fabric.simulation's delay buckets),
@@ -296,3 +298,15 @@ class Connection:
 
     def __getattr__(self, name):
         return getattr(self.builder, name)
+
+
+def _check_not_running(target, what: str) -> None:
+    """A consumer's incoming connections are read once, as its runtime is built (Population._create_runtime,
+    _connect): its kernel (a homogeneous delay, constant edge attrs baked in), its ring and its simulation
+    topologies (the links, delays and per-link attrs on the device). Changing them afterwards would be ignored
+    without a word -- it raises instead (rebuilding the consumer would drop what its ring holds)."""
+    if target is not None and target._runtime is not None:
+        raise RuntimeError(
+            f"the {type(target.instance).__name__} population already runs "
+            f"(its kernel, ring and links are built from its incoming connections): can't {what} -- make every "
+            f"connection, and set its delays and edge attrs, before the network's first step")
