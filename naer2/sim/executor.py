@@ -18,6 +18,8 @@ filled); after it, the runtimes move on past it and an event-driven population's
 the device when the host needs it (only its gated kernels know which ran).
 """
 
+import dataclasses
+
 import numpy as np
 import torch
 
@@ -25,6 +27,16 @@ from ..periodic import Periodic
 from ..schedule import Schedule
 
 _EPS = 1e-9  # (a round at until is not before it: Executor.advance)
+
+
+@dataclasses.dataclass(frozen=True)
+class Position:
+    """A population's last run launched on the device (Executor.position): its run id (0: none yet) and window
+    (None: none yet)."""
+
+    run_id: int
+    t_start: float | None
+    t_end: float | None
 
 
 class Executor:
@@ -41,7 +53,8 @@ class Executor:
         self.periodic = Periodic()
         self.fused = None
         self._schedule = None  # (a planned window's entries: alive until the next window's)
-        self.partial = None  # [schedule, graph, next round]: a window advance() ran part of (its plan committed)
+        self.partial = None  # [schedule, graph, next round, positions before it]: a window advance() ran part of
+        # (its plan committed)
         self._streams: dict = {}
         self._done: dict = {}
         self._ready = None
@@ -184,6 +197,7 @@ class Executor:
             if self.partial is None:
                 if self.resume_time() >= until - _EPS:  # (a step ending at a window's end: the next window not
                     return made  # planned yet -- its plan committed only once a step runs into it)
+                before = {pop: self.position(pop) for pop in net.populations}  # (Executor.position)
                 schedule = self.periodic.next(net, window) if periodic else None
                 launches, start = None, (net.t, net.round_id)
                 if schedule is None:
@@ -203,8 +217,8 @@ class Executor:
                         self.periodic.learn(net, schedule, start)
                     else:
                         self.periodic.forget()
-                self.partial = [schedule, graph, 0]
-            schedule, graph, m = self.partial
+                self.partial = [schedule, graph, 0, before]
+            schedule, graph, m, _ = self.partial
             n = len(schedule.round_times)
             end = int(np.searchsorted(schedule.round_times, until - _EPS, side="left"))  # (rounds before until)
             if end <= m:
@@ -226,7 +240,7 @@ class Executor:
         the rounds made."""
         if self.partial is None:
             return 0
-        schedule, graph, m = self.partial
+        schedule, graph, m, _ = self.partial
         n = len(schedule.round_times)
         graph.replay(schedule, rounds=(m, n))
         self.partial = None
@@ -236,10 +250,29 @@ class Executor:
         """Where the simulation resumes: the next round not run yet -- in a window advance() ran part of, its
         round; else the scheduler's next round (a fresh network: 0)."""
         if self.partial is not None:
-            schedule, _graph, m = self.partial
+            schedule, _graph, m, _ = self.partial
             return float(schedule.round_times[m])
         net = self.network
         return net.scheduler.next_time(net._prepare(), net.t)
+
+    def position(self, pop) -> Position:
+        """pop's last run launched on the device -- in a window advance() ran part of, the last of its runs the
+        pieces launched (the window's schedule), or the last before the window; else the committed one (its
+        runtime's run id, its scheduling window): what the device has made, while the host's scheduling state
+        is at the window's end."""
+        rt = pop._runtime
+        if self.partial is not None and rt is not None:
+            schedule, graph, m, before = self.partial
+            key = id(rt)
+            if key in schedule.rows:
+                a = int(graph._cum[key][m])
+                if a:
+                    t_start, t_end = schedule.times[key][a - 1]
+                    return Position(int(schedule.rows[key][a - 1, 0]), float(t_start), float(t_end))
+            if pop in before:
+                return before[pop]
+        window = self.network.scheduler.state(pop).window
+        return Position(rt.run_id if rt is not None else 0, *(window if window is not None else (None, None)))
 
     # ---- a window's before and after
 

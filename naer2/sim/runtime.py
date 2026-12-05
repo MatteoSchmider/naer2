@@ -308,9 +308,11 @@ class PopulationRuntime:
 
     # ---- the device's positions (readbacks)
 
-    def runs_made(self) -> int:
-        """The runs this runtime's kernels made (a skipped gated run doesn't count; a sync)."""
-        return int(self.ev[(self.run_id + 1) % 2, 1]) if self.run_id else 0
+    def runs_made(self, run_id: int | None = None) -> int:
+        """The runs this runtime's kernels made up to run run_id (default its run id: every run launched -- mid-
+        window the device's last: Network.runs_made) -- a skipped gated run doesn't count; a sync."""
+        run_id = self.run_id if run_id is None else run_id
+        return int(self.ev[(run_id + 1) % 2, 1]) if run_id else 0
 
     def sync_ring_pos(self) -> None:
         """The ring's delivery position from the device (after planned gated runs, a stepped intake run: only

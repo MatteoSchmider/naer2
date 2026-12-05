@@ -196,3 +196,21 @@ def test_adding_a_population_mid_window_raises():
         network.step(1.0)
     with pytest.raises(RuntimeError, match="network changed"):
         network.run_graph(max_launches=W)
+
+
+def test_position_is_the_devices_mid_window():
+    """Network.position: a population's last run launched -- mid-window from the window's schedule (the host's
+    run ids and scheduling windows at the window's end then), before a window's first piece the one before it,
+    after a whole window the committed one; runs_made reads the device's event state at it."""
+    network, pops = _network(coarse=False, small=False)
+    E = pops["E"]
+    assert network.position(E).run_id == 0
+    network.step(1.2)  # (rounds 0, 0.5, 1.0: E's runs 1-3)
+    pos = network.position(E)
+    assert (pos.run_id, pos.t_start, pos.t_end) == (3, pytest.approx(1.0), pytest.approx(1.5))
+    assert E.runtime.run_id == W and network.runs_made(E) == 3
+    network.step(0.5 * (W - 3))  # (to the window's end: committed again)
+    assert network.executor.partial is None and network.position(E).run_id == W == E.runtime.run_id
+    assert network.position(E).t_end == pytest.approx(0.5 * W) and network.runs_made(E) == W
+    network.step(0.5)  # (the next window's first round)
+    assert network.position(E).run_id == W + 1 and network.runs_made(E) == W + 1

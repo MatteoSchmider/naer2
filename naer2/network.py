@@ -60,6 +60,18 @@ class Network:
         # (one caller at a time: a window step() runs in part is the network's until it is finished)
         self._lock = threading.RLock()
 
+    def position(self, pop):
+        """pop's last run launched on the device (Executor.position: run id, window) -- where the device stands
+        for it, mid-window too (the host's scheduling state, network.t and its runtime's run_id, at the window's
+        end then): what reads a run by its id (a history) or its window goes by."""
+        return self.executor.position(pop)
+
+    def runs_made(self, pop) -> int:
+        """The runs pop's kernels made up to its position (a skipped gated run doesn't count; a sync)."""
+        if pop._runtime is None:
+            return 0
+        return pop._runtime.runs_made(self.position(pop).run_id)
+
     @property
     def time(self) -> float:
         """Where the simulation stands: the time of the next round to run (every round before it made) -- after
