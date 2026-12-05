@@ -34,7 +34,7 @@ def test_a_consumer_keeps_up_with_its_source_s_intake_runs(order, depth):
     for k in range(1, 200):
         t = round(0.1 * k, 6)
         by["P"].horizon = t  # (P's clock: a run every round)
-        runs = Scheduler.take(states, t, planning=True)
+        runs = Scheduler.take(states, t)
         ran = {pop for pop, *_ in runs}
         assert "P" in ran
         for consumer, source in (("A", "P"), ("B", "A")):

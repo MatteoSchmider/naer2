@@ -59,8 +59,9 @@ class Executor:
     # ---- a round
 
     def fused_round(self):
-        """The fused kernel of every population (None: fusing off, not on CUDA, or a population without its
-        runtime): built once, again when a runtime or its kernel is replaced."""
+        """The fused kernels of the populations (naer2/fusion.py FusedRounds: one per class that can share a
+        launch; None: fusing off, not on CUDA, or a population without its runtime): built once, again when a
+        runtime or its kernel is replaced."""
         pops = self.network.populations
         if not self.fuse or self.device.type != "cuda" or any(pop._runtime is None for pop in pops):
             return None
@@ -71,27 +72,35 @@ class Executor:
                                                                           id(rt)))
         key = tuple((id(rt), id(rt.kernel)) for rt in runtimes)
         if self.fused is None or self.fused.key != key:
-            from ..fusion import FusedRound
-            self.fused = FusedRound(runtimes)
+            from ..fusion import FusedRounds
+            self.fused = FusedRounds(runtimes)
         return self.fused
 
     def launch_round(self, runs: list, fused=None, bookkeeping: bool = True) -> None:
-        """One round's runs, [(runtime, RunParams)]: one fused launch if fused covers exactly their runtimes,
-        else each runtime's own kernel on its stream (concurrently). bookkeeping False: the launches alone (a
-        graph capture: the bookkeeping follows each replay)."""
-        if fused is not None and fused.covers([rt for rt, _ in runs]):
-            by_rt = {id(rt): p for rt, p in runs}
-            params = [by_rt[id(rt)] for rt in fused.runtimes]
+        """One round's runs, [(runtime, RunParams)]: one launch per part of fused (FusedRounds) all of whose
+        runtimes run in it, every other run its runtime's own kernel -- one part alone on the current stream,
+        else each part and each other run on its own stream (concurrently). bookkeeping False: the launches
+        alone (a graph capture: the bookkeeping follows each replay)."""
+        by_rt = {id(rt): p for rt, p in runs}
+        parts, rest = fused.split([rt for rt, _ in runs]) if fused is not None else ([], [rt for rt, _ in runs])
+
+        def launch_part(part, stream):
+            params = [by_rt[id(rt)] for rt in part.runtimes]
             if bookkeeping:
-                for rt in fused.runtimes:
+                for rt in part.runtimes:
                     rt.ledger.free_slot()
-            fused.launch(params, torch.cuda.current_stream())
+            part.launch(params, stream if stream is not None else torch.cuda.current_stream())
             if bookkeeping:
-                for rt, p in zip(fused.runtimes, params):
+                for rt, p in zip(part.runtimes, params):
                     rt.ledger.launched(p)
+
+        if len(parts) == 1 and not rest:  # (every run in one kernel: no fork, no join)
+            launch_part(parts[0], None)
             return
-        self.concurrently((rt, lambda stream, rt=rt, p=p: rt.start(p, stream) if bookkeeping else rt.launch(p, stream))
-                          for rt, p in runs)
+        work = [(part, lambda stream, part=part: launch_part(part, stream)) for part in parts]
+        work += [(rt, lambda stream, rt=rt, p=by_rt[id(rt)]: rt.start(p, stream) if bookkeeping else
+                  rt.launch(p, stream)) for rt in rest]
+        self.concurrently(work)
 
     def concurrently(self, work) -> None:
         """Launch each runtime's work on its own CUDA stream: every stream after what came before (one pre-made

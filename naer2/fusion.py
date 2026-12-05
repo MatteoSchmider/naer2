@@ -9,16 +9,23 @@ fused_run, exactly the code its own kernel runs), dispatched on the program id. 
 
 Only the launch is shared. Every run stays its population's: its schedule entry, its status, its journal
 entry -- a stopped run is rerun through its population's own kernel (naer2/sim/recovery.py), as without
-fusion. Rounds in which only some populations run launch per population as before.
+fusion. A population whose class doesn't run whole in a round launches its own kernel there.
 
 What one kernel for all populations costs: its registers and shared memory are the most any population's body
 needs, its compile time grows with the populations, and all of them must use the same warps (one launch, one
-block size). Worth it where the populations are alike and all run every round (PD14: ~3 us a round on the
-4090, the 9 launches' and their barrier's share -- tools/graph_overhead.py).
+block size) and compile options. Worth it where the populations are alike and all run every round (PD14: ~3 us
+a round on the 4090, the 9 launches' and their barrier's share -- tools/graph_overhead.py).
+
+So a network's populations are fused per class (FusedRounds): those of one warps and compile options in one
+kernel -- every population, where they agree (PD14, Brunel); a class of one population keeps its own kernel. A
+round launches one kernel per class all of whose populations run in it, every other run its population's own,
+concurrently (Executor.launch_round).
 
     FusedRound(runtimes)            the fused kernel of these runtimes (in this order), generated and loaded
     .covers(runtimes)               whether a round's runs are exactly these runtimes'
     .launch(params, stream)         one launch: params[i] runtime i's run (RunParams)
+    FusedRounds(runtimes)           a FusedRound per class of two or more runtimes (.parts)
+    .split(runtimes)                a round's runtimes: the parts they cover whole, and the rest
 """
 
 import importlib.util
@@ -144,3 +151,51 @@ def fused_round(
         self.launches += 1
         args, key, aligned = self._args(params)
         self._launcher(args, key, aligned)(args, stream.cuda_stream if stream is not None else None)
+
+
+def fusion_class(rt) -> tuple:
+    """What runtimes must share to fuse: a program's warps (one launch, one block size) and the compile
+    options (waves_per_eu, maxnreg)."""
+    return rt._warps(None), rt.waves_per_eu, rt.maxnreg
+
+
+class FusedRounds:
+    """A network's fused rounds: one FusedRound per class of runtimes that can share a launch (fusion_class),
+    each of two or more runtimes (in the given order) -- a class of one keeps its own kernel."""
+
+    def __init__(self, runtimes: list):
+        classes: dict = {}
+        for rt in runtimes:
+            classes.setdefault(fusion_class(rt), []).append(rt)
+        self.parts = [FusedRound(rts) for rts in classes.values() if len(rts) > 1]
+        self.key = tuple((id(rt), id(rt.kernel)) for rt in runtimes)
+        self._part_of = {id(rt): part for part in self.parts for rt in part.runtimes}
+
+    @property
+    def launches(self) -> int:
+        """Fused launches made, every part's (tests, tools)."""
+        return sum(part.launches for part in self.parts)
+
+    def split(self, runtimes) -> tuple[list, list]:
+        """A round's runtimes: the parts all of whose runtimes run in it (each launched as one), and the
+        runtimes left (each its own kernel)."""
+        ids = {id(rt) for rt in runtimes}
+        whole = [part for part in self.parts if all(id(rt) in ids for rt in part.runtimes)]
+        fused = {id(rt) for part in whole for rt in part.runtimes}
+        return whole, [rt for rt in runtimes if id(rt) not in fused]
+
+    def covers(self, runtimes) -> bool:
+        """Whether one part's kernel runs exactly these runtimes (every population fused in one: tools)."""
+        return any(part.covers(runtimes) for part in self.parts)
+
+    def _sole(self) -> FusedRound:
+        if len(self.parts) != 1:
+            raise AttributeError(f"FusedRounds: {len(self.parts)} fused kernels (a class of populations each), "
+                                 f"not one -- see .parts")
+        return self.parts[0]
+
+    # (the one fused kernel's, where every population is in one class -- the tools')
+    compiled = property(lambda self: self._sole().compiled)
+    n_programs = property(lambda self: self._sole().n_programs)
+    runtimes = property(lambda self: self._sole().runtimes)
+    source = property(lambda self: self._sole().source)

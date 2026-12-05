@@ -90,8 +90,9 @@ class WindowGraph:
     def __init__(self, executor, schedule, barrier: bool = False, fused=None):
         """barrier: a tiny kernel on the capture stream between rounds -- every round's kernels before it,
         every next round's kernels after it (9 + 9 edges a round, not 9 x 9: what a graph is instantiated
-        from, its edges -- torch has no empty node to stand in). fused: a FusedRound (naer2/fusion.py) --
-        every round it covers one kernel on the capture stream (no fork, no join, no barrier needed)."""
+        from, its edges -- torch has no empty node to stand in). fused: the FusedRounds (naer2/fusion.py) --
+        a round whose runs are exactly one part's: one kernel on the capture stream (no fork, no join, no
+        barrier needed); else one kernel per part it runs whole, the other runs their own, joined."""
         device = executor.device
         self._executor, self._fused, self._barrier = executor, fused, barrier
         # (a stopped run's rerun: round by round, as the capture launched them -- Recovery._recover)
@@ -142,12 +143,13 @@ class WindowGraph:
         self._pool = torch.cuda.graph_pool_handle()  # (one pool for every block: none allocates)
         self._stream = torch.cuda.Stream()
         torch.cuda.synchronize()
-        if fused is not None:  # (its kernel compiled before any capture, not inside one)
-            runs = next((r for r in self._launches if fused.covers([rt for rt, _, _ in r])), None)
+        for part in fused.parts if fused is not None else ():  # (each fused kernel compiled before any capture,
+            # not inside one: from a round that runs it)
+            runs = next((r for r in self._launches if part in fused.split([rt for rt, _, _ in r])[0]), None)
             if runs is not None:
                 by_rt = {id(rt): (self._row[id(rt)] + i, run_id) for rt, i, run_id in runs}
-                fused.ensure_compiled([rt.entry_params(self.buffers[0], *by_rt[id(rt)], status=self.status[0])
-                                       for rt in fused.runtimes])
+                part.ensure_compiled([rt.entry_params(self.buffers[0], *by_rt[id(rt)], status=self.status[0])
+                                      for rt in part.runtimes])
         for turn in range(2):
             self._block(turn, 0, n)
         self._turn = 1  # (the turn of the window last started: the next window's is 0)

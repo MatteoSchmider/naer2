@@ -56,9 +56,10 @@ easier on the new structure. Sizes: **S** hours, **M** a day or two, **L** a pro
   driven by step() -- done; PopulationRuntime.run stays (2026-12-05, the user's call): the runtime-level
   kernel tests (hand-built runtimes, reference kernels: test_fused_gpu, test_fused_generated_gpu, ...) and the
   PD14 harness (tools/pd14_setup.py and the tools on it) run runtimes directly.
-- **[S] A network whose groups' warps differ can't fuse its rounds**: FusedRound raises (one launch, one block
-  size) -- e.g. a 512-neuron group size next to 32 (test_pairs_past_256_links_take_two_byte_offsets turns
-  fusion off). Fall back to a kernel per population for such rounds, or give every program the most warps.
+- **[x] A network whose groups' warps differ can't fuse its rounds** (2026-12-05): FusedRound raised (one
+  launch, one block size) -- e.g. a 512-neuron group size next to the default 32, so step() failed. Now fused
+  per class (naer2/fusion.py FusedRounds: warps and compile options alike), a class of one its own kernel, a
+  round one launch per class it runs whole (test_fusion::test_populations_of_different_warps_fuse_per_class).
 - **[S] A connection added once runtimes exist isn't picked up**: `_ensure_runtime` connects a population once
   (`_connected`); a connection made afterwards between populations that have runtimes is ignored by every path
   (step) without a word. Either reconnect (the plan, the ring rebuilt; the windows

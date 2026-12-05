@@ -210,7 +210,8 @@ def test_pairs_past_256_links_take_two_byte_offsets():
     conn.delay = delay
     dst.resolution = 0.1
     src.timestep = dst.timestep = 0.1
-    src.network.fuse_rounds = False  # (the groups' warps differ, 512 neurons and 32: no one fused launch)
+    # (the groups' warps differ, 512 neurons and 32: no fused launch -- each population its own kernel, a
+    # class of its own: naer2/fusion.py FusedRounds)
     burst = torch.rand(300, generator=torch.Generator().manual_seed(13)) < 0.1
     src.fire_now = burst.float()
     for r in range(8):
