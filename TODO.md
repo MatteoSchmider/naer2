@@ -26,9 +26,7 @@ easier on the new structure. Sizes: **S** hours, **M** a day or two, **L** a pro
 
 ## 1. Now -- small, long open, independent of the front end
 
-- **[S] Empty source runs needn't be read**: the consumer's overrun check counts any gap in run ids; a run's
-  header naming its source's previous run with spikes would let a gap of empty runs pass, and spare the intake
-  runs for them (`Scheduler.take`) -- a detail, for event-driven networks with mostly silent sources.
+Nothing open.
 
 ## 2. Before refactor B -- features whose implementation shapes it
 
