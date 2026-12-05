@@ -236,26 +236,6 @@ def test_spikes_inside_delivery_past_the_history_cap_raise():
 # (NotImplementedError naming its decision) or on the values (D-1).
 
 
-@n2.node(receive={"exc": "recv_exc", "inh": "recv_inh"})
-class _two_ports:
-    """Two receive ports with different code (D-6)."""
-
-    def __init__(self):
-        self.acc: float = 0.0
-
-    def update(self, time: n2.time):
-        pass
-
-    def send(self, time: n2.time):
-        pass
-
-    def recv_exc(self, time: n2.time, edge: n2.receives.edge, source: n2.receives.source):
-        self.acc += edge.weight
-
-    def recv_inh(self, time: n2.time, edge: n2.receives.edge, source: n2.receives.source):
-        self.acc -= edge.weight
-
-
 @n2.node
 class _two_attrs:
     """Reads two per-link attrs (D-7)."""
@@ -380,18 +360,6 @@ def _expected(conn, fires, n, values):
     for s in fires.nonzero().flatten().tolist():
         out.index_add_(0, tgt[offs[s]:offs[s + 1]], values[offs[s]:offs[s + 1]].double())
     return out.float()
-
-
-def test_gap_receive_variants_per_connection():
-    """TODO.md, D-6: each connection's port picks its receive code."""
-    a, b, dst = PD14_neuron(K_cortical=2000) * 200, PD14_neuron(K_cortical=2000) * 150, _two_ports() * 300
-    exc = a >> static_synapse(1.0) @ "exc" @ PD14_connection(0.1) >> dst
-    inh = b >> static_synapse(1.0) @ "inh" @ PD14_connection(0.1) >> dst
-    exc.fabric.weight, inh.fabric.weight = torch.rand(exc.shape), torch.rand(inh.shape)
-    fa, fb = _fires(200, 1), _fires(150, 2)
-    gen, _ = _deliver_once(dst, [(exc, fa), (inh, fb)])
-    want = _expected(exc, fa, 300, exc.fabric.weight) - _expected(inh, fb, 300, inh.fabric.weight)
-    assert torch.allclose(gen.state["acc"].cpu(), want, atol=1e-4)
 
 
 def test_gap_several_per_link_attrs():

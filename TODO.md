@@ -14,7 +14,7 @@ wall per 0.1 ms round warm on the RTX 4090 -- a real-time factor of 0.20 (`tools
 Brunel A (`test/networks/Brunel/`): GPU per 1.5 ms round 276 / 454 / 586 / 647 us at 10k / 50k / 100k / 120k,
 latency- and synchronization-bound (~20% of the 4090's DRAM bandwidth; BRUNEL.md, limitations.md: the chains).
 
-Run everything with `python -m pytest` (unit + test; the 8 `test_gap_*` fail by design). Open gaps are those
+Run everything with `python -m pytest` (unit + test; the gap tests -- `-k gap` -- fail by design). Open gaps are those
 tests and `# GAP (...)` comments in the code (`grep -rn "GAP (" naer2`); known limitations are
 `# LIMITATION (...)` comments and `naer2/transpiler/templates/limitations.md`; D-n are the decisions below.
 PLAN.md has the order of the larger work.
@@ -30,20 +30,15 @@ Nothing open.
 
 ## 2. Before refactor B -- features whose implementation shapes it
 
-- **[M each] D-6, D-7** (each a failing test until closed, checking the behaviour end to end):
-  - `test_fused_generated_gpu::test_gap_receive_variants_per_connection` -- D-6, per-connection receive code.
-    Its design (below) predates the walk over owner lists: a step's lanes now hold different links, so a variant
-    is selected per lane (each variant present run masked to its lanes), no longer a scalar branch per link.
-  - `test_gap_several_per_link_attrs` -- D-7, several per-link attrs (one block per link; the walk's owner
-    lists stage one weight a link today -- each further attr an owner-list buffer, shared memory at the
-    4-programs-an-SM edge on the 4090).
-  They decide how per-connection code and per-link attributes are laid out (plan numbering, the fabric's attr
-  blocks): the refactor should know those shapes.
+- **[M] D-7** (a failing test until closed, checking the behaviour end to end): `test_gap_several_per_link_attrs`
+  -- several per-link attrs (one block per link; the walk's owner lists stage one weight a link today -- each
+  further attr an owner-list buffer, shared memory at the 4-programs-an-SM edge on the 4090). It decides how
+  per-link attributes are laid out (the fabric's attr blocks): the refactor should know that shape.
 - **[M] Scalar weights** (a connection's weight one value): today every weight is a per-link tensor -- Brunel's
   too (J, -g J: `torch.full`), ~4 B a link on the device, and the walk's place pass loads it per link (the largest
   share of a link's bytes, its only DRAM leg besides the target: limitations.md, the chains). A constant edge attr
-  is baked into the receive code (`_receive_variant`'s constants), so connections with different constants are
-  different receive variants -- D-6, a gap. Instead: a per-connection value in the plan (read by its record's
+  is baked into the receive code (`_variants`' constants), so connections with different constants are
+  different receive variants (D-6: each its own code, run masked to its lanes). Instead: a per-connection value in the plan (read by its record's
   connection), no per-link array, the same receive code for every connection -- with D-6 and D-7, the third
   shape of an edge attr (per link, per connection, in the code). What NEST and GeNN use for Brunel and PD14.
 
@@ -148,17 +143,19 @@ Nothing open.
   list (else a region per program, as emitted -- any size --, merged once
   by the run's last program into (e, node) order). The pull takes any sources, the slotted ring and queues alike
   (2026-12-02, SPIKES.md).
-- **D-6 per-connection receive code, selected per source spike** (a gap; the
-  walk's lanes now hold different links -- a variant per lane, section 2):
-  a small VARIANT index -- connections with the same (receive hook, edge
-  type) share one (PD14: one for all 8) -- from the connection id in the
-  record's source word, the plan's connections numbered grouped by
-  variant so the test is compile-time comparisons (c < B1, c < B2, ...).
-  In the walk a link is uniform over the program's lanes: a scalar
-  branch, only the taken variant executes; the costs are code size and
-  registers (every attr any variant touches stays live). Forward runs on
-  link lanes while staging, where the variant varies per lane: each
-  variant present runs masked to its lanes.
+- **D-6 per-connection receive code, selected per link** (2026-12-05,
+  test_receive_variants.py): connections share a VARIANT where their
+  (receive hook, per-link attr, edge constants, fabric map) agree (PD14:
+  one for all 8); the plan's connections numbered grouped by variant
+  (FusedKernel.conn_order), so the generated receive runs each variant's
+  code masked to the lanes whose link's connection id -- the record's
+  source word, kept in the inbox (fused.py SRC) -- is in its range: a
+  step's lanes hold different links, so every variant present runs. The
+  costs: code size and registers (every attr any variant touches stays
+  live), the inbox's source words; one variant, none (the code as before).
+  A per-delivery send runs after the variants whose receive writes what
+  it reads. Forward hooks (still a gap) will run on link lanes while
+  staging, each variant present masked to its lanes likewise.
 - **D-7 per-link attrs as one block per link** (a gap): link l's attrs
   contiguous ([n_links, n_attrs]), the plan's per-connection pointer at
   the block; the stage loads a link's variant's attrs into attr slots,

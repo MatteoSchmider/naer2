@@ -635,8 +635,10 @@ class SimulationTopology:
     def link_addresses(self) -> tuple[int, int]:
         """Device addresses of link_target and the attribute block (attribute
         i of link l at attrs + 4 * (i * n_links + l)), for kernels that keep
-        them per connection instead of recomputing the layout."""
-        return self.link_target.data_ptr(), self.buf.data_ptr() + 4 * self._attr_offset
+        them per connection instead of recomputing the layout) -- 0 for the attribute block where there is none
+        (a connection whose receive reads no per-link attr, next to one whose does: fused.py _unpack)."""
+        attrs = self.buf.data_ptr() + 4 * self._attr_offset if self.attrs else 0
+        return self.link_target.data_ptr(), attrs
 
     CHUNK_LINKS = 1 << 22  # links per build / write / read chunk (see __init__)
 

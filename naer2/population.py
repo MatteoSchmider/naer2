@@ -399,19 +399,23 @@ class Population:
             # too-fine width fails there otherwise)
             longest = max((self._max_delay(c) for c in self.incoming), default=0.0)
             self._check_resolution(math.ceil(longest / w) + math.ceil(self._ring_window() / w - 1e-9) + 3)
+        # the plan's connections in the kernel's order (grouped by receive variant: D-6, FusedKernel.conn_order),
+        # each its own per-link attr staged (None: its receive reads none)
+        order = [self.incoming[i] for i in kernel.conn_order] if kernel.conn_order else list(self.incoming)
+        edge_attrs = kernel.edge_attrs or [kernel.edge_attr] * len(order)
         sources, topologies = [], []
-        for conn in self.incoming:
+        for conn, attr in zip(order, edge_attrs):
             conn._source._create_runtime(device)
             sources.append(conn._source._runtime)
             topologies.append(conn.fabric.simulation(
                 len(self.shape), self.group_size, device, resolution=self._resolution(conn),
-                attrs=[kernel.edge_attr] if kernel.edge_attr is not None else []))
+                attrs=[attr] if attr is not None else []))
         # the ring covers the longest incoming delay (its bucket mean) and one run's window ahead -- its own, or a
         # source's, the longer: one intake can take in a source's run whose spikes span its window, so arrivals
         # reach up to a source window + the longest delay past this run's start (_max_window)
         longest = max((float(t.bucket_mean.max()) for t in topologies), default=0.0)
         n_slots = math.ceil(longest / w) + math.ceil(self._ring_window() / w - 1e-9) + 3
-        min_delays = [self._min_delay(c) for c in self.incoming]
+        min_delays = [self._min_delay(c) for c in order]
         if self._queues():  # (a queue per connection: one cell each, no slots -- SPIKES.md)
             self._runtime.connect(sources, topologies, len(self.incoming), slot_width=w,
                                   arena=self._ring_arena(topologies, len(self.incoming)), min_delays=min_delays,
