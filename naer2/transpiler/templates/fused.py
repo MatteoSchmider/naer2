@@ -163,9 +163,9 @@ class FusedPlan:
         # per connection its minimum delay as the host schedules with it (a gated run's due time: _gate_skip)
         plan[20 * n:21 * n] = torch.tensor(min_delays if min_delays is not None else [0.0] * n,
                                            dtype=torch.float32).view(torch.int32)
-        # per connection its source history's programs (G: a run's spikes in G regions of R, history.py; 0: one
-        # flat list, a uniform producer's)
-        plan[_PLAN_G * n:(_PLAN_G + 1) * n] = torch.tensor([h.G if h.regions else 0 for h in histories],
+        # per connection its source history's programs (G: a run's spikes in G regions of R, history.py) -- its
+        # sign: a uniform producer's (-G: every spike at its window's start, its contract checked: _pull)
+        plan[_PLAN_G * n:(_PLAN_G + 1) * n] = torch.tensor([-h.G if h.uniform else h.G for h in histories],
                                                             dtype=torch.int32)
         self.plan = plan.to(device)
 
@@ -1253,7 +1253,7 @@ def _pull_headers(plan, n_conns, SK: gl.constexpr, KP: gl.constexpr, MAX_CONNS: 
     vj = (c_of < n_conns) & (j_of < SK)
     hbuf = gl.load(hist_addr + c_of, mask=vj, other=0)
     hcap = gl.load(hcap_p + c_of, mask=vj, other=0)  # (a source program's region: R spikes, history.py)
-    hG = gl.load(plan + PLAN_G * n_conns + c_of, mask=vj, other=0)  # (its programs: G; 0: one flat list)
+    hG = gl.load(plan + PLAN_G * n_conns + c_of, mask=vj, other=0)  # (its programs: G; -G a uniform source)
     lastj0 = gl.load(last_read + c_of, mask=vj, other=0)
     lastj1 = gl.load(last_read + n_conns + c_of, mask=vj, other=0)
     hdr = hbuf.to(gl.pointer_type(gl.int32)) + 8 * j_of
@@ -1261,11 +1261,12 @@ def _pull_headers(plan, n_conns, SK: gl.constexpr, KP: gl.constexpr, MAX_CONNS: 
     cnt = gl.load(hdr + 2, mask=vj, other=0)
     wend = gl.load((hdr + 3).to(gl.pointer_type(gl.float32)), mask=vj, other=0.0)
     early = gl.load((hdr + 4).to(gl.pointer_type(gl.float32)), mask=vj, other=float("inf"))
+    mcnt = gl.load(hdr + 6, mask=vj, other=0)  # (its merged list's spikes: with the header's words, not after them)
     topo = (gl.load(topo_addr + c_of, mask=vj, other=0), gl.load(t_src_p + c_of, mask=vj, other=0),
             gl.load(t_seg_p + c_of, mask=vj, other=0), gl.load(t_bkt_p + c_of, mask=vj, other=0),
             gl.load(dir_addr + c_of, mask=vj, other=0),
             gl.load(dpairs_p + c_of, mask=vj, other=0), gl.load(dwords_p + c_of, mask=vj, other=0))
-    return last0, last1, hbuf, hcap, hG, lastj0, lastj1, tag, cnt, wend, early, topo
+    return last0, last1, hbuf, hcap, hG, lastj0, lastj1, tag, cnt, wend, early, mcnt, topo
 
 
 @gluon.jit
@@ -1279,7 +1280,7 @@ def _fresh_runs(hdrs, last_read, oflags, n_conns, parity, round_id, SK: gl.const
     fresh; n_runs: how many are)."""
     LV: gl.constexpr = gl.BlockedLayout([1], [32], [NUM_WARPS], [0])
     MAX_CJ: gl.constexpr = MAX_CONNS * KP
-    last0, last1, _hbuf, _hcap, _hG, lastj0, lastj1, tag, cnt, _wend, _early, _topo = hdrs
+    last0, last1, _hbuf, _hcap, _hG, lastj0, lastj1, tag, cnt, _wend, _early, _mcnt, _topo = hdrs
     ci = gl.arange(0, MAX_CONNS, layout=LV)
     cv = ci < n_conns
     last_c = gl.where(parity == 0, last0, last1)
@@ -1340,20 +1341,16 @@ def _pull(pid, n_groups, plan, n_conns, ring, wmark_ptr, oflags, ctl, k_lo, slot
     #   every hook runs at delivery, in delivery order (strict per-link order)
     # per (connection, slot): its run's header -- one chain (plan -> history -> header) for everything below,
     # loaded first thing in the program (_pull_headers)
-    _l0, _l1, hbuf, hcap, hG, _lj0, _lj1, _tag, cnt, wend, early, topo = hdrs
+    _l0, _l1, hbuf, hcap, hG, _lj0, _lj1, _tag, cnt, wend, early, mcnt, topo = hdrs
     _ci, _cv, _c_of, j_of, _rid, fresh, n_runs = _fresh_runs(hdrs, last_read, oflags, n_conns, parity, round_id,
                                                               SK, KP, MAX_CONNS, NUM_WARPS)
-    # each pair's run, its spikes in order: a non-uniform source's merged list (history.py: its count the
-    # header's word 6), a uniform one's flat list (G = 1)
-    G1 = gl.maximum(hG, 1)
-    hp = hbuf.to(gl.pointer_type(gl.int32))
-    flat_node = hbuf + 4 * (8 * SK + SK * G1 + j_of * G1 * hcap).to(gl.int64)
+    # each pair's run, its spikes in order: its source's merged list (history.py: its count the header's word 6;
+    # a non-uniform source's merged by (e, node), a uniform one's regions concatenated: _merge_if_last)
+    G1 = gl.maximum(gl.where(hG < 0, -hG, hG), 1)
     m_base = 8 * SK + SK * G1 + 2 * SK * G1 * hcap + 1
-    node_addr = gl.where(hG > 0, hbuf + 4 * (m_base + j_of * G1 * hcap).to(gl.int64), flat_node)
-    time_addr = gl.where(hG > 0, hbuf + 4 * (m_base + SK * G1 * hcap + j_of * G1 * hcap).to(gl.int64),
-                         flat_node + 4 * (SK * G1 * hcap).to(gl.int64))
-    n_spk = gl.where(fresh, gl.where(hG > 0, gl.load(hp + 8 * j_of + 6, mask=fresh & (hG > 0), other=0),
-                                     gl.minimum(cnt, hcap)), 0)
+    node_addr = hbuf + 4 * (m_base + j_of * G1 * hcap).to(gl.int64)
+    time_addr = hbuf + 4 * (m_base + SK * G1 * hcap + j_of * G1 * hcap).to(gl.int64)
+    n_spk = gl.where(fresh, mcnt, 0)  # (loaded first thing: _pull_headers)
     # the stream: the fresh runs in (earliest e, pair) order -- (earliest e, connection, run id) order: one
     # connection's runs never share an earliest e (their windows apart) -- each run's place in it and its first
     # spike, the e-groups (the runs sharing an earliest e) one after another, each the least after the last: a
@@ -1700,14 +1697,12 @@ def _deliver(state, pid, n_groups, plan, n_conns, ring, k_lo, k_hi, offs, lane, 
 
 @gluon.jit
 def _emit_spikes(fires, e, offs, pid, n_groups, history, hist_cap, run_id, K: gl.constexpr, SPT: gl.constexpr,
-                 NUM_WARPS: gl.constexpr, REGIONS: gl.constexpr = False):
+                 NUM_WARPS: gl.constexpr):
     """One n2.spike() site's spikes into the history: fires (which lanes
     spiked) and e (their emission times), [GROUP_SIZE] in the program's
-    neuron layout -- REGIONS (a non-uniform producer): into program pid's
-    own region of the run (hist_cap spikes, history.py), after what its
-    earlier sites put there, in lane order: a fixed place, whatever the
-    other programs do; else into the run's one flat list (hist_cap: its
-    cap), where one count atomic places them. A run can call
+    neuron layout -- into program pid's own region of the run (hist_cap
+    spikes, history.py), after what its earlier sites put there, in lane
+    order: a fixed place, whatever the other programs do. A run can call
     this any number of times (D-3: several sites, a neuron spiking more than
     once, a site in a loop)."""
     LS: gl.constexpr = gl.BlockedLayout([SPT], [32], [NUM_WARPS], [0])
@@ -1716,17 +1711,11 @@ def _emit_spikes(fires, e, offs, pid, n_groups, history, hist_cap, run_id, K: gl
     n_emit = gl.sum(_n_fire, axis=0)
     # the region holds hist_cap (EmissionHistory: its run cap over the programs, default one spike per neuron);
     #   past it the overflow flag (the runtime raises: PopulationRuntime.check)
-    if REGIONS:
-        (h_tag, h_count, h_wend, h_min, h_counts, h_node, h_time, h_overflow) = history_ptrs(
-            history, run_id % K, K, n_groups, hist_cap)
-        base = gl.atomic_add(h_counts + pid, n_emit)  # (the program's own count: its sites one after another)
-        gl.atomic_add(h_count, n_emit)  # (the run's: a sum, in any order)
-        at = pid * hist_cap + base + _local_pos
-    else:
-        (h_tag, h_count, h_wend, h_min, h_counts, h_node, h_time, h_overflow) = history_ptrs(
-            history, run_id % K, K, 1, hist_cap)
-        base = gl.atomic_add(h_count, n_emit)  # this site's place in the run's flat list
-        at = base + _local_pos
+    (h_tag, h_count, h_wend, h_min, h_counts, h_node, h_time, h_overflow) = history_ptrs(
+        history, run_id % K, K, n_groups, hist_cap)
+    base = gl.atomic_add(h_counts + pid, n_emit)  # (the program's own count: its sites one after another)
+    gl.atomic_add(h_count, n_emit)  # (the run's: a sum, in any order)
+    at = pid * hist_cap + base + _local_pos
     put = fires & (base + _local_pos < hist_cap)
     if base + n_emit > hist_cap:
         gl.atomic_max(h_overflow, 1)
@@ -1779,7 +1768,7 @@ def _emit_delivered(fire, t, nodes, ectx):
 
 @gluon.jit
 def _region_reset(pid, n_groups, history, hist_cap, run_id, K: gl.constexpr):
-    """Program pid's count of the run's slot to 0, at its run's start, before it emits (REGIONS): the slot's old
+    """Program pid's count of the run's slot to 0, at its run's start, before it emits: the slot's old
     run stays whole until its producer's next run writes it -- a consumer still reading it (K - 1 runs behind)
     reads its region counts mid-pull, after its header (history.py). The program the count's only writer."""
     (_ht, _hc, _hw, _hm, h_counts, _hn, _hti, _ho) = history_ptrs(history, run_id % K, K, n_groups, hist_cap)
@@ -1797,16 +1786,50 @@ def _mbin(e, lo, inv):
 
 @gluon.jit
 def _merge_if_last(pid, n_groups, history, hist_cap, run_id, t_end, K: gl.constexpr, NUM_WARPS: gl.constexpr,
-                   GS: gl.constexpr):
-    """A non-uniform producer program's close of its run (SPIKES.md: a source run sorted once): its region
-    written and sorted, it counts itself done -- one atomic, acquire-release at GPU scope -- and the program that
-    completes the count (the run's last: in its launch or a rerun) merges the run (_merge_run)."""
+                   GS: gl.constexpr, UNIFORM: gl.constexpr = False):
+    """A producer program's close of its run (SPIKES.md: a source run sorted once): its region written, it counts
+    itself done -- one atomic, acquire-release at GPU scope -- and the program that completes the count (the run's
+    last: in its launch or a rerun) merges the run into its merged list: by (e, node) (_merge_run), or UNIFORM
+    (every spike at the window's start, each region in lane order: node order) its regions concatenated in
+    program order (_concat_run) -- the same list every time, whatever the programs' timing (2026-12-04: a
+    uniform producer's one flat list, placed by atomics, ordered its consumers' sums differently every run)."""
     (_ht, _hc, _hw, h_min, h_counts, h_node, h_time, _ho) = history_ptrs(history, run_id % K, K, n_groups, hist_cap)
     done_p, mcnt_p, mnode, mtime, snode, stime = history_merged(history, run_id % K, K, n_groups, hist_cap)
     gl.barrier()  # (every warp's region stores, the region's sort, before the count)
     if gl.atomic_add(done_p, 1, sem="acq_rel", scope="gpu") == n_groups - 1:
-        _merge_run(n_groups, h_counts, h_node, h_time, h_min, t_end, hist_cap, mcnt_p, mnode, mtime, snode, stime,
-                   NUM_WARPS, GS)
+        if UNIFORM:
+            _concat_run(n_groups, h_counts, h_node, h_time, hist_cap, mcnt_p, mnode, mtime, NUM_WARPS, GS)
+        else:
+            _merge_run(n_groups, h_counts, h_node, h_time, h_min, t_end, hist_cap, mcnt_p, mnode, mtime, snode,
+                       stime, NUM_WARPS, GS)
+
+
+@gluon.jit
+def _concat_run(n_groups, h_counts, h_node, h_time, R, mcnt_p, mnode, mtime, NUM_WARPS: gl.constexpr,
+                GS: gl.constexpr):
+    """A uniform run's G regions into its merged list in program order (each region in lane order: the run in
+    node order, every spike at one time), by one program: the regions' starts (a scan over their counts), every
+    spike copied to its region's start + its place. The regions are other programs' stores: read past L1 (.cg).
+    Its count last."""
+    LV: gl.constexpr = gl.BlockedLayout([1], [32], [NUM_WARPS], [0])
+    L: gl.constexpr = 32 * NUM_WARPS
+    SM: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [0])
+    gs = gl.arange(0, GS, layout=LV)
+    gv = gs < n_groups
+    cnt = gl.where(gv, gl.minimum(gl.load(h_counts + gs, mask=gv, other=0, cache_modifier=".cg"), R), 0)
+    n = gl.sum(cnt, axis=0)
+    s_st = gl.allocate_shared_memory(gl.int32, [GS], SM)
+    s_st.store(gl.cumsum(cnt, axis=0) - cnt)
+    gl.barrier()
+    lane = gl.arange(0, L, layout=LV)
+    for t0 in range(0, n, L):
+        t = t0 + lane
+        m = t < n
+        g = _search(s_st, t, 0, n_groups, GS)
+        at = g * R + t - s_st.gather(g, 0)
+        gl.store(mnode + t, gl.load(h_node + at, mask=m, other=0, cache_modifier=".cg"), mask=m)
+        gl.store(mtime + t, gl.load(h_time + at, mask=m, other=0.0, cache_modifier=".cg"), mask=m)
+    gl.store(mcnt_p, n)
 
 
 @gluon.jit
@@ -1886,7 +1909,7 @@ def _merge_run(n_groups, h_counts, h_node, h_time, h_min, t_end, R, mcnt_p, mnod
 
 @gluon.jit
 def _emit_close(pid, n_groups, history, hist_cap, run_id, round_id, t_end, trace, n_ev, K: gl.constexpr,
-                TRACE: gl.constexpr, TRACE_CAP: gl.constexpr, REGIONS: gl.constexpr = False):
+                TRACE: gl.constexpr, TRACE_CAP: gl.constexpr):
     """The run's end: program 0 writes its header (window end, then the tag
     -- one store, never a new run id with an old round) and clears the next
     run's slot's header (its regions' counts: each program at its own run's
@@ -1895,7 +1918,7 @@ def _emit_close(pid, n_groups, history, hist_cap, run_id, round_id, t_end, trace
         n_ev = mark(trace, n_ev, 8, 0, TRACE_CAP)
     # GAP (D-11): edge backward out of scope -- needs this run's spikes at every incoming link of each firing
     #   target (a reverse topology), D-11
-    G_h = n_groups if REGIONS else 1
+    G_h = n_groups
     (n_tag, n_count, _nw, n_min, _ncs, _nn, _nt, _no) = history_ptrs(history, (run_id + 1) % K, K, G_h, hist_cap)
     if pid == 0:
         (h_tag, _hc, h_wend, _hm, _hcs, _hn, _ht, _ho) = history_ptrs(history, run_id % K, K, G_h, hist_cap)
@@ -1904,10 +1927,10 @@ def _emit_close(pid, n_groups, history, hist_cap, run_id, round_id, t_end, trace
         gl.store(n_tag, history_tag(0, round_id))  # the next run's slot, cleared ahead (see history.py): a
         gl.store(n_count, 0)  # consumer that still needed it sees a gap in run ids and raises its overrun flag
         gl.store(n_min, float("inf"))
-        if REGIONS:  # (its programs-done count and merged count: _merge_if_last)
-            n_done, n_mcnt, _mn, _mt, _sn, _st = history_merged(history, (run_id + 1) % K, K, G_h, hist_cap)
-            gl.store(n_done, 0)
-            gl.store(n_mcnt, 0)
+        # (its programs-done count and merged count: _merge_if_last)
+        n_done, n_mcnt, _mn, _mt, _sn, _st = history_merged(history, (run_id + 1) % K, K, G_h, hist_cap)
+        gl.store(n_done, 0)
+        gl.store(n_mcnt, 0)
     if TRACE:
         n_ev = mark(trace, n_ev, 9, 0, TRACE_CAP)
         trace_end(trace, n_ev)

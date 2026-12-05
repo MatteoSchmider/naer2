@@ -14,17 +14,21 @@ from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
 from naer2.trace import mark, trace_begin
-from naer2.transpiler.templates.fused import (_deliver, _emit_close, _emit_spikes, _pin_first, _pull, _pull_headers,
-                                              _rand, _run_done, _run_entry, _status_slot, _run_gate, _run_status,
-                                              _gate_skip, _ev_close)
+from naer2.transpiler.templates.fused import (_deliver, _emit_close, _emit_spikes, _merge_if_last, _pin_first, _pull,
+                                              _pull_headers, _rand, _region_reset, _run_done, _run_entry,
+                                              _status_slot, _run_gate, _run_status, _gate_skip, _ev_close)
 from naer2.transpiler.templates.fused_template import DO_NOT_SPECIALIZE, FusedKernel
 
 
 @gluon.jit
 def _emit(fires, e, offs, pid, n_groups, history, hist_cap, run_id, round_id, t_end, trace, n_ev, K: gl.constexpr,
-          SPT: gl.constexpr, NUM_WARPS: gl.constexpr, TRACE: gl.constexpr, TRACE_CAP: gl.constexpr):
-    """A run with one n2.spike() site: _emit_spikes, then _emit_close."""
+          SPT: gl.constexpr, NUM_WARPS: gl.constexpr, TRACE: gl.constexpr, TRACE_CAP: gl.constexpr, GS: gl.constexpr):
+    """A run with one bare n2.spike() site (a uniform producer): its region's count reset (the program its only
+    writer: here, right before it emits), _emit_spikes, the run's regions concatenated by its last program
+    (_merge_if_last), then _emit_close."""
+    _region_reset(pid, n_groups, history, hist_cap, run_id, K)
     _emit_spikes(fires, e, offs, pid, n_groups, history, hist_cap, run_id, K, SPT, NUM_WARPS)
+    _merge_if_last(pid, n_groups, history, hist_cap, run_id, t_end, K, NUM_WARPS, GS, True)
     return _emit_close(pid, n_groups, history, hist_cap, run_id, round_id, t_end, trace, n_ev, K, TRACE, TRACE_CAP)
 
 
@@ -50,7 +54,7 @@ def pd14_neuron_kernel(
     N_SLOTS: gl.constexpr, LOG: gl.constexpr, STREAM: gl.constexpr,
     U: gl.constexpr, SPT: gl.constexpr, NUM_WARPS: gl.constexpr, MAX_CONNS: gl.constexpr,
     NSP: gl.constexpr,
-    TRACE: gl.constexpr, TRACE_CAP: gl.constexpr, BLOCK: gl.constexpr, OW: gl.constexpr,
+    TRACE: gl.constexpr, TRACE_CAP: gl.constexpr, BLOCK: gl.constexpr, OW: gl.constexpr, GS: gl.constexpr,
     T_MEM: gl.constexpr, T_SYN: gl.constexpr, R_MEM: gl.constexpr, T_REF: gl.constexpr, V_THRESH: gl.constexpr,
     V_RESET: gl.constexpr, V_REST: gl.constexpr,
 ):
@@ -116,7 +120,7 @@ def pd14_neuron_kernel(
             gl.store(last_time_ptr + offs, last_time, mask=mask)
             e = gl.zeros_like(lane).to(gl.float32) + t_start  # bare n2.spike(): the window's start (D-4)
             n_ev = _emit(fires, e, offs, pid, n_groups, history, hist_cap, run_id, round_id, t_end, trace, n_ev, K, SPT, NUM_WARPS,
-                         TRACE, TRACE_CAP)
+                         TRACE, TRACE_CAP, GS)
             _run_done(ring, pid, run_id)
             _ev_close(ev, ring, pid, run_id, k_lo, k_hi, n_groups, N_SLOTS, NSP, NUM_WARPS, BLOCK)
             fin = fin + 1
@@ -132,7 +136,7 @@ def pd14_poisson_kernel(
     N_SLOTS: gl.constexpr, LOG: gl.constexpr, STREAM: gl.constexpr,
     U: gl.constexpr, SPT: gl.constexpr, NUM_WARPS: gl.constexpr, MAX_CONNS: gl.constexpr,
     NSP: gl.constexpr,
-    TRACE: gl.constexpr, TRACE_CAP: gl.constexpr, BLOCK: gl.constexpr, OW: gl.constexpr,
+    TRACE: gl.constexpr, TRACE_CAP: gl.constexpr, BLOCK: gl.constexpr, OW: gl.constexpr, GS: gl.constexpr,
     P_RATE: gl.constexpr, P_START: gl.constexpr, P_STOP: gl.constexpr,
 ):
     LT: gl.constexpr = gl.BlockedLayout([SPT, U], [32, 1], [NUM_WARPS, 1], [1, 0])
@@ -183,7 +187,7 @@ def pd14_poisson_kernel(
             gl.store(next_spike_ptr + offs, next_spike, mask=mask)
             e = gl.zeros_like(lane).to(gl.float32) + t_start  # bare n2.spike(): the window's start (D-4)
             n_ev = _emit(fires, e, offs, pid, n_groups, history, hist_cap, run_id, round_id, t_end, trace, n_ev, K, SPT, NUM_WARPS,
-                         TRACE, TRACE_CAP)
+                         TRACE, TRACE_CAP, GS)
             _run_done(ring, pid, run_id)
             _ev_close(ev, ring, pid, run_id, k_lo, k_hi, n_groups, N_SLOTS, NSP, NUM_WARPS, BLOCK)
             fin = fin + 1

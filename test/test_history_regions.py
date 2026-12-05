@@ -64,7 +64,7 @@ def test_a_non_uniform_producer_s_run_comes_merged_in_order():
     start = 1.09 - torch.arange(n) * 1e-4  # (later neurons earlier)
     rt = _run(_late_first, n, left=left, next_spike=start.clone())
     h = rt.history
-    assert h.regions and h.G == 4 and h.R == 250  # (history_cap 1000 over 4 programs)
+    assert not h.uniform and h.G == 4 and h.R == 250  # (history_cap 1000 over 4 programs)
     spikes = rt.emitted()  # (the run's merged list)
     assert len(spikes) == int(left.sum())
     assert spikes == sorted(spikes)
@@ -96,10 +96,16 @@ def test_a_non_uniform_producer_s_history_is_the_same_every_time():
     assert runs[0] == runs[1] == runs[2]
 
 
-def test_a_uniform_producer_keeps_one_flat_list():
-    rt = _run(_bare, 300, fire=(torch.arange(300) % 2).float())
-    assert not rt.history.regions and rt.history.G == 1
-    assert sorted(j for _, j in rt.emitted()) == list(range(1, 300, 2))
+def test_a_uniform_producer_s_regions_concatenate_in_node_order():
+    """Its regions -- each in lane order -- concatenated in program order by the run's last program: the run in
+    node order, the same every time (until 2026-12-04 one flat list, placed by atomics in any order)."""
+    runs = []
+    for _ in range(3):
+        rt = _run(_bare, 300, fire=(torch.arange(300) % 2).float())
+        assert rt.history.uniform and rt.history.G == 3
+        runs.append(rt.emitted())
+    assert [j for _, j in runs[0]] == list(range(1, 300, 2))
+    assert runs[0] == runs[1] == runs[2]
 
 
 def test_a_slot_s_old_run_stays_whole_until_its_next_run():

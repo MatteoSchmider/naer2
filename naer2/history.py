@@ -19,15 +19,14 @@ in one region per producing program (G programs, R spikes each):
                   SPIKES.md, a source run sorted once; fused.py _merge_run)
   scratch [2 G R] the merge's (one run at a time)
 Every program writes only its own region and count (no program waiting on
-another), its spikes in the order it emitted them (an atomic a spike, within
-the program); the run's last program merges the regions into the merged list,
-(e, node) order -- the same whatever the programs' timing. A consumer reads
-the merged list (SPIKES.md: a source run sorted once).
-That's for producers whose spikes need ordering (non-uniform emission: in
-receive, at precise times); a uniform producer (every spike at its window's
-start, PD14) keeps one flat list -- one region, G = 1, its count the header's,
-the programs' pieces placed by an atomic in any order (regions=False: the
-consumer's batched pull at its old cost; SPIKES.md, TODO.md).
+another), its spikes in the order it emitted them; the run's last program
+merges the regions into the merged list, (e, node) order -- the same whatever
+the programs' timing. A consumer reads the merged list (SPIKES.md: a source
+run sorted once). A uniform producer (every spike at its window's start, PD14:
+each region in lane order, a site after another) has its regions concatenated
+in program order instead -- node order, no merge needed (2026-12-04: before,
+one flat list placed by atomics, its consumers' sums in a different order
+every run).
 
 Visibility: a run's spikes become visible from the next round on -- a
 consumer takes a slot only if it is tagged with an earlier round than its
@@ -92,28 +91,25 @@ def history_tag(run_id, round_id):
 
 class EmissionHistory:
     """See the module docstring. group_size: the producer's (G = its programs); cap: spikes per run (default:
-    one per neuron), spread over the programs -- R = ceil(cap / G) a region. regions False: one flat list (G =
-    1, R = cap: a uniform producer)."""
+    one per neuron), spread over the programs -- R = ceil(cap / G) a region. uniform: the producer's emission
+    (every spike at its window's start: its regions concatenated, not merged -- the plan tells its consumers)."""
 
     def __init__(self, n_neurons: int, depth: int = 3, device="cuda", cap: int | None = None,
-                 group_size: int = 256, regions: bool = True):
+                 group_size: int = 256, uniform: bool = False):
         if depth < 3:
             raise ValueError("an emission history needs at least 3 run slots (see naer2/history.py)")
-        self.K, self.regions = depth, regions
-        self.G = (-(-n_neurons // group_size) if n_neurons else 1) if regions else 1
-        if not regions:
-            self.R = cap or max(n_neurons, 1)
-        else:
-            # (any size: a region keeps its program's emission order -- the run's merge orders it, its last
-            # program's, fused.py _merge_run; until 2026-12-04 each region was sorted in shared memory first, at
-            # most 4 x the group size, a step left over from the consumers' merge)
-            self.R = -(-cap // self.G) if cap else min(group_size, max(n_neurons, 1))
+        self.K, self.uniform = depth, uniform
+        self.G = -(-n_neurons // group_size) if n_neurons else 1
+        # (any size: a region keeps its program's emission order -- the run's merge orders it, its last program's,
+        # fused.py _merge_if_last; until 2026-12-04 each region was sorted in shared memory first, at most 4 x the
+        # group size, a step left over from the consumers' merge)
+        self.R = -(-cap // self.G) if cap else min(group_size, max(n_neurons, 1))
         self.cap = self.G * self.R
         K, G, c = self.K, self.G, self.cap
         o_cnt, o_node = HDR_WORDS * K, HDR_WORDS * K + K * G
         o_time = o_node + K * c
         o_merged = o_time + K * c + 1
-        n_merged = 2 * K * c + 2 * c if regions else 0  # (merged lists, the merge's scratch)
+        n_merged = 2 * K * c + 2 * c  # (merged lists, the merge's scratch)
         self.buf = torch.zeros(o_merged + n_merged, device=device, dtype=torch.int32)
         self.header = self.buf[:o_cnt].view(K, HDR_WORDS)
         self.header[:, 4] = torch.tensor(math.inf, dtype=torch.float32).view(torch.int32)
@@ -122,9 +118,8 @@ class EmissionHistory:
         self.node = self.buf[o_node:o_time].view(K, c)
         self.time = self.buf[o_time:o_time + K * c].view(torch.float32).view(K, c)
         self.overflow = self.buf[o_time + K * c:o_time + K * c + 1]
-        if regions:  # (for inspection and tests)
-            self.merged_node = self.buf[o_merged:o_merged + K * c].view(K, c)
-            self.merged_time = self.buf[o_merged + K * c:o_merged + 2 * K * c].view(torch.float32).view(K, c)
+        self.merged_node = self.buf[o_merged:o_merged + K * c].view(K, c)  # (for inspection and tests)
+        self.merged_time = self.buf[o_merged + K * c:o_merged + 2 * K * c].view(torch.float32).view(K, c)
 
     def _slot(self, run_id: int) -> int:
         slot = run_id % self.K
@@ -139,12 +134,11 @@ class EmissionHistory:
         return n, earliest
 
     def spikes(self, run_id: int) -> list[tuple[float, int]]:
-        """Run `run_id`'s spikes, [(e, node)]: regions -- its merged list, in (e, node) order, once merged (its
-        count, header word 6, the regions' total), else the regions in program order, each as emitted; a flat
-        list in its order."""
+        """Run `run_id`'s spikes, [(e, node)]: its merged list, in (e, node) order, once merged (its count, header
+        word 6, the regions' total), else the regions in program order, each as emitted."""
         slot = self._slot(run_id)
-        n = self.counts[slot].clamp(max=self.R).tolist() if self.regions else [min(int(self.header[slot, 2]), self.R)]
-        if self.regions and int(self.header[slot, 6]) == sum(n) > 0:
+        n = self.counts[slot].clamp(max=self.R).tolist()
+        if int(self.header[slot, 6]) == sum(n) > 0:
             m = sum(n)
             return list(zip(self.merged_time[slot, :m].tolist(), self.merged_node[slot, :m].tolist()))
         times, nodes = self.time[slot].tolist(), self.node[slot].tolist()

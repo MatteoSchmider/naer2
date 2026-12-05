@@ -9,8 +9,8 @@ fused into one kernel by default (`naer2/fusion.py`), a clock-only network's win
 (`naer2/periodic.py`); each population's runtime holds its state, emission history (`naer2/history.py`), ring
 (`naer2/ring.py`: per group an arena of blocks) and plan of incoming `SimulationTopology`s, its ledger judges the
 runs' statuses, its sizer follows their need, the device's recovery reruns a stopped run. `Network` is the
-facade. PD14 (`test/networks/PD14/net.py`): rates within a few percent of the published model, 18.9 us GPU / 19.2
-wall per 0.1 ms round warm on the RTX 4090 -- a real-time factor of 0.19 (`tools/pd14_bench.py`, 2026-12-04);
+facade. PD14 (`test/networks/PD14/net.py`): rates within a few percent of the published model, 19.7 us GPU / 20.0
+wall per 0.1 ms round warm on the RTX 4090 -- a real-time factor of 0.20 (`tools/pd14_bench.py`, 2026-12-05);
 Brunel A (`test/networks/Brunel/`): GPU per 1.5 ms round 276 / 454 / 586 / 647 us at 10k / 50k / 100k / 120k,
 latency- and synchronization-bound (~20% of the 4090's DRAM bandwidth; BRUNEL.md, limitations.md: the chains).
 
@@ -39,10 +39,6 @@ easier on the new structure. Sizes: **S** hours, **M** a day or two, **L** a pro
   and launches round by round, unfused (a debugging and correctness path for now). To do it as a window:
   plan to its end, capture (or reuse a shape), replay. Note the ends: step(T) also runs the round starting at T
   (mini_ei: step(3.0) 7 rounds of 0.5 ms, run_graph(until=3.0) 6) -- to settle which is meant first.
-- **[M] Reproducible order, uniform producers**: PD14's producers keep one flat, atomically placed history list,
-  so a consumer's records -- its targets' summation order -- vary between runs (per-program regions cost 1.6 us
-  a round on the 4090: a cheaper way, separately; non-uniform producers are reproducible: regions, merged once).
-  fp32 time merges distinct events on long runs (~1 us at 10 s).
 
 ## 2. Before refactor B -- features whose implementation shapes it
 
@@ -120,6 +116,10 @@ easier on the new structure. Sizes: **S** hours, **M** a day or two, **L** a pro
 
 ## Known limitations (not open work)
 
+- Runs are reproducible -- every producer's run in one order, its regions merged (non-uniform) or concatenated
+  (uniform) by its last program, the consumers' records in the pull's stream order (2026-12-04; PD14 +1 us GPU a
+  round for its concatenation: 18.7 -> 19.7). fp32 time, though, merges distinct events on long runs (~1 us apart
+  at 10 s).
 - Host readbacks of device state go through `PopulationRuntime.settle()` (a stopped run rerun first) -- anything
   reading a history or ring directly on the host must call it; a rerun reads the state tensors its launch read
   (the journal keeps them): replacing a state tensor between runs is safe (Population attrs do), writing into one

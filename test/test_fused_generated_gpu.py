@@ -672,12 +672,12 @@ def test_several_homogeneous_delays_receive_at_the_arrival(uniform):
 def test_a_burst_at_one_time_arrives_in_order(uniform):
     """A source run whose 1500 spikes share one exact time -- all in one time bin of the run's merge (fused.py
     _merge_run: its last program ranks a bin's spikes by (e, node); a bin meant for a few, here 1500): every link
-    delivered once, at its arrival; timed (the source programs' sorted regions merged once): every target's inputs
-    in (arrival, source) order (an order hash, its weight the source's, against a host reference). Uniform: one
-    flat list, no merge, in its atomic appends' order: the sum checked, not the order (TODO.md: reproducible
-    order, uniform producers)."""
+    delivered once, at its arrival, every target's inputs in (arrival, source) order (an order hash, its weight
+    the source's, against a host reference) -- timed: the source programs' regions merged once by (e, node);
+    uniform: its regions concatenated in program order (node order: reproducible since 2026-12-04, its one flat
+    list placed by atomics before)."""
     n_src = 1500
-    src, dst = PD14_neuron(K_cortical=2000) * n_src, (_accumulator() if uniform else _order_hash()) * 300
+    src, dst = PD14_neuron(K_cortical=2000) * n_src, _order_hash() * 300
     conn = src >> PD14_connection(0.1) >> dst
     conn.delay = 0.2
     offs = conn.fabric.topology.source_offsets
@@ -693,10 +693,6 @@ def test_a_burst_at_one_time_arrives_in_order(uniform):
         command(srcs[0], t, t + 0.1, torch.full((n_src,), 1.0 if uniform else 1.05) if r == 0 else None, round_id=r)
     gen.check()
     tgt = conn.fabric.topology.target_indices.long()
-    if uniform:
-        want = _expected(conn, torch.ones(n_src, dtype=torch.bool), 300, w_src.repeat_interleave(offs.diff()))
-        assert torch.allclose(gen.state["acc"].cpu(), want, atol=1e-3)
-        return
     acc, cnt = torch.zeros(300, dtype=torch.float64), torch.zeros(300)
     for s in range(n_src):  # (one arrival for all: source order)
         for j in tgt[offs[s]:offs[s + 1]].tolist():

@@ -76,7 +76,7 @@ class _SpikeSites:
         if in_loop:  # (fires any number of times: into the history at once, D-3)
             self.loop_sites.append(bare)
             return _STMTS(f"_emit_spikes({mask}, ({time_expr}) + gl.zeros([GROUP_SIZE], gl.float32, layout=LN), "
-                          f"offs, pid, n_groups, history, hist_cap, run_id, K, SPT, NUM_WARPS, _REGIONS)")
+                          f"offs, pid, n_groups, history, hist_cap, run_id, K, SPT, NUM_WARPS)")
         k = len(self.sites)
         self.sites.append(bare)
         return _STMTS(f"_fire{k} = {mask}\n_e{k} = ({time_expr}) + gl.zeros([GROUP_SIZE], gl.float32, layout=LN)")
@@ -229,7 +229,7 @@ class FusedKernelTemplate:
         uniform = all(sites.sites) and all(sites.loop_sites) and not delivery_sites.sites
         source = self._module_source(u(attrs), u(state_attrs), u(later), recv_src, final, sites.sites,
                                      stage_w=edge_attr is not None, emit_delivered=bool(delivery_sites.sites),
-                                     regions=not uniform)
+                                     uniform=uniform)
         kernel = _load(source, f"naer2_fused_{type(pop.instance).__name__}_{id(pop)}")
         # receive's time (D-1): its map from a record's emission time and slot, by the incoming delays
         t_a, t_c, t_b = pop._delivery_time()
@@ -257,7 +257,7 @@ class FusedKernelTemplate:
 
     @staticmethod
     def _module_source(attrs, state_attrs, later, recv_src, final, sites, stage_w=True,
-                       emit_delivered=False, regions=False) -> str:
+                       emit_delivered=False, uniform=True) -> str:
         args = ",\n    ".join([f"{a}_ptr" for a in attrs] + list(FIXED_ARGS)
                               + [f"{c}: gl.constexpr" for c in CONSTEXPRS])
         names = ", ".join([f"{a}_ptr" for a in attrs] + list(FIXED_ARGS) + list(CONSTEXPRS))
@@ -270,7 +270,7 @@ class FusedKernelTemplate:
         final_src = "".join("    " + line + "\n" for stmt in final for line in ast.unparse(stmt).splitlines())
         stores = "".join(f"    gl.store({a}_ptr + offs, {a}, mask=mask)\n" for a in attrs)
         flush = "".join(f"    _emit_spikes(_fire{k}, _e{k}, offs, pid, n_groups, history, hist_cap, run_id, K, SPT, "
-                        f"NUM_WARPS, _REGIONS)\n"
+                        f"NUM_WARPS)\n"
                         for k in range(len(sites)))
         # spikes inside delivery (D-3): the run's history slot, for receive's _emit_delivered
         ectx = "_emit_ctx(pid, n_groups, history, hist_cap, run_id, K)" if emit_delivered else "()"
@@ -306,10 +306,9 @@ if ok:
 {textwrap.indent(inner, "        ")}
     # (the close's: the entry re-read, as after delivery)
     run_id, round_id, _k_lo, k_hi, _t_start, t_end, _gated = _run_entry(sched, sched_i)
-    if _REGIONS:  # (the run's last program merges it, sorted once for its consumers: SPIKES.md)
-        _merge_if_last(pid, n_groups, history, hist_cap, run_id, t_end, K, NUM_WARPS, GS)
-    n_ev = _emit_close(pid, n_groups, history, hist_cap, run_id, round_id, t_end, trace, n_ev, K, TRACE, TRACE_CAP,
-                _REGIONS)
+    # (the run's last program merges it -- or, uniform, concatenates its regions --, once for its consumers: SPIKES.md)
+    _merge_if_last(pid, n_groups, history, hist_cap, run_id, t_end, K, NUM_WARPS, GS, _UNIFORM)
+    n_ev = _emit_close(pid, n_groups, history, hist_cap, run_id, round_id, t_end, trace, n_ev, K, TRACE, TRACE_CAP)
     _run_done(ring, pid, run_id)
     # (a skipped run: nothing delivered -- the slots from k_lo still pending --, not counted as made)
     _ev_close(ev, ring, pid, run_id, k_lo, gl.where(skip, k_lo - 1, k_hi), n_groups, N_SLOTS, NSP, NUM_WARPS, BLOCK,
@@ -329,8 +328,8 @@ from naer2.transpiler.templates.fused import (_any_lane, _deliver, _emit_close, 
                                               _run_status, _gate_skip, _ev_close, _run_from, RUN_WORDS)
 
 
-# the history's layout (naer2/history.py): a region per program -- this population's spikes need ordering
-_REGIONS = gl.constexpr({regions})
+# its emission uniform (every spike site bare: all at the window's start) -- its regions concatenated, not merged
+_UNIFORM = gl.constexpr({uniform})
 
 {recv_src}
 
@@ -363,8 +362,7 @@ def fused_run(
         k_lo = _run_from(ev, parity, pid, n_groups, gl.load(ev + parity * (2 + n_groups)), k_hi, t_start, slot_width)
     fin = gl.to_tensor(0)
     if _run_gate(ring, ctl, pid, run_id):
-        if _REGIONS:  # (its region's count, before it emits: history.py)
-            _region_reset(pid, n_groups, history, hist_cap, run_id, K)
+        _region_reset(pid, n_groups, history, hist_cap, run_id, K)  # (its region's count, before it emits: history.py)
 {textwrap.indent(body, "        ")}
     # this run's status slot -- its entry re-read here, at the end (not held through the run)
     run_id = gl.load(sched + RUN_WORDS * sched_i)

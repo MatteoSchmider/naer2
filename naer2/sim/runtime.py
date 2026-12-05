@@ -100,10 +100,10 @@ class PopulationRuntime:
                 self.state[a] = torch.full((n,), float(v), device=self.device)
         # depth from the scheduler (naer2/history.py); history_cap: the spikes a run can emit (default: one per
         # neuron -- D-3: more where neurons fire inside delivery)
-        # (a region per program where its spikes need ordering -- non-uniform emission; a uniform one's: one flat
-        # list, history.py)
+        # (a region per program, merged once by the run's last program -- a uniform producer's concatenated:
+        # history.py)
         self.history = EmissionHistory(n, depth, self.device, cap=history_cap, group_size=group_size,
-                                       regions=not kernel.uniform_emission)
+                                       uniform=kernel.uniform_emission)
         self.run_id = 0
         self.stream_block, self.unroll = WALK["stream"], WALK["unroll"]
         # delivery's owner lists (fused.py _walk_batch, SPIKES.md: one delivery): the neurons sharing one list, a
