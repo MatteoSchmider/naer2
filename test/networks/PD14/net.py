@@ -4,6 +4,7 @@ from .connection import PD14_connection
 from .counted import PD14_counted
 from .neuron import PD14_neuron
 from .poisson import PD14_poisson
+from .split import PD14_split, PD14_split3, PD14_split4, PD14_split5, PD14_split6, PD14_split8, PD14_split10
 
 """
 Implementation notes (Potjans & Diesmann 2014):
@@ -63,10 +64,16 @@ description = {
 }
 
 
-def build(desc: dict = description, counted: bool = False):
-    """PD14 (counted: its neurons PD14_counted -- PD14_neuron counting the links it receives, n_received)."""
+def build(desc: dict = description, counted: bool = False, split: int = 1):
+    """PD14 (counted: its neurons PD14_counted -- PD14_neuron counting the links it receives, n_received; split 2:
+    PD14_split, every link's weight in two halves, weight_a and weight_b; split n of 3, 4, 5, 6, 8, 10:
+    PD14_split<n>, in n exact parts, w0 .. w<n-1> -- the same draws either way, the same input bit for bit)."""
+    neurons = {1: PD14_neuron, 2: PD14_split, 3: PD14_split3, 4: PD14_split4, 5: PD14_split5, 6: PD14_split6,
+               8: PD14_split8, 10: PD14_split10}
+    if split not in neurons:
+        raise ValueError(f"PD14's weights split in {sorted(neurons)} per-link attrs, not {split}")
     populations = {}
-    neuron = PD14_counted if counted else PD14_neuron
+    neuron = PD14_counted if counted else neurons[split]
 
     for name, K_cortical, size, V_mean, V_std in zip(*desc["populations"].values()):
         populations[name] = neuron(K_cortical=K_cortical) * size
@@ -104,7 +111,14 @@ def build(desc: dict = description, counted: bool = False):
             conn = populations[source] >> PD14_connection(prob) >> populations[target]
             conn.delay = torch.normal(delay_mean, delay_std, conn.shape).clamp(min=0.1)
             weights = torch.normal(w_mean, w_std, conn.shape)
-            conn.weight = weights.clamp(min=0) if w_mean >= 0 else weights.clamp(max=0)
+            weights = weights.clamp(min=0) if w_mean >= 0 else weights.clamp(max=0)
+            if split == 2:  # (each half exactly: the sum the weight again)
+                conn.weight_a, conn.weight_b = weights * 0.5, weights * 0.5
+            elif split > 2:  # (w / 2, ..., w / 2**(n-1), w / 2**(n-1): powers of two, their sum smallest first exact)
+                for k in range(split):
+                    setattr(conn, f"w{k}", weights * 2.0 ** -min(k + 1, split - 1))
+            else:
+                conn.weight = weights
 
     network = populations["T"].network
     tune(populations, network)

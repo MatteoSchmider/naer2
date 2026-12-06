@@ -30,10 +30,6 @@ Nothing open.
 
 ## 2. Before refactor B -- features whose implementation shapes it
 
-- **[M] D-7** (a failing test until closed, checking the behaviour end to end): `test_gap_several_per_link_attrs`
-  -- several per-link attrs (one block per link; the walk's owner lists stage one weight a link today -- each
-  further attr an owner-list buffer, shared memory at the 4-programs-an-SM edge on the 4090). It decides how
-  per-link attributes are laid out (the fabric's attr blocks): the refactor should know that shape.
 - **[M] Scalar weights** (a connection's weight one value): today every weight is a per-link tensor -- Brunel's
   too (J, -g J: `torch.full`), ~4 B a link on the device, and the walk's place pass loads it per link (the largest
   share of a link's bytes, its only DRAM leg besides the target: limitations.md, the chains). A constant edge attr
@@ -156,10 +152,21 @@ Nothing open.
   A per-delivery send runs after the variants whose receive writes what
   it reads. Forward hooks (still a gap) will run on link lanes while
   staging, each variant present masked to its lanes likewise.
-- **D-7 per-link attrs as one block per link** (a gap): link l's attrs
-  contiguous ([n_links, n_attrs]), the plan's per-connection pointer at
-  the block; the stage loads a link's variant's attrs into attr slots,
-  the walk selects them per link.
+- **D-7 per-link attrs as one block per link** (2026-12-06; test_per_link_attrs.py, test_pd14_split.py: PD14 with
+  its weights split in 2 to 10 exact parts, bit for bit PD14's run): a kernel reads NA attrs a link -- the most
+  any variant's receive reads --, slot a its connection's a-th (in name order; receive gets w, or w[a]). A link's
+  attrs contiguous ([n_links, stride]: NA, padded to a multiple of 4 past two, 16-byte aligned), read in vector
+  loads (fused.py _slots_at). Staged in the inbox by default (every slot, in the place pass: the reads coalesced,
+  many links at once); only where that program would need more shared memory than the device gives one, each
+  entry's reference instead (its link and source word; the slots loaded at receive) -- PopulationRuntime.
+  _direct_slots, Population.attr_direct to choose. Measured (4090, PD14 split in n, median GPU a round, PD14
+  itself 19.7 us), staged (its shared memory) / referenced: 2: 20.3 (20.5 KiB) / 35.7; 3: 22.6 (22.3) / 41.2;
+  4: 22.4 (26.3) / 41.5; 5: 25.8 (30.3) / 51.9; 6: 34.0 (34.3) / 52.0; 8: 35.1 (42.3) / 53.0; 10: 49.0 (50.3) /
+  55.4. Staged steps with the programs a multiprocessor fits; referenced, each walk step waits out its entry's
+  loads (in-kernel trace: 232 cycles an entry against 24; with the loads zeroed ~10) -- one entry's in flight a
+  warp, the next one's issued after this one's receive (the SASS: a prefetch a step ahead, tried and removed,
+  undone by the compiler at 128 registers), so neither prefetch nor vector loads change it. Per-attr rows (an address
+  each, the first design) 21.5 at 2.
 - **D-8 limitation, documented in the code:** one link twice in one
   stream block (its source spiking in two runs taken in together) is read
   by both lanes before either stores -- the later works on a stale value,

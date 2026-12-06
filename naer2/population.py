@@ -92,6 +92,10 @@ class Population:
         # the spikes one run can emit (its history's cap); None: one per neuron -- more where neurons fire inside
         # delivery, any number of times a run (D-3); past it the run's spikes are lost and check() raises
         self.history_cap: int | None = None
+        # per-link attr slots staged in the inbox (D-7): all of them, or 0 -- each entry's reference, the slots
+        # loaded through it at receive; None: all, unless the kernel then needs
+        # more shared memory than the device gives a program -- references (PopulationRuntime._direct_slots)
+        self.attr_direct: int | None = None
         # receive's time where the incoming delays vary per link (D-1, BRUNEL.md): every link of a ring slot at
         # one time, its "center" (statistically unbiased) or its "end" (causal: never before an actual arrival)
         self.slot_time: str = "center"
@@ -159,7 +163,7 @@ class Population:
             return None
         d = min((pop._min_delay(c) for pop in self.network.populations for c in pop.incoming if c._source is self),
                 default=0.0)
-        return d if d > 0 else None
+        return d if 0 < d < math.inf else None  # (inf: only connections without links)
 
     def _max_window(self) -> float:
         """The longest window a run of this population can have: its clock (_own_timestep); else at most, over
@@ -206,10 +210,10 @@ class Population:
         return self.network.scheduler.state(self).last_update
 
     def _max_delay(self, conn) -> float:
-        """Largest delay on `conn` (0.0 if it has none), cached (as _min_delay)."""
+        """Largest delay on `conn` (0.0 if it has none, or no links), cached (as _min_delay)."""
         if conn not in self._max_delays:
             d = getattr(conn.fabric, "delay", None)
-            if d is None:
+            if d is None or isinstance(d, torch.Tensor) and d.numel() == 0:
                 self._max_delays[conn] = 0.0
             elif isinstance(d, torch.Tensor):
                 m = float(d.max())
@@ -220,7 +224,8 @@ class Population:
         return self._max_delays[conn]
 
     def _min_delay(self, conn) -> float:
-        """Smallest delay on `conn` (0.0 if it has none), cached: delays
+        """Smallest delay on `conn` (0.0 if it has none; inf for a connection without links -- it never
+        delivers: no input bound, no arrival), cached: delays
         are static and a per-link tensor can be very large. A float32 tensor
         holds ~7 significant digits: its minimum is read back to those (0.1
         stays 0.1, not 0.10000000149 -- which would put this population's
@@ -229,6 +234,8 @@ class Population:
             d = getattr(conn.fabric, "delay", None)
             if d is None:
                 self._min_delays[conn] = 0.0
+            elif isinstance(d, torch.Tensor) and d.numel() == 0:
+                self._min_delays[conn] = math.inf
             elif isinstance(d, torch.Tensor):
                 m = float(d.min())
                 self._min_delays[conn] = float(f"{m:.7g}") if d.dtype in (torch.float32, torch.float16,
@@ -400,22 +407,23 @@ class Population:
             longest = max((self._max_delay(c) for c in self.incoming), default=0.0)
             self._check_resolution(math.ceil(longest / w) + math.ceil(self._ring_window() / w - 1e-9) + 3)
         # the plan's connections in the kernel's order (grouped by receive variant: D-6, FusedKernel.conn_order),
-        # each its own per-link attr staged (None: its receive reads none)
+        # each its own per-link attrs staged, in its slots' order (D-7; none: its receive reads none)
         order = [self.incoming[i] for i in kernel.conn_order] if kernel.conn_order else list(self.incoming)
-        edge_attrs = kernel.edge_attrs or [kernel.edge_attr] * len(order)
+        edge_attrs = kernel.edge_attrs or [(kernel.edge_attr,) if kernel.edge_attr else ()] * len(order)
         sources, topologies = [], []
-        for conn, attr in zip(order, edge_attrs):
+        for conn, attrs in zip(order, edge_attrs):
             conn._source._create_runtime(device)
             sources.append(conn._source._runtime)
             topologies.append(conn.fabric.simulation(
-                len(self.shape), self.group_size, device, resolution=self._resolution(conn),
-                attrs=[attr] if attr is not None else []))
+                len(self.shape), self.group_size, device, resolution=self._resolution(conn), attrs=list(attrs),
+                stride=kernel.attr_stride))  # (every link's block the kernel's slots, padded: D-7)
         # the ring covers the longest incoming delay (its bucket mean) and one run's window ahead -- its own, or a
         # source's, the longer: one intake can take in a source's run whose spikes span its window, so arrivals
         # reach up to a source window + the longest delay past this run's start (_max_window)
-        longest = max((float(t.bucket_mean.max()) for t in topologies), default=0.0)
+        longest = max((float(t.bucket_mean.max()) for t in topologies if t.bucket_mean.numel()), default=0.0)
         n_slots = math.ceil(longest / w) + math.ceil(self._ring_window() / w - 1e-9) + 3
         min_delays = [self._min_delay(c) for c in order]
+        self._runtime.direct_slots = self.attr_direct
         if self._queues():  # (a queue per connection: one cell each, no slots -- SPIKES.md)
             self._runtime.connect(sources, topologies, len(self.incoming), slot_width=w,
                                   arena=self._ring_arena(topologies, len(self.incoming)), min_delays=min_delays,

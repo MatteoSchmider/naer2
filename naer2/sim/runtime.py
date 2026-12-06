@@ -46,7 +46,7 @@ from triton import knobs
 
 from ..history import EmissionHistory
 from ..ring import Ring
-from ..schedule import write_entry
+from ..schedule import RUN_WORDS, write_entry
 from ..trace import Trace
 from ..transpiler.templates.fused import FUSED_TRACE_TAGS, WALK, FusedPlan
 from .ledger import Ledger, RunParams
@@ -114,6 +114,11 @@ class PopulationRuntime:
         self.owner_width: int | None = None
         self.waves_per_eu = 0
         self.max_warps: int | None = None  # a program's warps at most (None: the device's cap, _warp_cap)
+        # per-link attr slots staged in the inbox (D-7) -- every one, or none: only each entry's reference, the
+        # slots loaded through it at receive; None: every one where the program fits the device's shared memory,
+        # else references (connect: _direct_slots)
+        self.direct_slots: int | None = None
+        self._nd = 1
         self.maxnreg: int | None = None  # NVIDIA: registers per thread at most (None: the compiler's choice)
         self.seed = 0  # random.*'s stream (the population's own seed: Population.seed)
         self.trace = None
@@ -154,6 +159,34 @@ class PopulationRuntime:
         self.log = torch.zeros(1 + 5 * max(log_cap, 1), device=self.device, dtype=torch.int32)
         self._launchers = {}  # new buffers (their sizes are part of the AMD backend's specialization)
         self.sizer.reset()
+        self._nd = self._direct_slots()
+
+    def _direct_slots(self) -> int:
+        """ND, the per-link attr slots the kernel stages in the inbox (D-7): direct_slots where set (0 .. NA; between,
+        the first staged, the rest through each entry's reference); else NA -- every one staged, the faster (PD14
+        split in 2 to 10 attrs: staged 20.3 to 49.0 us a round, referenced 35.7 to 55.4 -- each walk step waits out
+        its references' loads) -- unless that program needs more shared memory than the device gives one: then 0,
+        only each entry's reference (its link and source word), the slots loaded through it at receive. One attr:
+        always staged."""
+        na = getattr(self.kernel, "n_attr_slots", 1)
+        if na <= 1 or self.device.type != "cuda":
+            return 1
+        if self.direct_slots is not None:
+            return max(0, min(int(self.direct_slots), na))
+        props = torch.cuda.get_device_properties(self.device)
+        most = (getattr(props, "shared_memory_per_block_optin", 0) or getattr(props, "shared_memory_per_block", 0)
+                or 65536)
+        return na if self._compiled(na, self._warps(None)).metadata.shared <= most else 0
+
+    def _compiled(self, nd: int, num_warps: int):
+        """The kernel compiled with nd attr slots staged directly (Triton's warmup -- cached, the chosen one reused
+        at the first launch), nothing launched."""
+        sched = torch.zeros(1, RUN_WORDS, dtype=torch.int32, device=self.device)
+        args, _ = self.launch_args(self.entry_params(sched, 0, 0, num_warps))
+        consts = dict(self.constexprs(num_warps), ND=nd)
+        opts = {"waves_per_eu": self.waves_per_eu} if torch.version.hip else (
+            {"maxnreg": self.maxnreg} if self.maxnreg else {})
+        return self.kernel.kernel.warmup(*args, **consts, num_warps=num_warps, grid=(self.n_groups,), **opts)
 
     # ---- running
 
@@ -267,6 +300,7 @@ class PopulationRuntime:
             QUEUES=self.queues,
             OW=self._owner_width(num_warps),
             GS=p2(self.n_groups),  # (its own programs: a run's merge, fused.py _merge_run)
+            ND=self._nd,  # (attr slots staged in the inbox: _direct_slots)
             **self.kernel.consts)
         return {c: consts[c] for c in self._constexpr_names if c in consts}
 

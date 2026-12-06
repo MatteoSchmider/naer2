@@ -11,8 +11,9 @@ fused_reference.py) -- see TODO.md for the decisions (D-n) it follows.
            t = t_end); every dynamic attr stored; each n2.spike() site
            flushed with _emit_spikes, then _emit_close
   receive  _receive(state, hit, time, w, srcword) -> state: the transpiled
-           receive rooted at hit, edge.<attr> = w (the connection's one
-           per-link attr), plus send where a delivery can change its outcome
+           receive rooted at hit, edge.<attr> = w (the connection's per-link
+           attrs, a slot each: w, or w[a] -- NA slots, the most any variant
+           reads, D-7), plus send where a delivery can change its outcome
            (D-2). Connections with different receive code (D-6: ports, per-link
            or constant edge attrs) are variants: the plan numbers them grouped
            by variant (FusedKernel.conn_order), and each variant's code runs
@@ -26,8 +27,7 @@ inside delivery (receive, a send after every delivery: D-3) straight into
 the run's history (fused.py _emit_delivered; bare: the delivery time).
 UNIFORM_EMISSION holds when every site is bare and none is inside
 delivery. Not supported yet (NotImplementedError, each with its decision):
-more than one per-link attr (D-7), edge forward hooks (HOOK(forward)),
-source.x (D-10), edge backward (D-11). Receive's time follows the incoming delays (D-1, BRUNEL.md): the
+edge forward hooks (HOOK(forward)), source.x (D-10), edge backward (D-11). Receive's time follows the incoming delays (D-1, BRUNEL.md): the
 constexprs T_A, T_C, T_B (Population._delivery_time).
 """
 
@@ -58,7 +58,7 @@ FIXED_ARGS = ("n_neurons", "plan", "n_conns", "ring", "wmark_ptr", "oflags", "ct
               "trace_ptr", "seed")
 CONSTEXPRS = ("GROUP_SIZE", "K", "SK", "KP", "N_SLOTS", "LOG", "STREAM",
               "U", "SPT", "NUM_WARPS", "MAX_CONNS", "NSP", "TRACE",
-              "TRACE_CAP", "BLOCK", "T_A", "T_C", "T_B", "QUEUES", "OW", "GS")
+              "TRACE_CAP", "BLOCK", "T_A", "T_C", "T_B", "QUEUES", "OW", "GS", "ND")
 DO_NOT_SPECIALIZE = ("n_neurons", "n_conns", "n_status", "sched_i", "log_cap", "hist_cap", "seed")
 
 
@@ -86,6 +86,12 @@ class _SpikeSites:
         return _STMTS(f"_fire{k} = {mask}\n_e{k} = ({time_expr}) + gl.zeros([GROUP_SIZE], gl.float32, layout=LN)")
 
 
+def attr_stride(n_slots: int) -> int:
+    """A link's attr block's stride for n_slots attr slots (D-7): the slots, rounded up to a multiple of 4 past two
+    -- every block's start aligned to the kernel's vector loads (fused.py _slots_at: the same rule)."""
+    return n_slots if n_slots <= 2 else -(-n_slots // 4) * 4
+
+
 class FusedKernel:
     """A generated fused kernel: its source, the loaded entry, and what the
     runtime needs to call it -- the dynamic attrs in argument order, which
@@ -94,16 +100,19 @@ class FusedKernel:
 
     def __init__(self, source: str | None, kernel, attrs: list[str], state_attrs: list[str], edge_attr: str | None,
                  uniform_emission: bool, consts: dict | None = None, conn_order: list[int] | None = None,
-                 edge_attrs: list | None = None, n_variants: int = 1):
+                 edge_attrs: list | None = None, n_variants: int = 1, n_attr_slots: int = 1):
         self.source, self.kernel = source, kernel
         self.attrs, self.state_attrs, self.edge_attr = attrs, state_attrs, edge_attr
         self.uniform_emission = uniform_emission
         self.consts = dict(consts or {})  # constexprs of the kernel's own, beyond the template's
         # the plan's connections: the population's incoming ones in this order (grouped by receive variant), each
-        # its per-link attr staged (None: its receive reads none) -- Population._connect
+        # its per-link attrs staged, slot by slot (a tuple; () its receive reads none) -- Population._connect;
+        # n_attr_slots the most of them (NA, D-7)
         self.conn_order = conn_order
         self.edge_attrs = edge_attrs
         self.n_variants = n_variants
+        self.n_attr_slots = n_attr_slots
+        self.attr_stride = attr_stride(n_attr_slots)  # (each link's block: its slots, padded -- topology stride)
 
 
 class FusedKernelTemplate:
@@ -123,21 +132,18 @@ class FusedKernelTemplate:
 
     def _variants(self) -> list:
         """The receive variants of the incoming connections, in order of first appearance: [(hook, a connection
-        of it, its per-link attr or None, [its connections' indices in incoming])] -- connections share one where
+        of it, its per-link attrs (a tuple, its slots' order), [its connections' indices in incoming])] --
+        connections share one where
         their receive hook, per-link attr, edge constants (baked into the code) and fabric map agree (D-6)."""
         if not self.pop.incoming:
             # no connections in the DSL (a runtime wired up with topologies directly): the node's default
             # receive, every edge.<x> it reads a per-link attr
             hook = self.pop.node.receive.get("receive")
             if hook is None:
-                return [(None, None, None, [])]
+                return [(None, None, (), [])]
             if UsedMemberFinder(hook.ast, "source").run():
                 raise NotImplementedError("source.<attr> in receive is unsupported for now (TODO.md, D-10)")
-            used = sorted(UsedMemberFinder(hook.ast, "edge").run())
-            if len(used) > 1:
-                raise NotImplementedError(f"receive reads {len(used)} per-link attrs {used}: one per connection "
-                                          f"for now (TODO.md, D-7)")
-            return [(hook, None, (used[0] if used else None), [])]
+            return [(hook, None, tuple(sorted(UsedMemberFinder(hook.ast, "edge").run())), [])]
         groups: dict = {}
         for i, conn in enumerate(self.pop.incoming):
             forward, backward = conn.fabric.edge.get("forward"), conn.fabric.edge.get("backward")
@@ -148,7 +154,7 @@ class FusedKernelTemplate:
                 raise NotImplementedError("edge backward hooks are out of scope for now (TODO.md, D-11)")
             hook = self.pop.node.receive.get(conn._target_port or "receive")
             if hook is None:
-                groups.setdefault((None,), [None, conn, None, []])[3].append(i)
+                groups.setdefault((None,), [None, conn, (), []])[3].append(i)
                 continue
             if UsedMemberFinder(hook.ast, "source").run():
                 raise NotImplementedError("source.<attr> in receive is unsupported for now (TODO.md, D-10)")
@@ -157,11 +163,8 @@ class FusedKernelTemplate:
             tensor = tuple(sorted(a for a in used if a in conn.fabric.tensor_attrs))
             constants = tuple(sorted((a, conn.fabric.constant_attrs[a]) for a in used
                                      if a not in conn.fabric.tensor_attrs))
-            if len(tensor) > 1:
-                raise NotImplementedError(f"receive reads {len(tensor)} per-link attrs {list(tensor)}: one per "
-                                          f"connection for now (TODO.md, D-7)")
             key = (id(hook), tensor, constants, tuple(sorted((conn._fabric_map or {}).items())))
-            groups.setdefault(key, [hook, conn, tensor[0] if tensor else None, []])[3].append(i)
+            groups.setdefault(key, [hook, conn, tensor, []])[3].append(i)
         return [tuple(g) for g in groups.values()]
 
     # ------------------------------------------------------------------ build
@@ -175,10 +178,11 @@ class FusedKernelTemplate:
         conn_order = [i for v in variants for i in v[3]]
         bounds = list(itertools.accumulate([len(v[3]) for v in variants], initial=0))
         many = len(variants) > 1
-        edge_attrs = [None] * len(conn_order)
-        for v, (_, _, attr, _) in enumerate(variants):
-            edge_attrs[bounds[v]:bounds[v + 1]] = [attr] * (bounds[v + 1] - bounds[v])
-        edge_attr = next((v[2] for v in variants if v[2] is not None), None)  # (the one staged, one variant)
+        edge_attrs = [()] * len(conn_order)
+        for v, (_, _, attrs_v, _) in enumerate(variants):
+            edge_attrs[bounds[v]:bounds[v + 1]] = [attrs_v] * (bounds[v + 1] - bounds[v])
+        n_slots = max([len(v[2]) for v in variants] + [1])  # (NA: the most per-link attrs a variant reads)
+        edge_attr = next((v[2][0] for v in variants if v[2]), None)  # (one is staged at all: STAGE_W)
 
         # which attrs the receive state holds: those receive (and a per-delivery send) touch -- a send after a
         # delivery where the variant's receive writes what send reads
@@ -204,7 +208,7 @@ class FusedKernelTemplate:
         parts = []  # per variant: (hook, its receive body, its staged attr, its time names, its connections)
         send_body: list[ast.stmt] = []
         delivery_sites = _SpikeSites("delivery")
-        for v, (hook, conn, attr, _) in enumerate(variants):
+        for v, (hook, conn, attrs_v, _) in enumerate(variants):
             if hook is None:
                 continue
             body = HookTranspiler(hook, ctx, spike_lowering=delivery_sites, default_spike_time="time",
@@ -213,7 +217,7 @@ class FusedKernelTemplate:
                 source_map=conn._source_map if conn else None,
                 edge_static_attrs=conn.fabric.constant_attrs if conn else {}, source_static_attrs={})
             time_name = hook.parameter_type_to_name.get(_time_type())
-            parts.append((hook, GluonTransformer().transform(body), attr, [time_name] if time_name else [],
+            parts.append((hook, GluonTransformer().transform(body), attrs_v, [time_name] if time_name else [],
                           (bounds[v], bounds[v + 1]) if many else None))
         if send_after_delivery:
             send_d = HookTranspiler(send, ctx, spike_lowering=delivery_sites, default_spike_time="time",
@@ -241,27 +245,28 @@ class FusedKernelTemplate:
         if send_body:
             ranges = None if all(sends) else [(bounds[v], bounds[v + 1]) for v, s_ in enumerate(sends) if s_]
             send_part = (send, send_body, [send_time] if send_time else [], ranges)
-        recv_src = (self._receive_source("_receive", u(state_attrs), parts, send_part)
-                    + "\n\n" + self._receive_source("_receive1", u(state_attrs), parts, None)
+        recv_src = (self._receive_source("_receive", u(state_attrs), parts, send_part, n_slots)
+                    + "\n\n" + self._receive_source("_receive1", u(state_attrs), parts, None, n_slots)
                     + "\n\n" + self._receive_source("_send1", u(state_attrs), [],
-                                                     send_part[:3] + (None,) if send_part else None))
+                                                     send_part[:3] + (None,) if send_part else None, n_slots))
         # the history: a region per program where the spikes need ordering (any non-bare site: history.py)
         uniform = all(sites.sites) and all(sites.loop_sites) and not delivery_sites.sites
         source = self._module_source(u(attrs), u(state_attrs), u(later), recv_src, final, sites.sites,
                                      stage_w=edge_attr is not None, emit_delivered=bool(delivery_sites.sites),
-                                     uniform=uniform, src=many)
+                                     uniform=uniform, src=many, n_slots=n_slots)
         kernel = _load(source, f"naer2_fused_{type(pop.instance).__name__}_{id(pop)}")
         # receive's time (D-1): its map from a record's emission time and slot, by the incoming delays
         t_a, t_c, t_b = pop._delivery_time()
         return FusedKernel(source, kernel, attrs, state_attrs, edge_attr,
                            uniform_emission=uniform,
                            consts=dict(T_A=float(t_a), T_C=float(t_c), T_B=float(t_b)),
-                           conn_order=conn_order, edge_attrs=edge_attrs, n_variants=len(variants))
+                           conn_order=conn_order, edge_attrs=edge_attrs, n_variants=len(variants),
+                           n_attr_slots=n_slots)
 
     @staticmethod
-    def _receive_source(name, state_attrs, parts, send=None) -> str:
-        """The receive function `name`: each part (hook, body, staged attr, time names, connections [lo, hi) or
-        None: every link) rooted at hit -- with connections, at the lanes whose link's connection id (srcword's
+    def _receive_source(name, state_attrs, parts, send=None, n_slots=1) -> str:
+        """The receive function `name`: each part (hook, body, staged attrs -- slot a its a-th: w[a], or w with one
+        slot --, time names, connections [lo, hi) or None: every link) rooted at hit -- with connections, at the lanes whose link's connection id (srcword's
         top byte) is in them -- then send (hook, body, time names, [connection ranges] or None: every link)."""
         unpack = f"    ({', '.join(state_attrs)},) = state\n" if state_attrs else ""
         pack = f"    return ({', '.join(state_attrs)},)\n" if state_attrs else "    return state\n"
@@ -284,13 +289,13 @@ class FusedKernelTemplate:
                  f"hit.\"\"\"\n", unpack]
         if any(p[4] is not None for p in parts) or (send and send[3] is not None):
             lines.append("    v_conn = (srcword >> 24) & 0xFF  # (the link's connection: its variant's range)\n")
-        for hook, body, attr, times, conns in parts:
+        for hook, body, attrs_p, times, conns in parts:
             lines.append(f"    # {hook.function.__qualname__}" + (f": connections [{conns[0]}, {conns[1]})\n"
                                                                    if conns else "\n"))
             lines.append(f"    is_target = {root(None if conns is None else [conns])}\n")
             lines += [f"    {USER_PREFIX}{t} = time\n" for t in times]
-            if attr is not None:
-                lines.append(f"    edge_{attr} = w\n")
+            for a, attr in enumerate(attrs_p):
+                lines.append(f"    edge_{attr} = {f'w[{a}]' if n_slots > 1 else 'w'}\n")
             lines.append(code(body))
         if send is not None:
             hook, body, times, ranges = send
@@ -302,7 +307,7 @@ class FusedKernelTemplate:
 
     @staticmethod
     def _module_source(attrs, state_attrs, later, recv_src, final, sites, stage_w=True,
-                       emit_delivered=False, uniform=True, src=False) -> str:
+                       emit_delivered=False, uniform=True, src=False, n_slots=1) -> str:
         args = ",\n    ".join([f"{a}_ptr" for a in attrs] + list(FIXED_ARGS)
                               + [f"{c}: gl.constexpr" for c in CONSTEXPRS])
         names = ", ".join([f"{a}_ptr" for a in attrs] + list(FIXED_ARGS) + list(CONSTEXPRS))
@@ -327,7 +332,7 @@ if TRACE:
 state, n_ev = _deliver(state, pid, n_groups, plan, n_conns, ring, k_lo, k_hi, offs, lane, mask, log_ptr,
                        log_cap, trace, n_ev, {ectx}, _receive, GROUP_SIZE, N_SLOTS,
                        STREAM, U, SPT, NUM_WARPS, MAX_CONNS, LOG, TRACE,
-                       TRACE_CAP, BLOCK, {stage_w}, T_A, T_C, T_B, QUEUES, t_end, _receive1, _send1, OW, {src})
+                       TRACE_CAP, BLOCK, {stage_w}, T_A, T_C, T_B, QUEUES, t_end, _receive1, _send1, OW, {src}, {n_slots}, ND)
 {textwrap.dedent(unpack)}# (the run's entry re-read for what follows delivery -- not held through it: values from the program's start
 # to its end held its registers up, tools/kernel_regs.py)
 run_id, round_id, _k_lo, k_hi, _t_start, t_end, _gated = _run_entry(sched, sched_i)

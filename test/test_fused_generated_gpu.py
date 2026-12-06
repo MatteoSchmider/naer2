@@ -237,23 +237,6 @@ def test_spikes_inside_delivery_past_the_history_cap_raise():
 
 
 @n2.node
-class _two_attrs:
-    """Reads two per-link attrs (D-7)."""
-
-    def __init__(self):
-        self.acc: float = 0.0
-
-    def update(self, time: n2.time):
-        pass
-
-    def send(self, time: n2.time):
-        pass
-
-    def receive(self, time: n2.time, edge: n2.receives.edge, source: n2.receives.source):
-        self.acc += edge.weight * edge.gain
-
-
-@n2.node
 class _accumulator:
     """Adds up its links' weights (the consumer of the edge-forward gaps)."""
 
@@ -360,17 +343,6 @@ def _expected(conn, fires, n, values):
     for s in fires.nonzero().flatten().tolist():
         out.index_add_(0, tgt[offs[s]:offs[s + 1]], values[offs[s]:offs[s + 1]].double())
     return out.float()
-
-
-def test_gap_several_per_link_attrs():
-    """TODO.md, D-7: a receive reading two per-link attrs (one block per link)."""
-    src, dst = PD14_neuron(K_cortical=2000) * 200, _two_attrs() * 300
-    conn = src >> PD14_connection(0.1) >> dst
-    conn.weight, conn.gain = torch.rand(conn.shape), torch.rand(conn.shape)
-    fires = _fires(200, 3)
-    gen, _ = _deliver_once(dst, [(conn, fires)], attrs=("weight", "gain"))
-    want = _expected(conn, fires, 300, conn.fabric.weight * conn.fabric.gain)
-    assert torch.allclose(gen.state["acc"].cpu(), want, atol=1e-4)
 
 
 def test_gap_edge_forward():

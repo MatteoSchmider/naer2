@@ -104,7 +104,8 @@ def test_each_port_receives_its_own_connections(ring):
         pop.check()
     assert P.runtime.queues == (ring == "queues")
     kernel = P.runtime.kernel  # (two variants -- left, right -- its plan's connections A, C | B)
-    assert kernel.n_variants == 2 and kernel.conn_order == [0, 2, 1] and kernel.edge_attrs == ["weight", "weight", None]
+    assert kernel.n_variants == 2 and kernel.conn_order == [0, 2, 1]
+    assert kernel.edge_attrs == [("weight",), ("weight",), ()]
     want = {}
     for port, names in (("left", "AC"), ("right", "B")):
         n, w = torch.zeros(N, dtype=torch.float64), torch.zeros(N, dtype=torch.float64)

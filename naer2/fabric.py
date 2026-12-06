@@ -102,7 +102,7 @@ class Fabric:
     # ------------------------------------------------------------------ the simulation topology
 
     def simulation(self, n_targets: int, group_size: int, device, resolution: float | None = None,
-                   attrs: list[str] = ()):
+                   attrs: list[str] = (), stride: int | None = None):
         """The connection's SimulationTopology (naer2/topology.py) for its
         consumer: the canonical topology restructured at the consumer's
         group size, per-link delays quantized at `resolution` (the finest
@@ -110,12 +110,13 @@ class Fabric:
         per-link attrs the consumer's kernel reads, the one it stages first
         (a scalar edge attr broadcast to every link). With none, one
         placeholder attr: the kernel's per-link attr load is unconditional.
-        Built once: those attrs then live there only (fabric.<attr> reads
+        stride: each link's attr block's columns -- the consumer kernel's
+        attr slots (D-7), the ones past its attrs 0. Built once: those attrs then live there only (fabric.<attr> reads
         and assigns them in canonical order); the same call again returns
         it, a different one raises (a connection has one consumer)."""
         from .topology import SimulationTopology
 
-        key = (n_targets, group_size, str(torch.device(device)), resolution, tuple(attrs))
+        key = (n_targets, group_size, str(torch.device(device)), resolution, tuple(attrs), stride)
         if self.sim is not None:
             if key != self._sim_key:
                 raise ValueError(f"the simulation topology is already built for {self._sim_key}, not {key}")
@@ -141,7 +142,7 @@ class Fabric:
         reorder = {"delay": self.state["delay"]} if isinstance(delay, torch.Tensor) else None
         sim = SimulationTopology(self.topology, n_targets, group_size, device, delay=delay,
                                  resolution=resolution if isinstance(delay, torch.Tensor) else None, attrs=values,
-                                 reorder=reorder)
+                                 reorder=reorder, stride=stride)
         for name in values:
             self.state.pop(name, None)  # it lives in the simulation topology from now on
         if reorder:  # (a per-link delay: its values in the simulation topology's canonical order)

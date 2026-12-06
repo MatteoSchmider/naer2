@@ -271,7 +271,8 @@ class _DelayGrid:
     def __init__(self, delay: torch.Tensor, resolution: float | None, num_buckets: int | None):
         if (resolution is None) == (num_buckets is None):
             raise ValueError("give exactly one of resolution or num_buckets")
-        self.d_min, self.d_max = float(delay.min()), float(delay.max())
+        # (a connection without links: no delays, its grid at 0)
+        self.d_min, self.d_max = (float(delay.min()), float(delay.max())) if delay.numel() else (0.0, 0.0)
         self.resolution, self.num_buckets, self.bounds = resolution, num_buckets, None
         if num_buckets is not None:
             sorted_res = torch.sort(delay.to(torch.float64) - self.d_min).values
@@ -323,8 +324,8 @@ def delay_buckets(
 #   and the edge attrs the consumer's kernel reads as `attrs`) at the consumer's group size and slot
 #   resolution (D-12) -- the device copy of a per-link attr lives here, in simulation order, `perm` giving
 #   canonical order for user access
-# GAP (D-7): attrs become one block per link -- link l's attrs contiguous,
-#   [n_links, n_attrs] instead of [n_attrs, n_links] -- so one pointer per connection reaches them all (D-7)
+# Per-link attrs one block per link (D-7): link l's attrs contiguous, [n_links, stride] -- a kernel reading several
+#   reaches them all from one address, the link's block (fused.py _unpack); the stride its slots (padded: zeros)
 
 
 @triton.jit
@@ -381,7 +382,8 @@ class SimulationTopology:
     start is kept -- only the host asks for them: links_per_group, segments.
       link_target [n_links]         target within its group: uint8, four per word, for a
                                     group size up to 256 (target_bits 8), else uint16, two per word
-      attrs       [n_attrs, n_links] per-link attributes in simulation order (float32)
+      attrs       [n_links, stride] per-link attributes in simulation order (float32): a block per
+                                    link, attr i at column i (16-byte aligned; columns past the attrs: 0)
     Everything is linear in sources, segments and links -- nothing dense over
     (source, group, bucket).
 
@@ -401,6 +403,7 @@ class SimulationTopology:
                   tensor in canonical order, quantized with exactly one of
                   resolution / num_buckets (see delay_buckets)
     attrs         per-link tensors in canonical order (e.g. weight)
+    stride        columns of a link's attr block (default: the attrs; more -- a kernel's attr slots, D-7 -- padded)
     reorder       per-link host tensors in canonical order (a per-link delay: the
                   connection keeps it) -- replaced by the same values in the built
                   topology's canonical order, where that differs
@@ -417,8 +420,10 @@ class SimulationTopology:
         num_buckets: int | None = None,
         attrs: dict[str, torch.Tensor] | None = None,
         reorder: dict[str, torch.Tensor] | None = None,
+        stride: int | None = None,
     ):
         attrs = attrs or {}
+        self.attr_stride = max(stride or 0, len(attrs))
         device = torch.device(device)
         if group_size > 65536:
             raise ValueError("group_size must fit a uint16 target index (<= 65536)")
@@ -504,12 +509,12 @@ class SimulationTopology:
         del seg_group, seg_start
         off_dtype = {8: torch.uint8, 16: torch.int16}.get(self.offset_bits)
 
-        n_attr_words = len(attrs) * self.n_links
+        n_attr_words = self.attr_stride * self.n_links
         per_word = 32 // self.target_bits
         link_words = (self.n_links + per_word - 1) // per_word
         bucket_words = (self.n_segments * self.bucket_bits + 31) // 32
         off_words = (self.n_segments * self.offset_bits + 31) // 32
-        size = (self.n_sources + 1) + self.n_buckets + bucket_words + off_words + link_words + n_attr_words
+        size = (self.n_sources + 1) + self.n_buckets + bucket_words + off_words + link_words + 3 + n_attr_words
         self.buf = torch.zeros(size, device=device, dtype=torch.int32)
         o = 0
         self.seg_offsets = self.buf[o:o + self.n_sources + 1]; o += self.n_sources + 1
@@ -518,8 +523,9 @@ class SimulationTopology:
         self.seg_off = self.buf[o:o + off_words].view(off_dtype)[: self.n_segments] if off_dtype else None
         o += off_words
         self.link_target = self.buf[o:o + link_words].view(self._target_dtype)[: self.n_links]; o += link_words
+        o = -(-o // 4) * 4  # (the blocks 16-byte aligned: a link's of 2 or 4 one aligned load)
         self._attr_offset = o
-        attr_block = self.buf[o:o + n_attr_words].view(torch.float32).view(len(attrs), self.n_links)
+        attr_block = self.buf[o:o + n_attr_words].view(torch.float32).view(self.n_links, self.attr_stride)
 
         self.seg_offsets.copy_(seg_offsets)
         if self._chunks:
@@ -534,12 +540,12 @@ class SimulationTopology:
         # in the topology's order; nothing keeps it -- canonical access later rebuilds its own (_canonical)
         self.attrs = {}
         for i, (name, values) in enumerate(attrs.items()):
-            self.attrs[name] = attr_block[i]
+            self.attrs[name] = attr_block[:, i]
             values = torch.as_tensor(values)
             for (s0, s1), perm in zip(self._chunks, perms):
                 l0, l1 = int(offsets[s0]), int(offsets[s1])
                 idx = (perm - l0).long().to(values.device)
-                attr_block[i, l0:l1] = values[l0:l1][idx].to(device=device, dtype=torch.float32)
+                attr_block[l0:l1, i] = values[l0:l1][idx].to(device=device, dtype=torch.float32)
         if reorder and self.n_buckets > 1:  # (one bucket: the canonical order is the topology's)
             for name, values in reorder.items():
                 out = torch.empty_like(values)
@@ -634,8 +640,8 @@ class SimulationTopology:
 
     def link_addresses(self) -> tuple[int, int]:
         """Device addresses of link_target and the attribute block (attribute
-        i of link l at attrs + 4 * (i * n_links + l)), for kernels that keep
-        them per connection instead of recomputing the layout) -- 0 for the attribute block where there is none
+        i of link l at attrs + 4 * (l * stride + i)), for kernels that keep
+        them per connection instead of recomputing the layout -- 0 for the attribute block where there is none
         (a connection whose receive reads no per-link attr, next to one whose does: fused.py _unpack)."""
         attrs = self.buf.data_ptr() + 4 * self._attr_offset if self.attrs else 0
         return self.link_target.data_ptr(), attrs

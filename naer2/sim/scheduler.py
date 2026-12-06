@@ -343,8 +343,8 @@ class Scheduler:
                 if src.run_id == 0 or read.get(conn) == src.run_id:
                     continue
                 read[conn] = src.run_id
-                if not s.event_driven:
-                    continue  # its own clock or its inputs' horizon runs it
+                if not s.event_driven or min_delay == math.inf:
+                    continue  # its own clock or its inputs' horizon runs it (inf: a connection without links)
                 # every time a spike of the source's last run [ts, te) through conn could make the consumer's
                 # run due, without knowing its spikes: ts + the minimum delay (exact for a source emitting at its
                 # window's start), and the end of every slot an arrival in [ts + min delay, te + max delay] can

@@ -37,15 +37,16 @@ import torch
 RES = 0.1
 
 
-def _network(G, block=None, in_flight=None, counted=False):
+def _network(G, block=None, in_flight=None, counted=False, split=1):
     """PD14 at group size G (with its expert settings: test/networks/PD14/net.py, tune). Rings: the populations'
     default arenas (Population.ring_block / ring_in_flight; block / in_flight override); counted: the neurons
-    count the links they receive (PD14_counted: n_received)."""
+    count the links they receive (PD14_counted: n_received); split: every weight in that many per-link attrs (2,
+    10: PD14_split, PD14_split10)."""
     from test.networks.PD14.net import build, description, tune
 
     torch.cuda.set_device(0)
     torch.manual_seed(0)
-    net = build(counted=counted)
+    net = build(counted=counted, split=split)
     names = dict(zip(description["populations"]["size"], description["populations"]["name"]))
     names[description["T"]["size"]] = "T"
     pops = {names[len(p.shape)]: p for p in net.populations}

@@ -2,7 +2,7 @@
 its activity settled), then --T ms more in captured windows of --window rounds, each window's wall and GPU time
 recorded -- their distributions per round, the host's gap (wall - GPU) among them.
 
-    python tools/pd14_bench.py [--warm=1000] [--T=10000] [--window=100] [--G=256] [--hist=0.25]
+    python tools/pd14_bench.py [--warm=1000] [--T=10000] [--window=100] [--G=256] [--hist=0.25] [--split[=2|10]] [--attr-direct=N]
 
 Per window:
   wall   host time from the previous window's return to this one's (step pipelines: the next window is
@@ -82,7 +82,10 @@ GR.WindowGraph.replay = replay
 
 from pd14_network import _network  # noqa: E402
 
-net, pops = _network(G)
+# (--split=N: every weight in N per-link attrs, 2 to 10 -- D-7; --split alone: 2)
+net, pops = _network(G, split=int(opts.get("split", 2 if "--split" in sys.argv else 1)))
+for p in pops.values():  # (--attr-direct=N: the attr slots staged, 0 .. N -- D-7)
+    p.attr_direct = int(opts["attr-direct"]) if "attr-direct" in opts else None
 net.step_window = WINDOW
 net.step(WARM)  # (the warm-up: compiles, captures, ring growths, the thalamic volley if before WARM)
 net.finish_window()  # (the timed windows whole: from a window's start)

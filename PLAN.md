@@ -62,8 +62,9 @@ and slots, replacing the general pull: SPIKES.md.)
   the new structure makes easier -- build time (Brunel 100k ~75 s to its first window), edge hooks, more models
   and learning rules.
 - **D-6 (receive variants per connection), D-7 (several per-link attrs)** first, on the current structure: they
-  decide how per-connection receive code and per-link attributes are laid out (plan numbering, the fabric's attr
-  blocks) -- refactor B should know those shapes.
+  decide how per-connection receive code and per-link attributes are laid out -- done 2026-12-05 (the plan's
+  connections grouped by variant, each variant's code masked to its links; per-link attrs one block per link,
+  one vector load: TODO.md, the decisions).
 - **Refactor B** (front end, model structures).
 - **On the new structure**: edge forward and D-9 (its destination), D-10 (source attrs), D-11 (edge backward: a
   reverse topology), narrower link targets (`uint8` / `int16`, with `Topology` as tensors), the rest of the
