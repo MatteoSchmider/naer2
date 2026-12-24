@@ -276,6 +276,8 @@ class Population:
                                           state={a: getattr(self, a) for a in kernel.attrs},
                                           history_cap=self.history_cap)
         self._runtime.seed = self.seed
+        for a in kernel.attrs:  # (from now on the runtime's state alone: read through __getattr__, settled first)
+            self.__dict__.pop(a, None)
 
     def _resolution(self, conn) -> float:
         """A connection's delay quantization: its consumer's slot width (its delay buckets, its ring's slots)."""
@@ -467,11 +469,21 @@ class Population:
             if value is not old and fits and self.network.executor.partial is not None:
                 runtime.recovery.settle()
                 old.copy_(value)
-                value = old
             else:
-                value = value.to(runtime.device)
-                runtime.state[name] = value
+                runtime.state[name] = value.to(runtime.device)
+            return  # (the runtime's state alone holds it: __getattr__)
         object.__setattr__(self, name, value)
+
+    def __getattr__(self, name):
+        """A dynamic attr once the runtime exists: its tensor in the runtime's state -- every pending run settled
+        first (a stopped run rerun: Recovery.settle), so the values are the ones simulated so far, not a window's
+        stalled ones (a run stopped, the window's later rounds skipping until the host reruns them). A drain, as
+        every host readback of device state."""
+        runtime = self.__dict__.get("_runtime")
+        if runtime is not None and name in runtime.state:
+            runtime.recovery.settle()
+            return runtime.state[name]
+        raise AttributeError(f"'{type(self).__name__}' object has no attribute '{name}'")
 
     def __rshift__(self, right):
         from .connection import ConnectionBuilder

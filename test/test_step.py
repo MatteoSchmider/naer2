@@ -95,6 +95,36 @@ def test_a_stop_inside_a_piece_is_rerun():
     _equal(state, _state(pops))
 
 
+def test_a_population_s_attrs_read_after_a_stopped_piece_are_the_simulated_ones():
+    """A run stops inside the first piece (E's ring at its minimum): the window's later rounds skip until the host
+    reruns them. pop.<attr> right after the step -- no settle by the caller -- settles first (Population.
+    __getattr__): the values the whole windows' run has at the same round, not the stalled ones."""
+    network, pops = _network(coarse=False, small=True)
+    network.step(2.0)  # (a piece: E stops in it, the window goes on to its end later)
+    got = {(n, a): getattr(p, a).detach().cpu().clone() for n, p in pops.items() for a in p.runtime.state}
+    rt = pops["E"].runtime
+    assert rt.sizer.stops and rt.recovery.recoveries, "E stopped a run in the piece -- and the read recovered it"
+    state, _ = _whole(False, network.executor.resume_time())
+    _equal(state, got)
+    assert pops["E"].potential is rt.state["potential"]  # (the runtime's tensor itself)
+
+
+def test_a_stop_is_recovered_at_the_next_step():
+    """A run stops inside a piece: the next step notices it (the stop word as the blocks copied it to the host:
+    Recovery.stopped -- no read of the state needed) and recovers before going on, not at the window's end."""
+    network, pops = _network(coarse=False, small=True)
+    network.step(2.0)
+    torch.cuda.synchronize()  # (the piece done: its copy of the stop word landed)
+    rt = pops["E"].runtime
+    r0 = rt.recovery.recoveries  # (the device's recovery: counted over every network on it)
+    assert rt.recovery.stopped() and not rt.sizer.stops
+    network.step(0.5)  # (still inside the first window: W rounds of 0.5 ms)
+    assert rt.recovery.recoveries > r0 and rt.sizer.stops and network.executor.partial is not None
+    assert not rt.recovery.stopped()
+    state, _ = _whole(False, network.executor.resume_time())
+    _equal(state, _state(pops))
+
+
 def test_reading_the_state_between_pieces(monkeypatch):
     """The pending runs judged mid-window: the window's extent sealed (its statuses copied then), the next piece
     a new extent of the same window -- the reruns' journal in launch order."""

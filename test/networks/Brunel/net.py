@@ -34,7 +34,7 @@ description = {
 
 def _connect(source, target, C: int, weight: float, delay: float):
     conn = source >> Brunel_indegree(C) >> target
-    conn.weight = torch.full(conn.shape, weight)
+    conn.weight = weight
     conn.delay = delay
     return conn
 

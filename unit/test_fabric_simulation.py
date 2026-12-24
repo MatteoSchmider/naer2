@@ -5,7 +5,6 @@ TODO.md, runtime integration step 2). On the CPU, through the DSL."""
 import pytest
 import torch
 
-from naer2.fabric import PLACEHOLDER
 from test.edges import plastic_synapse
 from test.networks.PD14.connection import PD14_connection
 from test.networks.PD14.neuron import PD14_neuron
@@ -75,10 +74,10 @@ def test_a_scalar_edge_attr_is_broadcast_to_every_link():
     assert torch.all(conn.fabric.weight == 0.75) and len(conn.fabric.weight) == len(conn.fabric.topology)
 
 
-def test_no_attr_gets_a_placeholder_and_the_staged_attr_comes_first():
+def test_no_attr_gets_no_block_and_the_staged_attr_comes_first():
     conn = _connection()
     sim = conn.fabric.simulation(90, 16, "cpu")
-    assert list(sim.attrs) == [PLACEHOLDER] and PLACEHOLDER not in conn.fabric.tensor_attrs
+    assert not sim.attrs and sim.attr_stride == 0 and sim.link_addresses()[1] == 0  # (the kernel loads nothing)
     other = _connection()
     other.fabric.gain = torch.rand(other.shape)
     other.fabric.weight = torch.rand(other.shape)
@@ -106,3 +105,19 @@ def test_built_once_for_one_consumer():
     assert conn.fabric.simulation(90, 16, "cpu", attrs=["weight"]) is sim
     with pytest.raises(ValueError, match="already built"):
         conn.fabric.simulation(90, 32, "cpu", attrs=["weight"])
+
+
+def test_a_scalar_attr_is_a_constant_not_a_per_link_tensor():
+    """conn.weight = 0.1: one value for every link -- a constant (inlined into the receive code), no per-link
+    array; a tensor of one value (0-d) alike. On an attr the edge's hooks assign: a dynamic scalar (shared by every
+    link -- not supported yet, the kernel build raises)."""
+    conn = _connection()
+    conn.weight = 0.1
+    assert conn.fabric.constant_attrs == {"weight": 0.1} and "weight" not in conn.fabric.tensor_attrs
+    conn.weight = torch.tensor(-0.5)
+    assert conn.fabric.constant_attrs == {"weight": -0.5}
+    conn.weight = torch.full(conn.shape, 0.1)
+    assert "weight" in conn.fabric.tensor_attrs and "weight" not in conn.fabric.constant_attrs
+    plastic = _connection(plastic_synapse(1.0, 0.5))
+    plastic.weight = 0.2
+    assert plastic.fabric.dynamic_scalars == {"weight"} and "weight" not in plastic.fabric.constant_attrs

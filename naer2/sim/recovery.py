@@ -53,6 +53,11 @@ class Recovery:
 
     def __init__(self, device):
         self.ctl = torch.zeros(1, device=device, dtype=torch.int32)
+        # the stop word as a replayed block last saw it (naer2/graph.py copies it at each block's end, inside the
+        # graph): read by the host without a sync -- a stop noticed at the next step or window, not at the end of
+        # the window it stopped in (its later rounds skipping meanwhile: stopped(), Network.step)
+        self.ctl_host = torch.zeros(1, dtype=torch.int32, pin_memory=torch.device(device).type == "cuda")
+        self._ctl_np = self.ctl_host.numpy()
         self.journal = collections.OrderedDict()
         self.runtimes = weakref.WeakSet()
         self.recoveries = 0  # passes: a rerun's stop and its ring's growth each
@@ -132,6 +137,7 @@ class Recovery:
                 rt.sizer.stopped(rt.ring, rt.run_id)
                 rt.sizer.apply(rt.ring, rt.run_id)
             self.ctl.zero_()
+            self.ctl_host.zero_()  # (after the device's sync above: no replay still in flight writes it back)
             if units is None:  # (launch, [(runtime, RunParams)]): a window's round, or one run
                 units = []
                 for entry in self.journal.values():
@@ -156,6 +162,11 @@ class Recovery:
             if start >= len(units):
                 break
         self.journal.clear()
+
+    def stopped(self) -> bool:
+        """Whether a replayed block saw the stop word set (its copy, ctl_host: as far as the device got -- a stop
+        not yet copied is seen at the next check). No sync."""
+        return bool(self._ctl_np[0])
 
     def settle(self) -> None:
         """Every runtime's pending statuses judged (waiting for them): a stopped run is rerun before the host

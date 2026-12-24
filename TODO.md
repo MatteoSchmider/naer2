@@ -30,13 +30,7 @@ Nothing open.
 
 ## 2. Before refactor B -- features whose implementation shapes it
 
-- **[M] Scalar weights** (a connection's weight one value): today every weight is a per-link tensor -- Brunel's
-  too (J, -g J: `torch.full`), ~4 B a link on the device, and the walk's place pass loads it per link (the largest
-  share of a link's bytes, its only DRAM leg besides the target: limitations.md, the chains). A constant edge attr
-  is baked into the receive code (`_variants`' constants), so connections with different constants are
-  different receive variants (D-6: each its own code, run masked to its lanes). Instead: a per-connection value in the plan (read by its record's
-  connection), no per-link array, the same receive code for every connection -- with D-6 and D-7, the third
-  shape of an edge attr (per link, per connection, in the code). What NEST and GeNN use for Brunel and PD14.
+Nothing open.
 
 ## 3. With refactor B
 
@@ -71,6 +65,16 @@ Nothing open.
   - `test_gap_edge_backward` -- D-11 (a reverse topology)
   - `test_coverage::test_gap_coverage_network_generates[C/D]` -- the coverage network through edge forward and
     D-10
+- **[M] Scalar dynamic attrs** (with the edge hooks): a scalar given to an edge attr the edge's forward or backward
+  assigns (conn.weight = 0.2 on a plastic synapse) is one value shared by every link -- it needs that value in
+  memory, read and written atomically by every delivery that updates it; today the kernel build raises
+  (`Fabric.dynamic_scalars`, fused_template `_variants`). A scalar no hook assigns is a literal in the receive
+  code (2026-12-10: Brunel's J and -g J, test_scalar_weights.py -- bit for bit its per-link run); every distinct
+  value is a receive variant of its own (D-6: its own code), so past a few a per-connection value in the plan,
+  read by the record's connection, would keep one code for all.
+- **[L] The kernel path, refactored once more** (after refactor B): the fused template and its walk have grown
+  through D-6 / D-7 (variants, attr slots, references), the trace marks, the queues and owner lists -- many
+  constexpr branches and parameters threaded through each function; restructured on the new front end's shapes.
 - **[L] More models and learning rules**: beyond PD14 and Brunel A -- on the edge hooks: Brunel with STDP
   (Morrison et al. 2007, NEST's hpc_benchmark: naer1's main benchmark) first, then further rules and node models.
 - **[L] Autotuning per device**: the group size (`SimulationTopology.locality`; default 32, PD14 measured at 256

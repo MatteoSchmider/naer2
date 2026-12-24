@@ -140,10 +140,13 @@ class Executor:
         from ..graph import WindowGraph
 
         net, made = self.network, 0
+        self._recover_stopped()
         while True:
             if rounds is not None and made >= rounds:
                 return made
             if self.partial is None:
+                if made:
+                    self._recover_stopped()
                 if until is not None and self.resume_time() >= until - _EPS:  # (a step ending at a window's end:
                     return made  # the next window not planned yet -- its plan committed once a step runs into it)
                 before = {pop: self.position(pop) for pop in net.populations}  # (Executor.position)
@@ -189,6 +192,17 @@ class Executor:
                 self.partial[2] = end
                 return made
             self.partial = None
+
+    def _recover_stopped(self) -> None:
+        """A stop a replayed block saw (Recovery.stopped: its copy of the stop word, no sync): the pending runs
+        settled now -- the stopped run rerun, its ring grown -- at the next step or window, not at the end of the
+        window it stopped in, every round after it skipping until then."""
+        for pop in self.network.populations:
+            rt = pop._runtime
+            if rt is not None:
+                if rt.recovery.stopped():
+                    rt.recovery.settle()
+                return
 
     def finish(self) -> int:
         """The rest of a window advance() ran in part (its plan committed: before anything else runs). Returns

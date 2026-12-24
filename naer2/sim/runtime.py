@@ -170,7 +170,7 @@ class PopulationRuntime:
         always staged."""
         na = getattr(self.kernel, "n_attr_slots", 1)
         if na <= 1 or self.device.type != "cuda":
-            return 1
+            return min(na, 1)  # (0: no attr read -- nothing staged)
         if self.direct_slots is not None:
             return max(0, min(int(self.direct_slots), na))
         props = torch.cuda.get_device_properties(self.device)

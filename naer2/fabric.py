@@ -6,7 +6,14 @@ _INTERNAL = frozenset({
     'instance', 'edge', 'dynamic_attrs', 'static_attrs', 'topology', 'state',
     'sim', '_sim_key',
 })
-PLACEHOLDER = "_no_attr"  # the per-link attr a connection gets when its receive reads none (see simulation())
+
+
+def _scalar(value) -> bool:
+    """One value for every link: a number, or a tensor of one (0-d) -- an edge attr inlined into the receive code
+    (Fabric.constant_attrs), no per-link array."""
+    if isinstance(value, torch.Tensor):
+        return value.dim() == 0
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
 class Fabric:
@@ -18,7 +25,8 @@ class Fabric:
       - topology   : CSR layout (source_offsets [N+1], target_indices [M]) -- the canonical
                      Topology until simulation() builds the simulation form from it, then
                      that SimulationTopology (the same interface, its canonical order rebuilt)
-      - state      : per-link tensors, e.g. state['weight'] has shape [M]
+      - state      : per-link tensors, e.g. state['weight'] has shape [M] -- or one value for every link (a
+                     scalar: conn.weight = 0.1), inlined into the receive code as a literal (constant_attrs)
       - dynamic_attrs / static_attrs : which edge attributes are per-link vs constant
 
     Per-link tensors are accessed as plain attributes — fabric.weight, fabric.delay —
@@ -91,13 +99,27 @@ class Fabric:
         those names, so it alone isn't enough to tell "needs a load" apart from
         "inline as a literal constant"; this property is the actual answer.
         """
-        sim_attrs = set(self.sim.attrs) - {PLACEHOLDER} if self.sim is not None else set()
-        return set(self.dynamic_attrs) | (set(self.state) - {"delay"}) | sim_attrs
+        sim_attrs = set(self.sim.attrs) if self.sim is not None else set()
+        state = {k for k, v in self.state.items() if k != "delay" and not _scalar(v)}
+        return set(self.dynamic_attrs) | state | sim_attrs
 
     @property
     def constant_attrs(self) -> dict[str, object]:
-        """Static attrs with no tensor override — safe to inline as AST literals."""
-        return {k: v for k, v in self.static_attrs.items() if k not in self.tensor_attrs}
+        """One value for every link, safe to inline as AST literals: static attrs with no tensor override, and
+        scalars assigned (conn.weight = 0.1) to an attr no hook of the edge assigns -- one a hook assigns needs a
+        value in memory, read and written atomically (not supported yet: TODO.md, scalar dynamic attrs;
+        dynamic_scalars)."""
+        out = {k: v for k, v in self.static_attrs.items() if k not in self.tensor_attrs}
+        for k, v in self.state.items():
+            if k != "delay" and _scalar(v) and k not in self.dynamic_attrs:
+                out[k] = float(v)
+        return out
+
+    @property
+    def dynamic_scalars(self) -> set[str]:
+        """Attrs a hook of the edge assigns, given one value for every link (a scalar): shared by every link, so
+        updated atomically in memory -- not supported yet (TODO.md, scalar dynamic attrs)."""
+        return {k for k, v in self.state.items() if k in self.dynamic_attrs and _scalar(v)}
 
     # ------------------------------------------------------------------ the simulation topology
 
@@ -108,8 +130,8 @@ class Fabric:
         group size, per-link delays quantized at `resolution` (the finest
         its consumer needs, TODO.md D-12), carrying `attrs` -- the
         per-link attrs the consumer's kernel reads, the one it stages first
-        (a scalar edge attr broadcast to every link). With none, one
-        placeholder attr: the kernel's per-link attr load is unconditional.
+        (a static attr of the edge, not overridden, broadcast to every link).
+        With none, no attr block (its address 0: the kernel loads nothing).
         stride: each link's attr block's columns -- the consumer kernel's
         attr slots (D-7), the ones past its attrs 0. Built once: those attrs then live there only (fabric.<attr> reads
         and assigns them in canonical order); the same call again returns
@@ -130,10 +152,8 @@ class Fabric:
                 raise ValueError("a per-link delay needs the consumer's slot resolution")
             delay = delay.float()
         values = {}
-        for name in attrs or [PLACEHOLDER]:
-            if name == PLACEHOLDER:
-                values[name] = torch.zeros(n_links)
-            elif name in self.state:
+        for name in attrs:
+            if name in self.state:
                 values[name] = torch.as_tensor(self.state[name], dtype=torch.float32).expand(n_links)
             elif self.instance is not None and name in self.instance.__dict__:
                 values[name] = torch.full((n_links,), float(getattr(self.instance, name)))
@@ -159,7 +179,7 @@ class Fabric:
     def __setattr__(self, name, value):
         if name in _INTERNAL:
             object.__setattr__(self, name, value)
-        elif self.sim is not None and name in self.sim.attrs and name != PLACEHOLDER:
+        elif self.sim is not None and name in self.sim.attrs:
             value = torch.as_tensor(value, dtype=torch.float32)
             if value.shape != (self.sim.n_links,):
                 raise ValueError(f"'{name}' must be a tensor of {self.sim.n_links} links, one per link")
@@ -175,7 +195,7 @@ class Fabric:
         except AttributeError:
             raise AttributeError(f"'{type(self).__name__}' has no attribute '{name}'")
         sim = object.__getattribute__(self, 'sim')
-        if sim is not None and name in sim.attrs and name != PLACEHOLDER:
+        if sim is not None and name in sim.attrs:
             return sim.read(name)
         if name in state:
             return state[name]

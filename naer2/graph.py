@@ -100,6 +100,8 @@ class WindowGraph:
         self._bar = torch.zeros(1, dtype=torch.int32, device=device) if barrier else None
         self.addresses = {key: self._addresses(rt) for key, rt in schedule.runtimes.items()}
         self._rts = schedule.runtimes
+        recovery = next(iter(schedule.runtimes.values())).recovery  # (the device's: one stop word)
+        self._ctl, self._ctl_host = recovery.ctl, recovery.ctl_host
         self._launches = [[(pop._runtime, i, run_id) for pop, i, run_id in runs] for runs in schedule.launches]
         self.n = n = len(schedule.launches)
         # counted: every round the same runs (runtimes, gated), each runtime's entry i in round i
@@ -189,7 +191,9 @@ class WindowGraph:
                              for rt, i, run_id in runs], self._fused, bookkeeping=False)
                         if self._barrier:
                             self._bar.add_(1)
-                    # (after every run: the round's join, or the last barrier)
+                    # (after every run: the round's join, or the last barrier) -- the stop word to the host, for it
+                    # to notice a stop without a sync (Recovery.stopped)
+                    self._ctl_host.copy_(self._ctl, non_blocking=True)
                     if counted:
                         buffer[0, :1].add_(s)
                     elif whole:

@@ -146,6 +146,11 @@ class FusedKernelTemplate:
             return [(hook, None, tuple(sorted(UsedMemberFinder(hook.ast, "edge").run())), [])]
         groups: dict = {}
         for i, conn in enumerate(self.pop.incoming):
+            if conn.fabric.dynamic_scalars:
+                raise NotImplementedError(
+                    f"edge attrs {sorted(conn.fabric.dynamic_scalars)} are assigned by the edge's hooks and given one "
+                    f"value for every link: shared, it needs one value in memory, read and written atomically -- "
+                    f"not supported yet (TODO.md, scalar dynamic attrs); give it a per-link tensor")
             forward, backward = conn.fabric.edge.get("forward"), conn.fabric.edge.get("backward")
             if forward is not None and forward.assigned_members:
                 raise NotImplementedError("edge forward hooks aren't generated yet: they run on link lanes while "
@@ -181,7 +186,8 @@ class FusedKernelTemplate:
         edge_attrs = [()] * len(conn_order)
         for v, (_, _, attrs_v, _) in enumerate(variants):
             edge_attrs[bounds[v]:bounds[v + 1]] = [attrs_v] * (bounds[v + 1] - bounds[v])
-        n_slots = max([len(v[2]) for v in variants] + [1])  # (NA: the most per-link attrs a variant reads)
+        n_slots = max([len(v[2]) for v in variants] + [0])  # (NA: the most per-link attrs a variant reads; 0: none --
+        # no inbox for them)
         edge_attr = next((v[2][0] for v in variants if v[2]), None)  # (one is staged at all: STAGE_W)
 
         # which attrs the receive state holds: those receive (and a per-delivery send) touch -- a send after a

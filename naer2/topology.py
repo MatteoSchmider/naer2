@@ -423,7 +423,7 @@ class SimulationTopology:
         stride: int | None = None,
     ):
         attrs = attrs or {}
-        self.attr_stride = max(stride or 0, len(attrs))
+        self.attr_stride = max(stride or 0, len(attrs)) if attrs else 0  # (no attrs: no block)
         device = torch.device(device)
         if group_size > 65536:
             raise ValueError("group_size must fit a uint16 target index (<= 65536)")
