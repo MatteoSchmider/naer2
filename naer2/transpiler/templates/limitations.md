@@ -314,7 +314,7 @@ pipeline.
   ring pointers derived from them: CSE keeps one copy live throughout); the run's entry re-read after delivery
   and at the close took the peak to 106, and ptxas then chose 128 by itself (4 an SM, a few cold spills) --
   Brunel 100k / 120k 1205 / 1304 -> 748 / 795 us a round. At 10k the same code compiles to 145 (3 an SM).
-- **Lifting the compiler's choice, if it regresses** (none used; each a knob on a bad allocation, not a
+- **Lifting the compiler's choice, if it regresses** (only the last used, see below; each a knob on a bad allocation, not a
   property of the kernel -- specific to the device, the network and the compiler version):
   - `ptx_options="-minnctapersm N"`: an occupancy target (at least N programs an SM), ptxas sizing its
     registers to it -- NVIDIA's counterpart of the `waves_per_eu` hint naer2 passes on AMD. Ignored with
@@ -325,6 +325,18 @@ pipeline.
     which reschedules itself -- the effect on the final count uncertain.
   - `maxnreg` (`PopulationRuntime.maxnreg`): a hard cap -- for probing only (a cap of 128 before the re-read: 4
     an SM, 8-10 cold spills, 3-5% faster even at 3 an SM; the spills' places by `kernel_regs.py --maxnreg`).
+- **No scan or reduction inside a data-dependent loop** (2026-12-25): the lanes may have diverged there, so ptxas
+  adds a fallback block per shuffle and keeps more registers around it. Brunel's pull ordered its streams with a
+  `while` of scans: 153-163 registers allocated, 98 needed on the main path; one scan before (all streams start
+  together), a loop of plain comparisons otherwise: 127-128 at 10k, 50k and 100k. 100k: 711 -> ~480 us a round.
+- **The slack is taken back where it costs programs, never by spilling** (`compile_options`, sim/runtime.py), on
+  both backends and for the device at hand: a kernel whose programs don't all fit at once, registers the limit, is
+  compiled again for one more a multiprocessor (NVIDIA `maxnreg`, AMD `waves_per_eu`), taken if more do fit and it
+  spills no more, repeated while it helps. The old pull with it on the 4090: 163 -> 128, 484 us at 100k. Brunel on
+  the 780M: 112 registers, 9 a WGP; 10 need 96 and spill 21, so it stays. A backstop: stay below 128 (4 warps) by
+  the code itself -- the retry can't remove real pressure.
+- **AMD's driver counts half a WGP's LDS**: 64 KiB in the device properties and the occupancy query, 128 KiB there
+  (two halves, a program within one; `tools/experiments/occupancy_lds.py`) -- `_resident` counts both.
 
 ## Streams around a resize, reproducibility (2026-11-22)
 

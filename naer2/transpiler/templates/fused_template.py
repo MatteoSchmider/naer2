@@ -62,6 +62,48 @@ CONSTEXPRS = ("GROUP_SIZE", "K", "SK", "KP", "N_SLOTS", "LOG", "STREAM",
 DO_NOT_SPECIALIZE = ("n_neurons", "n_conns", "n_status", "sched_i", "log_cap", "hist_cap", "seed")
 
 
+def _float_constant(node) -> bool:
+    """Whether an expression is a float made of number literals alone (0.1, -0.5, 2 * 0.1)."""
+    if any(not isinstance(n, (ast.Constant, ast.UnaryOp, ast.BinOp, ast.operator, ast.unaryop)) or
+           (isinstance(n, ast.Constant) and type(n.value) not in (int, float)) for n in ast.walk(node)):
+        return False
+    return isinstance(eval(compile(ast.Expression(node), "<constant>", "eval")), float)
+
+
+def _lift_constants(bodies: list) -> tuple | None:
+    """Bodies (statement lists) alike but for float constants: (one body, _c0, _c1, ... in place of those that
+    differ, [each one's source per body]) -- None where anything else differs. A constant expression is lifted
+    whole: computed as the variant's own code would."""
+    lifted = []
+
+    def same(nodes):
+        first = nodes[0]
+        if isinstance(first, ast.AST):
+            if all(isinstance(n, ast.expr) and _float_constant(n) for n in nodes):
+                sources = [ast.unparse(n) for n in nodes]
+                if len(set(sources)) == 1:
+                    return first
+                if sources not in lifted:
+                    lifted.append(sources)
+                return ast.copy_location(ast.Name(f"_c{lifted.index(sources)}", ast.Load()), first)
+            if any(type(n) is not type(first) for n in nodes):
+                raise ValueError
+            node = type(first)(**{f: same([getattr(n, f, None) for n in nodes]) for f in first._fields})
+            return ast.copy_location(node, first)
+        if isinstance(first, list):
+            if any(not isinstance(n, list) or len(n) != len(first) for n in nodes):
+                raise ValueError
+            return [same(list(ns)) for ns in zip(*nodes)]
+        if any(type(n) is not type(first) or n != first for n in nodes):
+            raise ValueError
+        return first
+
+    try:
+        return same(bodies), lifted
+    except ValueError:
+        return None
+
+
 class _SpikeSites:
     """The fused lowering of n2.spike(): each site's fire mask and emission
     time, kept as _fire<k> / _e<k> for the entry to flush after send; inside
@@ -224,7 +266,7 @@ class FusedKernelTemplate:
                 edge_static_attrs=conn.fabric.constant_attrs if conn else {}, source_static_attrs={})
             time_name = hook.parameter_type_to_name.get(_time_type())
             parts.append((hook, GluonTransformer().transform(body), attrs_v, [time_name] if time_name else [],
-                          (bounds[v], bounds[v + 1]) if many else None))
+                          [(bounds[v], bounds[v + 1])] if many else None, []))
         if send_after_delivery:
             send_d = HookTranspiler(send, ctx, spike_lowering=delivery_sites, default_spike_time="time",
                                     **prefixed).emit()
@@ -241,6 +283,8 @@ class FusedKernelTemplate:
             stmts = HookTranspiler(h, ctx, spike_lowering=sites, default_spike_time="t_start", **prefixed).emit()
             final += TargetMaskTransformer(set(u(attrs)), mask="mask").transform(stmts)
         final = GluonTransformer().transform(final)
+
+        parts = self._merged_parts(parts, len(conn_order))
 
         # receive and the per-delivery send as one (owner lists past one neuron: send after every link), and apart
         # (inboxes: receive every input, send once a neuron's inputs at one time are in -- fused.py _walk_batch);
@@ -270,10 +314,34 @@ class FusedKernelTemplate:
                            n_attr_slots=n_slots)
 
     @staticmethod
+    def _merged_parts(parts: list, n_conns: int) -> list:
+        """_receive_source's parts, those of one receive hook (never two ports') whose code differs in float
+        constants alone (Brunel's J and -g J) as one: its body once, over all their connections, each such constant
+        picked by the link's connection -- not a copy of the body a variant, each run every step (their lanes hold
+        different links)."""
+        merged = []
+        while parts:
+            hook, body, attrs, times, conns, _ = parts[0]
+            alike, code = [parts[0]], (body, [])
+            for p in parts[1:]:
+                if conns is not None and p[0] is hook and p[2] == attrs and p[3] == times:
+                    tried = _lift_constants([q[1] for q in alike] + [p[1]])
+                    if tried is not None:
+                        alike, code = alike + [p], tried
+            parts = [p for p in parts if not any(p is q for q in alike)]
+            ranges = [q[4][0] for q in alike] if conns is not None else None
+            picks = [list(zip(ranges, sources)) for sources in code[1]]
+            if ranges is not None and sum(hi - lo for lo, hi in ranges) == n_conns:
+                ranges = None  # (every connection: no mask)
+            merged.append((hook, code[0], attrs, times, ranges, picks))
+        return merged
+
+    @staticmethod
     def _receive_source(name, state_attrs, parts, send=None, n_slots=1) -> str:
         """The receive function `name`: each part (hook, body, staged attrs -- slot a its a-th: w[a], or w with one
-        slot --, time names, connections [lo, hi) or None: every link) rooted at hit -- with connections, at the lanes whose link's connection id (srcword's
-        top byte) is in them -- then send (hook, body, time names, [connection ranges] or None: every link)."""
+        slot --, time names, connection ranges [lo, hi) or None: every link, constants picked by connection: _c<i>,
+        [(range, source)]) rooted at hit -- with ranges, at the lanes whose link's connection id (srcword's top
+        byte) is in them -- then send (hook, body, time names, [connection ranges] or None: every link)."""
         unpack = f"    ({', '.join(state_attrs)},) = state\n" if state_attrs else ""
         pack = f"    return ({', '.join(state_attrs)},)\n" if state_attrs else "    return state\n"
         signature = f"@gluon.jit\ndef {name}(state, hit, time, w, srcword, ectx, nodes):\n"
@@ -293,12 +361,17 @@ class FusedKernelTemplate:
         hooks = [p[0] for p in parts] + ([send[0]] if send else [])
         lines = [f"    \"\"\"The transpiled receive ({', '.join(h.function.__qualname__ for h in hooks)}), rooted at "
                  f"hit.\"\"\"\n", unpack]
-        if any(p[4] is not None for p in parts) or (send and send[3] is not None):
+        if any(p[4] is not None or p[5] for p in parts) or (send and send[3] is not None):
             lines.append("    v_conn = (srcword >> 24) & 0xFF  # (the link's connection: its variant's range)\n")
-        for hook, body, attrs_p, times, conns in parts:
-            lines.append(f"    # {hook.function.__qualname__}" + (f": connections [{conns[0]}, {conns[1]})\n"
-                                                                   if conns else "\n"))
-            lines.append(f"    is_target = {root(None if conns is None else [conns])}\n")
+        for hook, body, attrs_p, times, ranges, picks in parts:
+            lines.append(f"    # {hook.function.__qualname__}" + (
+                f": connections {', '.join(f'[{lo}, {hi})' for lo, hi in ranges)}\n" if ranges else "\n"))
+            lines.append(f"    is_target = {root(ranges)}\n")
+            for i, options in enumerate(picks):  # (a constant of its connection's: the last range's elsewhere)
+                pick = options[-1][1]
+                for (lo, hi), source in reversed(options[:-1]):
+                    pick = f"gl.where((v_conn >= {lo}) & (v_conn < {hi}), {source}, {pick})"
+                lines.append(f"    _c{i} = {pick}\n")
             lines += [f"    {USER_PREFIX}{t} = time\n" for t in times]
             for a, attr in enumerate(attrs_p):
                 lines.append(f"    edge_{attr} = {f'w[{a}]' if n_slots > 1 else 'w'}\n")

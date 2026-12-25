@@ -69,9 +69,9 @@ Nothing open.
   assigns (conn.weight = 0.2 on a plastic synapse) is one value shared by every link -- it needs that value in
   memory, read and written atomically by every delivery that updates it; today the kernel build raises
   (`Fabric.dynamic_scalars`, fused_template `_variants`). A scalar no hook assigns is a literal in the receive
-  code (2026-12-10: Brunel's J and -g J, test_scalar_weights.py -- bit for bit its per-link run); every distinct
-  value is a receive variant of its own (D-6: its own code), so past a few a per-connection value in the plan,
-  read by the record's connection, would keep one code for all.
+  code (2026-12-10: Brunel's J and -g J, test_scalar_weights.py -- bit for bit its per-link run); one port's
+  float values share its code, each picked by the link's connection (a select a value: past a few, a
+  per-connection value in the plan instead).
 - **[L] The kernel path, refactored once more** (after refactor B): the fused template and its walk have grown
   through D-6 / D-7 (variants, attr slots, references), the trace marks, the queues and owner lists -- many
   constexpr branches and parameters threaded through each function; restructured on the new front end's shapes.
@@ -150,7 +150,9 @@ Nothing open.
   (FusedKernel.conn_order), so the generated receive runs each variant's
   code masked to the lanes whose link's connection id -- the record's
   source word, kept in the inbox (fused.py SRC) -- is in its range: a
-  step's lanes hold different links, so every variant present runs. The
+  step's lanes hold different links, so every variant present runs --
+  one hook's that differ in float constants alone as one code, the
+  constants picked by connection (2026-12-25; two ports' never). The
   costs: code size and registers (every attr any variant touches stays
   live), the inbox's source words; one variant, none (the code as before).
   A per-delivery send runs after the variants whose receive writes what

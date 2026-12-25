@@ -12,6 +12,9 @@ kernel numbers them grouped by variant (A, C | B), each link's code chosen by it
 
 Through queues (one delay a connection: 0.3, 0.5, 0.4) and through the slotted ring (per-link delays): every
 source fires twice, at the start and halfway.
+
+And variants of one port that differ in their constants alone (scalar weights): one code, the constant picked by the
+link's connection -- two ports' never, however alike their code.
 """
 
 import pytest
@@ -53,6 +56,26 @@ class two_ports:
     def recv_right(self, time: n2.time, edge: n2.receives.edge, source: n2.receives.source):
         self.n_right += 1.0
         self.w_right += edge.weight
+
+
+@n2.node(receive={"left": "recv_left", "right": "recv_right"})
+class twin_ports:
+    """Two ports, their code the same."""
+
+    def __init__(self):
+        self.total: float = 0.0
+
+    def update(self, time: n2.time):
+        pass
+
+    def send(self, time: n2.time):
+        pass
+
+    def recv_left(self, time: n2.time, edge: n2.receives.edge, source: n2.receives.source):
+        self.total += edge.weight
+
+    def recv_right(self, time: n2.time, edge: n2.receives.edge, source: n2.receives.source):
+        self.total += edge.weight
 
 
 def _network(ring: str, seed=0):
@@ -121,3 +144,33 @@ def test_each_port_receives_its_own_connections(ring):
         assert float(n.sum()) > 500, port
         assert torch.equal(getattr(P, f"n_{port}").cpu().double(), n), port
         assert torch.allclose(getattr(P, f"w_{port}").cpu().double(), w, rtol=1e-5, atol=1e-4), port
+
+
+@pytest.mark.parametrize("delay", [0.3, None], ids=["queues", "slotted"])
+def test_one_port_s_constants_share_its_code_two_ports_never(delay):
+    torch.manual_seed(0)
+    weights = {"A": 1.0, "B": 2.0, "C": 4.0}  # (exact sums in any order)
+    sources = {name: commanded() * n for name, n in SIZES.items()}
+    P = twin_ports() * N
+    conns = {name: sources[name] >> static_synapse(weights[name]) @ port @ PD14_connection(0.1) >> P
+             for name, port in (("A", "left"), ("B", "right"), ("C", "left"))}
+    for conn in conns.values():
+        conn.delay = delay if delay else 0.2 + 0.1 * torch.randint(0, 5, conn.shape).float()
+    if not delay:
+        P.resolution = 0.1
+    fired = {name: torch.rand(n) < 0.4 for name, n in SIZES.items()}
+    for name, pop in sources.items():
+        pop.timestep = 0.1
+        pop.fire_now = fired[name].float()
+    P.network.step(2.0)
+    for pop in [*sources.values(), P]:
+        pop.check()
+    kernel = P.runtime.kernel
+    assert kernel.n_variants == 3 and kernel.conn_order == [0, 1, 2]
+    for name in ("_receive", "_receive1"):  # (left: A and C, its body once, their weights picked; right: its own)
+        code = kernel.source.split(f"def {name}(")[1].split("@gluon.jit")[0]
+        assert code.count("is_target = ") == 2 and code.count("_c0 = ") == 1 and "_c1" not in code
+        assert "1.0, 4.0)" in code and "+ 2.0" in code
+    want = sum(weights[name] * _links(conns[name], fired[name])[0] for name in SIZES)
+    assert float(want.sum()) > 1000
+    assert torch.equal(P.total.cpu().double(), want)

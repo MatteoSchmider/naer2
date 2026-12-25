@@ -854,22 +854,26 @@ def _merge_segments(rec_time, rec0, cell0, cur, nmv, dcls, cv, s_arr, m_t, m_src
 
 
 @gluon.jit
-def _unpack(f, m, base, n_take, s_off, m_t, m_lo, m_n, m_src, s_ltp, s_atp, STREAM: gl.constexpr,
-            GROUP_SIZE: gl.constexpr, STAGE_W: gl.constexpr, NA: gl.constexpr = 1, NUM_WARPS: gl.constexpr = 4,
-            ND: gl.constexpr = 1):
-    """Link f of a batch (its records' links side by side, from base): its target, weight, record (its index in
-    the block: its time word m_t's, _entry_time) and source word -- its record by a search over the records'
-    first links (s_off), its link the record's first + its place, its target from the connection's topology.
-    Its weight: its connection's attrs staged directly, ND of its block's NA slots (> 1: a tuple); and its link
-    (the rest's reference, with its source word: _gather_w)."""
-    fa = base + f
-    r = _search(s_off, fa, 0, n_take, STREAM)
-    link = m_lo.gather(r, 0) + (fa - s_off.gather(r, 0))
-    conn = m_src.gather(r, 0) >> 24
-    lt = s_ltp.gather(conn, 0).to(gl.pointer_type(gl.int32))
-    t = _target_in(gl.load(lt + _target_word(link, GROUP_SIZE), mask=m, other=0), link, GROUP_SIZE)
+def _link_at(fa, r, s_off, m_lo, m_src):
+    """Link fa of a block (its records' links side by side), of record r: its link (the record's first + its place)
+    and source word."""
+    return m_lo.gather(r, 0) + (fa - s_off.gather(r, 0)), m_src.gather(r, 0)
+
+
+@gluon.jit
+def _target_at(link, sw, m, s_ltp, GROUP_SIZE: gl.constexpr):
+    """A link's target, from its connection's topology."""
+    lt = s_ltp.gather(sw >> 24, 0).to(gl.pointer_type(gl.int32))
+    return _target_in(gl.load(lt + _target_word(link, GROUP_SIZE), mask=m, other=0), link, GROUP_SIZE)
+
+
+@gluon.jit
+def _attrs_at(link, sw, m, s_atp, STAGE_W: gl.constexpr, NA: gl.constexpr, NUM_WARPS: gl.constexpr,
+              ND: gl.constexpr):
+    """A link's weight: its connection's attrs staged directly, ND of its block's NA slots (> 1: a tuple; the rest
+    through its reference, its link and source word: _gather_w)."""
     if STAGE_W and ND > 0:  # (ND 0: every slot through the entry's reference -- loaded at receive)
-        atp = s_atp.gather(conn, 0)  # (0: the connection's receive reads no per-link attr -- another variant's does)
+        atp = s_atp.gather(sw >> 24, 0)  # (0: the connection's receive reads no per-link attr, another's does)
         S: gl.constexpr = NA if NA <= 2 else ((NA + 3) // 4) * 4  # (the block's stride: fused_template.attr_stride)
         blk = atp.to(gl.pointer_type(gl.float32)) + link * S  # (the link's block: its NA slots side by side)
         if ND == NA and NA > 1:  # (the whole block, vector loads: a row a lane -- blocks aligned to them)
@@ -882,18 +886,53 @@ def _unpack(f, m, base, n_take, s_off, m_t, m_lo, m_n, m_src, s_ltp, s_atp, STRE
                     ws = ws + (gl.load(blk + a, mask=m & (atp != 0), other=0.0),)
                 w = ws
     else:
-        w = gl.zeros_like(f).to(gl.float32)
-    return t, w, r, m_src.gather(r, 0), link
+        w = gl.zeros_like(link).to(gl.float32)
+    return w
 
 
 @gluon.jit
-def _walk_batch(n_take, m_t, m_src, m_lo, m_n, s_off, ib_w, ib_a, ib_t, b_cnt, b_start, b_tmp, b_kc, s_atp,
+def _unpack(f, m, base, n_take, s_off, m_lo, m_src, s_ltp, s_atp, STREAM: gl.constexpr, GROUP_SIZE: gl.constexpr,
+            STAGE_W: gl.constexpr, NA: gl.constexpr = 1, NUM_WARPS: gl.constexpr = 4, ND: gl.constexpr = 1):
+    """Link f of a batch (its records' links side by side, from base): its target, weight, record (its index in
+    the block: its time word m_t's, _entry_time), source word and link -- its record by a search over the records'
+    first links (s_off)."""
+    r = _search(s_off, base + f, 0, n_take, STREAM)
+    link, sw = _link_at(base + f, r, s_off, m_lo, m_src)
+    t = _target_at(link, sw, m, s_ltp, GROUP_SIZE)
+    return t, _attrs_at(link, sw, m, s_atp, STAGE_W, NA, NUM_WARPS, ND), r, sw, link
+
+
+@gluon.jit
+def _records_on(fa, r0, n_take, s_off, STREAM: gl.constexpr, NUM_WARPS: gl.constexpr, CARRY: gl.constexpr):
+    """The records of 32 consecutive links a warp (fa: a warp's lanes side by side), and r0 for its next 32.
+    CARRY: no search a link -- r0 the record of the warp's first one; the records starting within the 32 as bits
+    (one read of the 32 starts after r0's, a warp's reduction), a link's record r0 + the bits up to it. Two records
+    with one start would share a bit: only where every record has links (the queues': _append_segments takes no
+    empty segment, the merge no missing block). Else (a slot's: a record without its block has none) a search."""
+    if CARRY:
+        LV: gl.constexpr = gl.BlockedLayout([1], [32], [NUM_WARPS], [0])
+        j = gl.arange(0, 32 * NUM_WARPS, layout=LV) % 32
+        p = r0 + 1 + j
+        at = s_off.gather(gl.where(p < n_take, p, 0), 0) - (fa - j)  # (its start among the 32: 1 at least)
+        on = (p < n_take) & (at > 0) & (at <= 32)
+        bits = gl.reshape(gl.where(on, 1 << (at & 31), 0), [NUM_WARPS, 32])  # (bit 0: the next 32's first link)
+        word = gl.reshape(gl.zeros_like(bits) + gl.sum(bits, axis=1)[:, None], [32 * NUM_WARPS])
+        word = gl.convert_layout(word, LV)
+        r = r0 + _popcount(word & ((2 << j) - 1) & ~1)
+        r0 = r0 + _popcount(word)
+    else:
+        r = _search(s_off, fa, 0, n_take, STREAM)
+    return r, r0
+
+
+@gluon.jit
+def _walk_batch(n_take, m_t, m_src, m_lo, m_n, s_off, ib_w, ib_a, ib_t, b_cnt, k_t, b_tmp, b_kc, s_atp,
                 s_ltp, state, pend, pend_t, lane, mask, pid, ectx, RECEIVE: gl.constexpr, RECV1: gl.constexpr, SEND1: gl.constexpr,
                 GROUP_SIZE: gl.constexpr, STREAM: gl.constexpr, NUM_WARPS: gl.constexpr, STAGE_W: gl.constexpr,
                 OW: gl.constexpr, T_A: gl.constexpr, tk, LOG: gl.constexpr, ib_s, log_ptr, log_e,
                 log_cap, k_log, QL: gl.constexpr, U: gl.constexpr, SPT: gl.constexpr, trace=0, n_ev=0,
                 TRACE: gl.constexpr = 0, TRACE_CAP: gl.constexpr = 0, SRC: gl.constexpr = False, ib_x=0,
-                NA: gl.constexpr = 1, ND: gl.constexpr = 1, ib_l=0):
+                NA: gl.constexpr = 1, ND: gl.constexpr = 1, ib_l=0, CARRY: gl.constexpr = False):
     """A block's n_take records delivered (SPIKES.md: one delivery) -- in delivery order, m_t their time words
     (a record's time: T_A m_t + tk), their links a BATCH at a time: whole records, as many as QL - 32 links hold
     (the inboxes' last 32 entries the unused lanes' dump, a warp's lanes apart) -- a longer record split.
@@ -908,10 +947,12 @@ def _walk_batch(n_take, m_t, m_src, m_lo, m_n, s_off, ib_w, ib_a, ib_t, b_cnt, b
       owner spanning a thread's neurons or more (VEC: OW >= SPT) in blocks of U, entry k at
       (k // U) NO U + o U + k % U: the steps read U entries of a thread's owner at once (one LDS read a thread,
       a warp's a broadcast), then pick each in registers (the per-warp walk's reads);
-    - else (e.g. inboxes): each warp a contiguous quarter of the batch -- a count per (quarter, owner) (LDS
-      atomics), the lists' starts by a scan, each (quarter, owner)'s cursor; then each warp places its quarter
-      32 links at a time, a link at its cursor + its rank among its warp's 32 (_place); entry k of owner o at
-      its list's start + k, in link order.
+    - else (e.g. inboxes): each warp a contiguous quarter of the batch, 32 links at a time, twice -- first each
+      link's record (_records_on: CARRY, carried from link to link) and target (kept, k_t: loaded once), counted
+      per (quarter, owner) (LDS atomics); the lists' starts by a scan, each (quarter, owner)'s cursor; then each
+      link placed at its cursor + its rank among its warp's 32 (_place); entry k of owner o at its list's start
+      + k, in link order. Every link placed, the last quarter's cursors are the lists' ends, each the next one's
+      start: no buffers for the counts and starts.
     OW = 1: a neuron's inbox -- its inputs at one time received one by one, then its per-delivery send once
     (RECV1, SEND1); OW > 1: an owner's list of its neurons' links, each entry its target (ib_t), received and
     sent per entry (RECEIVE). state: the program's neuron layout (lane).
@@ -962,7 +1003,7 @@ def _walk_batch(n_take, m_t, m_src, m_lo, m_n, s_off, ib_w, ib_a, ib_t, b_cnt, b
             carry = gl.zeros([NO], gl.int32, layout=gl.SliceLayout(0, LH))
             for f0 in range(0, n_links, L):
                 f = f0 + fl
-                t, w, a, sw, lk = _unpack(f, f < n_links, base, n_take, s_off, m_t, m_lo, m_n, m_src, s_ltp, s_atp,
+                t, w, a, sw, lk = _unpack(f, f < n_links, base, n_take, s_off, m_lo, m_src, s_ltp, s_atp,
                                           STREAM, GROUP_SIZE, STAGE_W, NA, NUM_WARPS, ND)
                 m = (f < n_links) & (t >= 0)
                 o = gl.where(m, t // OW, -1)
@@ -995,26 +1036,28 @@ def _walk_batch(n_take, m_t, m_src, m_lo, m_n, s_off, ib_w, ib_a, ib_t, b_cnt, b
             kc = gl.arange(0, NUM_WARPS * GROUP_SIZE, layout=LV)
             b_kc.store(gl.zeros_like(kc))
             gl.barrier()
-            # 1. each (quarter, owner)'s links in the batch (a record without its block, lost: target -1, skipped)
-            for f0 in range(0, n_links, L):
-                f = f0 + fl
-                t, _w, _a, _s, _l = _unpack(f, f < n_links, base, n_take, s_off, m_t, m_lo, m_n, m_src, s_ltp, s_atp,
-                                        STREAM, GROUP_SIZE, False)
-                m = (f < n_links) & (t >= 0)
-                q = gl.zeros_like(f)  # (its quarter: compares, not a division by the runtime SEG)
-                for wq in gl.static_range(1, NUM_WARPS):
-                    q += (f >= wq * SEG).to(gl.int32)
-                b_kc.atomic_scatter_add(m.to(gl.int32), gl.where(m, q * GROUP_SIZE + t // OW, 0), 0)
+            # 1. each link's record and target -- kept, by its place in the batch: the only load of it -- and each
+            # (quarter, owner)'s links
+            wq = fl // 32
+            r0 = wq
+            if CARRY:  # (the record of each quarter's first link)
+                r0 = _search(s_off, base + wq * SEG, 0, n_take, STREAM)
+            for c0 in range(0, SEG, 32):
+                f = wq * SEG + c0 + fl % 32
+                m = f < n_links
+                r, r0 = _records_on(base + f, r0, n_take, s_off, STREAM, NUM_WARPS, CARRY)
+                link, sw = _link_at(base + f, r, s_off, m_lo, m_src)
+                t = _target_at(link, sw, m, s_ltp, GROUP_SIZE)
+                k_t.scatter(t.to(k_t.dtype), gl.where(m, f, QL - 32 + fl % 32), 0)
+                b_kc.atomic_scatter_add(m.to(gl.int32), gl.where(m, wq * GROUP_SIZE + t // OW, 0), 0)
             gl.barrier()
-            if TRACE >= 2:  # (the batch's links unpacked once: their targets loaded)
+            if TRACE >= 2:  # (the batch's targets loaded)
                 n_ev = mark(trace, n_ev, 24, n_links, TRACE_CAP)
-            # each owner's count and list start; each (quarter, owner)'s cursor: its start + the earlier quarters'
+            # each (quarter, owner)'s cursor: the owner's list start + the earlier quarters' links of it
             cnt = gl.zeros_like(gv)
             for wq in gl.static_range(NUM_WARPS):
                 cnt += b_kc.gather(wq * GROUP_SIZE + gv, 0)
             start = gl.cumsum(cnt, axis=0) - cnt
-            b_cnt.store(cnt)
-            b_start.store(start)
             depth = gl.max(cnt, axis=0)
             gl.barrier()
             cur = start
@@ -1024,19 +1067,21 @@ def _walk_batch(n_take, m_t, m_src, m_lo, m_n, s_off, ib_w, ib_a, ib_t, b_cnt, b
                 cur = cur + c_w
             gl.barrier()
             # 2. every link to its place in its owner's list, each warp its quarter in order
-            n_ev = _place(n_links, SEG, base, n_take, s_off, m_t, m_lo, m_n, m_src, s_ltp, s_atp, ib_w, ib_a, ib_t,
+            n_ev = _place(n_links, SEG, base, n_take, s_off, m_lo, m_src, k_t, s_atp, ib_w, ib_a, ib_t,
                           ib_s, b_tmp, b_kc, STREAM, GROUP_SIZE, NUM_WARPS, STAGE_W, OW, LOG, QL, TIMES,
-                          trace, n_ev, TRACE, TRACE_CAP, SRC, ib_x, NA, ND, ib_l)
-            if TRACE >= 2:  # (unpacked again, weights too, and placed: _place ends at a barrier)
+                          trace, n_ev, TRACE, TRACE_CAP, SRC, ib_x, NA, ND, ib_l, CARRY)
+            if TRACE >= 2:  # (their weights loaded, and placed: _place ends at a barrier)
                 n_ev = mark(trace, n_ev, 25, depth, TRACE_CAP)
         # 3. the steps (entry k of owner o: FEW, at k NO + o; else at its list's start + k)
         own = lane // OW
-        cnt_l = b_cnt.gather(own, 0)
         if FEW:
+            cnt_l = b_cnt.gather(own, 0)
             st_l = own
             SK: gl.constexpr = NO
-        else:
-            st_l = b_start.gather(own, 0)
+        else:  # (the last quarter's cursors, every link placed: each list's end, the next one's start)
+            ends_at: gl.constexpr = (NUM_WARPS - 1) * GROUP_SIZE
+            st_l = gl.where(own > 0, b_kc.gather(ends_at + gl.maximum(own - 1, 0), 0), 0)
+            cnt_l = b_kc.gather(ends_at + own, 0) - st_l
             SK: gl.constexpr = 1
         nodes = pid * GROUP_SIZE + lane
         if OW == 1 and SEND1 is not None:
@@ -1259,34 +1304,41 @@ def _rank_equal(key, b_tmp, b_kc, NK: gl.constexpr, NUM_WARPS: gl.constexpr):
 
 
 @gluon.jit
-def _place(n_links, SEG, base, n_take, s_off, m_t, m_lo, m_n, m_src, s_ltp, s_atp, ib_w, ib_a, ib_t, ib_s, b_tmp,
+def _place(n_links, SEG, base, n_take, s_off, m_lo, m_src, k_t, s_atp, ib_w, ib_a, ib_t, ib_s, b_tmp,
            b_kc, STREAM: gl.constexpr, GROUP_SIZE: gl.constexpr, NUM_WARPS: gl.constexpr, STAGE_W: gl.constexpr,
            OW: gl.constexpr, LOG: gl.constexpr, QL: gl.constexpr, TIMES: gl.constexpr, trace=0, n_ev=0,
            TRACE: gl.constexpr = 0, TRACE_CAP: gl.constexpr = 0, SRC: gl.constexpr = False, ib_x=0,
-           NA: gl.constexpr = 1, ND: gl.constexpr = 1, ib_l=0):
+           NA: gl.constexpr = 1, ND: gl.constexpr = 1, ib_l=0, CARRY: gl.constexpr = False):
     """_walk_batch's partition for many owners, its second pass: every link of the batch to its place in its
     owner's list -- each warp its quarter of the batch (SEG links: warp w's [w SEG, (w + 1) SEG)), 32 at a time
-    in order: a link's place its (warp, owner)'s cursor (b_kc: the owner's list start + the earlier quarters'
-    and chunks' links of it) + its rank among its warp's 32 (their keys compared: _rank_in_warp). No warp reads
-    another's keys or cursors: a barrier a chunk (against two ranking all lanes and two more for the running
-    counts before, 2026-12-03). Returns n_ev (TRACE >= 4: each chunk's loads, rank, placement stamped)."""
+    in order: a link's target kept by the first pass (k_t), its record as there (_records_on), its place its
+    (warp, owner)'s cursor (b_kc: the owner's list start + the earlier quarters' and chunks' links of it) + its
+    rank among its warp's 32 (their keys compared: _rank_in_warp). No warp reads another's keys or cursors: a
+    barrier a chunk (against two ranking all lanes and two more for the running counts before, 2026-12-03).
+    Returns n_ev (TRACE >= 4: each chunk's loads, rank, placement stamped)."""
     LV: gl.constexpr = gl.BlockedLayout([1], [32], [NUM_WARPS], [0])
     L: gl.constexpr = 32 * NUM_WARPS
     fl = gl.arange(0, L, layout=LV)
     wq = fl // 32
     f = wq * SEG + fl % 32
-    t, w, a, sw, lk = _unpack(f, f < n_links, base, n_take, s_off, m_t, m_lo, m_n, m_src, s_ltp, s_atp,
-                              STREAM, GROUP_SIZE, STAGE_W, NA, NUM_WARPS, ND)
+    r0 = wq
+    if CARRY:  # (the record of each quarter's first link: _records_on)
+        r0 = _search(s_off, base + wq * SEG, 0, n_take, STREAM)
+    a, r0 = _records_on(base + f, r0, n_take, s_off, STREAM, NUM_WARPS, CARRY)
+    lk, sw = _link_at(base + f, a, s_off, m_lo, m_src)
+    w = _attrs_at(lk, sw, f < n_links, s_atp, STAGE_W, NA, NUM_WARPS, ND)
     for c0 in range(0, SEG, 32):
-        # the next chunk's links unpacked first -- their loads in flight under this chunk's rank and placement
+        # the next chunk's weights first -- their loads in flight under this chunk's rank and placement
         f_n = f + 32
-        t_n, w_n, a_n, sw_n, lk_n = _unpack(f_n, (f_n < n_links) & (c0 + 32 < SEG), base, n_take, s_off, m_t, m_lo,
-                                            m_n, m_src, s_ltp, s_atp, STREAM, GROUP_SIZE, STAGE_W, NA, NUM_WARPS, ND)
+        a_n, r0 = _records_on(base + f_n, r0, n_take, s_off, STREAM, NUM_WARPS, CARRY)
+        lk_n, sw_n = _link_at(base + f_n, a_n, s_off, m_lo, m_src)
+        w_n = _attrs_at(lk_n, sw_n, (f_n < n_links) & (c0 + 32 < SEG), s_atp, STAGE_W, NA, NUM_WARPS, ND)
+        m = f < n_links
+        t = k_t.gather(gl.where(m, f, 0), 0).to(gl.int32)
         if TRACE >= 4:
             t = pin(t)
             w = pin(w)
             n_ev = mark(trace, n_ev, 28, 0, TRACE_CAP)
-        m = (f < n_links) & (t >= 0)
         kq = gl.where(m, wq * GROUP_SIZE + t // OW, 0)  # (its warp's cursor for its owner)
         within = _rank_in_warp(gl.where(m, t // OW, -1 - fl), b_tmp, NUM_WARPS)  # (unused: a key of its own)
         if TRACE >= 4:
@@ -1305,7 +1357,7 @@ def _place(n_links, SEG, base, n_take, s_off, m_t, m_lo, m_n, m_src, s_ltp, s_at
         b_kc.atomic_scatter_add(m.to(gl.int32), kq, 0)  # (its warp's cursors on: read above, by its own lanes)
         if TRACE >= 4:
             n_ev = mark(trace, n_ev, 30, 0, TRACE_CAP)
-        f, t, w, a, sw, lk = f_n, t_n, w_n, a_n, sw_n, lk_n
+        f, w, a, sw, lk = f_n, w_n, a_n, sw_n, lk_n
     gl.barrier()  # (every entry placed before the steps read them)
     return n_ev
 
@@ -1532,46 +1584,55 @@ def _pull(pid, n_groups, plan, n_conns, ring, wmark_ptr, oflags, ctl, k_lo, slot
     m_base = 8 * SK + SK * G1 + 2 * SK * G1 * hcap + 1
     node_addr = hbuf + 4 * (m_base + j_of * G1 * hcap).to(gl.int64)
     time_addr = hbuf + 4 * (m_base + SK * G1 * hcap + j_of * G1 * hcap).to(gl.int64)
-    n_spk = gl.where(fresh, mcnt, 0)  # (loaded first thing: _pull_headers)
-    # the stream: the fresh runs in (earliest e, pair) order -- (earliest e, connection, run id) order: one
-    # connection's runs never share an earliest e (their windows apart) -- each run's place in it and its first
-    # spike, the e-groups (the runs sharing an earliest e) one after another, each the least after the last: a
-    # scan each (a uniform round: one), its spikes and runs packed in one word (spikes << 32 | runs). The rest:
-    # past the fresh runs (the stream's search never reaches them).
-    ek = gl.where(fresh, early, float("inf"))
-    cj = gl.arange(0, MAX_CJ, layout=LV)
-    order = gl.maximum(cj, n_runs)
-    first = gl.zeros_like(cj)
-    acc = gl.to_tensor(0).to(gl.int64)  # the e-groups' before
-    e0 = gl.min(ek, axis=0)
-    while e0 < float("inf"):
-        in_g = ek == e0
-        v = gl.where(in_g, (n_spk.to(gl.int64) << 32) | 1, 0)
-        before = acc + gl.cumsum(v, axis=0) - v
-        order = gl.where(in_g, (before & 0xFFFFFFFF).to(gl.int32), order)
-        first = gl.where(in_g, (before >> 32).to(gl.int32), first)
-        acc = acc + gl.sum(v, axis=0)
-        e0 = gl.min(gl.where(ek > e0, ek, float("inf")), axis=0)
-    n_tot = (acc >> 32).to(gl.int32)
-    wmark = gl.load(wmark_ptr + pid)
     # per (connection, slot) pair, everything a spike's decode needs, as read-only LDS tables: a
     # spike looks its pair's values up directly (no barriers, no layout conversions per block)
-    # (the plan's per-pair values: loaded first thing, _pull_headers)
+    # (the plan's per-pair values: loaded first thing, _pull_headers) -- written first, not held in registers
+    # through the stream's order
     tb_j, nsrc_j, nseg_j, nbkt_w, dbuf_j, dpairs_j, dwords_j = topo
     nbkt_j, ocode_j = nbkt_w & 0xFFFFFF, nbkt_w >> 24  # (the plan's word: its offsets' width code << 24, FusedPlan)
     _j_offs, j_bkt, j_off, j_mean = topology_ptrs(tb_j.to(gl.pointer_type(gl.int32)), nsrc_j, nseg_j, nbkt_j)
     j_doffs, j_dfirst, j_dwords = directory_ptrs(dbuf_j.to(gl.pointer_type(gl.int32)), nsrc_j, dpairs_j)
     tab_node = _table(node_addr, SM)
     tab_time = _table(time_addr, SM)
-    tab_wend = _table(gl.where(hG > 0, float("inf"), wend), SM)  # (inf: a non-uniform source, no contract)
     tab_off = _table(j_off.to(gl.int64) | ocode_j.to(gl.int64), SM)  # (the offsets' words | their width code)
-    # the segments' buckets: their words' address, its low bit set where two bytes a bucket (past 256)
-    tab_gb = _table(j_bkt.to(gl.int64) | (nbkt_j > 256).to(gl.int64), SM)
-    tab_mean = _table(j_mean.to(gl.int64), SM)
+    if not QUEUES:  # (a queue takes every spike, one segment each: no contract, no buckets)
+        tab_wend = _table(gl.where(hG > 0, float("inf"), wend), SM)  # (inf: a non-uniform source, no contract)
+        # the segments' buckets: their words' address, its low bit set where two bytes a bucket (past 256)
+        tab_gb = _table(j_bkt.to(gl.int64) | (nbkt_j > 256).to(gl.int64), SM)
+        tab_mean = _table(j_mean.to(gl.int64), SM)
     tab_doffs = _table(j_doffs.to(gl.int64), SM)
     tab_dfirst = _table(j_dfirst.to(gl.int64), SM)
     tab_dwords = _table(j_dwords.to(gl.int64), SM)
     tab_W = _table(dwords_j, SM)
+    n_spk = gl.where(fresh, mcnt, 0)  # (loaded first thing: _pull_headers)
+    # the stream: the fresh runs in (earliest e, pair) order -- (earliest e, connection, run id) order: one
+    # connection's runs never share an earliest e (their windows apart) -- each run's place in it and its first
+    # spike. All at one e (a uniform round): one scan, its spikes and runs packed in one word (spikes << 32 | runs);
+    # else the runs before each and their spikes, by comparison with every run (in LDS). No scan or reduction inside
+    # a data-dependent loop or branch (a scan an e-group until 2026-12-25): each gets a fallback for a diverged warp
+    # (ptxas), and Brunel's kernel then 161 registers for 128 -- 3 programs a multiprocessor for 4.
+    # The rest: past the fresh runs (the stream's search never reaches them).
+    ek = gl.where(fresh, early, float("inf"))
+    cj = gl.arange(0, MAX_CJ, layout=LV)
+    v = gl.where(fresh, (n_spk.to(gl.int64) << 32) | 1, 0)
+    before = gl.cumsum(v, axis=0) - v
+    place = (before & 0xFFFFFFFF).to(gl.int32)
+    first = (before >> 32).to(gl.int32)
+    n_tot = gl.sum(n_spk, axis=0)
+    if gl.min(ek, axis=0) < gl.max(gl.where(fresh, early, float("-inf")), axis=0):
+        s_ek = _table(ek, SM)
+        s_nspk = _table(n_spk, SM)
+        gl.barrier()
+        place = gl.zeros_like(cj)
+        first = gl.zeros_like(cj)
+        for j in range(0, n_conns * KP):
+            at = gl.zeros_like(cj) + j
+            ek_j = s_ek.gather(at, 0)
+            is_before = (ek_j < ek) | ((ek_j == ek) & (at < cj))
+            place += (is_before & (ek_j < float("inf"))).to(gl.int32)
+            first += gl.where(is_before, s_nspk.gather(at, 0), 0)  # (no fresh run: no spikes)
+    order = gl.where(fresh, place, gl.maximum(cj, n_runs))
+    wmark = gl.load(wmark_ptr + pid)
     # in stream order: each run's first spike and its pair
     tab_first = gl.allocate_shared_memory(gl.int32, [MAX_CJ], SM)
     tab_pair = gl.allocate_shared_memory(gl.int32, [MAX_CJ], SM)
@@ -1767,9 +1828,17 @@ def _deliver(state, pid, n_groups, plan, n_conns, ring, k_lo, k_hi, offs, lane, 
     # (an entry's record in the block, a byte: _entry_time)
     gl.static_assert(STREAM <= 256, "a block's records index a byte (ib_a)")
     ib_a = gl.allocate_shared_memory(gl.uint8, [QL], SM)
-    b_cnt = gl.allocate_shared_memory(gl.int32, [GROUP_SIZE], SM)
-    b_start = gl.allocate_shared_memory(gl.int32, [GROUP_SIZE], SM)
     b_tmp = gl.allocate_shared_memory(gl.int32, [32 * NUM_WARPS], SM)
+    # few owners: their counts; many: a batch's targets by link (k_t), the counts read off the cursors (b_kc)
+    if GROUP_SIZE // OW <= 16:
+        b_cnt = gl.allocate_shared_memory(gl.int32, [GROUP_SIZE], SM)
+        k_t = b_tmp  # placeholder, never touched
+    else:
+        b_cnt = b_tmp  # placeholder, never touched
+        if GROUP_SIZE <= 256:
+            k_t = gl.allocate_shared_memory(gl.uint8, [QL], SM)
+        else:
+            k_t = gl.allocate_shared_memory(gl.uint16, [QL], SM)
     # many owners: _rank_equal's counts per warp and owner (_place); QUEUES: the merge's candidates' arrivals per
     # queue (s_arr) -- ONE buffer, never live at once (the merge writes all of s_arr first and reads it only
     # itself, a barrier at its end; the walk's ranks come after, a barrier after the walk): Brunel's delivery 4 KiB
@@ -1820,10 +1889,11 @@ def _deliver(state, pid, n_groups, plan, n_conns, ring, k_lo, k_hi, offs, lane, 
             if TRACE:
                 n_ev = mark(trace, n_ev, 5, nq, TRACE_CAP)
             state, pend, pend_t, n_ev = _walk_batch(
-                                nq, m_t, m_src, m_lo, m_n, s_off, ib_w, ib_a, ib_t, b_cnt, b_start, b_tmp,
+                                nq, m_t, m_src, m_lo, m_n, s_off, ib_w, ib_a, ib_t, b_cnt, k_t, b_tmp,
                                 b_kc, s_atp, s_ltp, state, pend, pend_t, lane, mask, pid, ectx, RECEIVE, RECV1, SEND1, GROUP_SIZE,
                                 STREAM, NUM_WARPS, STAGE_W, OW, 1.0, 0.0, LOG, ib_s, log_ptr, log_e,
-                                log_cap, k_lo, QL, U, SPT, trace, n_ev, TRACE, TRACE_CAP, SRC, ib_x, NA, ND, ib_l)
+                                log_cap, k_lo, QL, U, SPT, trace, n_ev, TRACE, TRACE_CAP, SRC, ib_x, NA, ND, ib_l,
+                                True)  # (CARRY: a queue's records all have links)
             if TRACE:
                 n_ev = mark(trace, n_ev, 6, nq, TRACE_CAP)
             gl.barrier()
@@ -1857,7 +1927,7 @@ def _deliver(state, pid, n_groups, plan, n_conns, ring, k_lo, k_hi, offs, lane, 
                 if TRACE:
                     n_ev = mark(trace, n_ev, 5, nq, TRACE_CAP)
                 state, pend, pend_t, n_ev = _walk_batch(
-                                    nq, m_t, m_src, m_lo, m_n, s_off, ib_w, ib_a, ib_t, b_cnt, b_start,
+                                    nq, m_t, m_src, m_lo, m_n, s_off, ib_w, ib_a, ib_t, b_cnt, k_t,
                                     b_tmp, b_kc, s_atp, s_ltp, state, pend, pend_t, lane, mask, pid, ectx, RECEIVE, RECV1, SEND1,
                                     GROUP_SIZE, STREAM, NUM_WARPS, STAGE_W, OW, T_A, tk, LOG, ib_s, log_ptr,
                                     log_e, log_cap, k, QL, U, SPT, trace, n_ev, TRACE, TRACE_CAP, SRC, ib_x, NA, ND, ib_l)
@@ -1950,16 +2020,18 @@ def _emit_delivered(fire, t, nodes, ectx):
     gl.static_assert(len(fire.shape) == 1, "spikes inside delivery: the queues' batch walk only")
     p_count, h_count, h_min, h_node, h_time, h_overflow, hist_cap = ectx
     # (per lane, masked: no block-wide reduction -- it runs per step of the walk, firing lanes are rare, and a
-    # lane that doesn't fire issues its atomics predicated off)
+    # lane that doesn't fire issues its atomics predicated off. Relaxed: only atomic -- the run's close orders the
+    # region before its merge, _merge_if_last. The default, acq_rel, puts barriers around each on AMD, outside the
+    # mask: ~10 a step, spikes or none, 2026-12-25)
     zero1 = gl.zeros_like(fire.to(gl.int32))
-    pos1 = gl.atomic_add(p_count + zero1, 1, mask=fire)
-    gl.atomic_add(h_count + zero1, 1, mask=fire)
+    pos1 = gl.atomic_add(p_count + zero1, 1, mask=fire, sem="relaxed")
+    gl.atomic_add(h_count + zero1, 1, mask=fire, sem="relaxed")
     put1 = fire & (pos1 < hist_cap)
     tt1 = t + gl.zeros_like(zero1.to(gl.float32))
     gl.store(h_node + pos1, nodes, mask=put1)
     gl.store(h_time + pos1, tt1, mask=put1)
-    gl.atomic_min(h_min + zero1, tt1, mask=put1)
-    gl.atomic_max(h_overflow + zero1, 1, mask=fire & (pos1 >= hist_cap))
+    gl.atomic_min(h_min + zero1, tt1, mask=put1, sem="relaxed")
+    gl.atomic_max(h_overflow + zero1, 1, mask=fire & (pos1 >= hist_cap), sem="relaxed")
 
 
 @gluon.jit

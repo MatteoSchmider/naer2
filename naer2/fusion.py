@@ -30,9 +30,7 @@ concurrently (Executor.launch_round).
 
 import importlib.util
 
-import torch
-
-from .sim.runtime import _direct_launch
+from .sim.runtime import _direct_launch, compile_options
 from .transpiler.templates.fused_template import CONSTEXPRS, DO_NOT_SPECIALIZE, FIXED_ARGS, USER_PREFIX, module_path
 
 
@@ -137,9 +135,12 @@ def fused_round(
             return launch
         kw = {f"p{i}_{c}": key[i * len(CONSTEXPRS) + j]
               for i in range(len(self.runtimes)) for j, c in enumerate(CONSTEXPRS)}
-        opts = {"waves_per_eu": self.waves_per_eu} if torch.version.hip else (
-            {"maxnreg": self.maxnreg} if self.maxnreg else {})
-        compiled = self.kernel.warmup(*args, **kw, num_warps=self.num_warps, grid=(self.n_programs,), **opts)
+
+        def compile(opts):
+            return self.kernel.warmup(*args, **kw, num_warps=self.num_warps, grid=(self.n_programs,), **opts)
+
+        compiled = compile(compile_options(compile, self.n_programs, self.waves_per_eu, self.maxnreg,
+                                           self.runtimes[0].device))
         self.compiled = compiled  # (the last compiled variant: its registers, shared memory -- tools)
         launch = _direct_launch(compiled, self.n_programs, key)
         if aligned:  # (its specialization: what every aligned call meets)

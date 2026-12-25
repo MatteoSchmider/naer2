@@ -38,6 +38,7 @@ selects the compiled variant and dropped when the buffers change.
 """
 
 import contextlib
+import ctypes
 import math
 
 import torch
@@ -71,6 +72,82 @@ def _direct_launch(kernel, n_programs, consts):
     return launch
 
 
+def _memory_halves(props) -> int:
+    """The parts a multiprocessor's shared memory comes in, each as large as the device properties say, a program's
+    within one: 2 on AMD's RDNA (gfx10 on: a work-group processor, two compute units' 64 KiB -- the driver counts
+    one; measured on the 780M: tools/experiments/occupancy_lds.py), else 1."""
+    return 2 if torch.version.hip and props.major >= 10 else 1
+
+
+def _resident(compiled, props) -> int:
+    """The programs of a compiled kernel resident at once on one multiprocessor: the driver's own count --
+    registers, threads and shared memory with what it reserves a program, which a quotient of the sizes misses."""
+    compiled.run  # (loads the kernel, if it isn't yet: its function, registers and spills are there only then)
+    if torch.version.hip:
+        from triton.backends.amd.driver import _get_path_to_hip_runtime_dylib
+        query = ctypes.CDLL(_get_path_to_hip_runtime_dylib()).hipModuleOccupancyMaxActiveBlocksPerMultiprocessor
+    else:
+        query = ctypes.CDLL("libcuda.so.1").cuOccupancyMaxActiveBlocksPerMultiprocessor
+
+    def count(shared):
+        n = ctypes.c_int(0)
+        error = query(ctypes.byref(n), ctypes.c_void_p(compiled.function),
+                      compiled.metadata.num_warps * props.warp_size, ctypes.c_size_t(shared))
+        if error:
+            raise RuntimeError(f"the driver's count of resident programs: error {error}")
+        return n.value
+
+    halves = _memory_halves(props)
+    fit = halves * count(compiled.metadata.shared)
+    return fit if halves == 1 else min(fit, count(0))  # (0: the registers and threads alone, not halved)
+
+
+def _options_for(resident: int, num_warps: int, props) -> dict | None:
+    """The compile options that leave each thread the registers it has with so many programs resident on a
+    multiprocessor (None: more than it can hold): its warps spread over 4 schedulers, each its own registers --
+    AMD's SIMDs, NVIDIA's partitions. AMD: the waves a SIMD; NVIDIA: the registers a thread."""
+    warps = -(-resident * num_warps // 4)
+    if warps * 4 * props.warp_size > props.max_threads_per_multi_processor:
+        return None
+    if torch.version.hip:
+        return {"waves_per_eu": warps}
+    cap = props.regs_per_multiprocessor // (4 * warps * props.warp_size) // 8 * 8  # (given out in units of 8)
+    return {"maxnreg": cap} if cap >= 16 else None  # (16: ptxas' least)
+
+
+def compile_options(compile, n_programs: int, waves_per_eu: int, maxnreg: int | None, device) -> dict:
+    """The backend's compile options of a kernel launched as n_programs programs. compile(options): the kernel
+    compiled with them, nothing launched (Triton's warmup: cached).
+
+    waves_per_eu (AMD) or maxnreg (NVIDIA) where set. Else fewer registers only where they make room for free: a
+    compiler may allocate more than a kernel needs (ptxas, Brunel: 128 or 160 on small changes -- 4 programs a
+    multiprocessor of the 4090 or 3). So where the programs don't all fit on this device at once and registers are
+    what limits them, the kernel is compiled again for one more program a multiprocessor, and that one taken if
+    more do fit and it spills no more -- repeated while it helps. What fits is asked of the device at hand: a small
+    one, holding few programs, gets further than a large one, where they may all fit as compiled."""
+    if device.type != "cuda":
+        return {}
+    if torch.version.hip and waves_per_eu:
+        return {"waves_per_eu": waves_per_eu}
+    if not torch.version.hip and maxnreg:
+        return {"maxnreg": maxnreg}
+    props = torch.cuda.get_device_properties(device)
+    options: dict = {}
+    best = compile(options)
+    fit = _resident(best, props)
+    in_memory = _memory_halves(props) * (props.shared_memory_per_multiprocessor // max(best.metadata.shared, 1))
+    while 0 < fit < in_memory and fit * props.multi_processor_count < n_programs:
+        tighter = _options_for(fit + 1, best.metadata.num_warps, props)
+        if tighter is None:
+            break
+        other = compile(tighter)
+        room = _resident(other, props)
+        if other.n_spills > best.n_spills or room <= fit:
+            break
+        options, best, fit = tighter, other, room
+    return options
+
+
 def _warp_cap(device) -> int:
     """The most warps a program gets by default: 4, on every device for now (a per-device choice -- an
     autotuning at startup -- is a later feature, TODO.md). Measured: PD14 at G=256 replayed from captured
@@ -79,8 +156,6 @@ def _warp_cap(device) -> int:
     the 780M ~425 us stepped at 4 against ~470 at 8. The RX 6600 (14 WGPs) was faster at 8 when stepped
     (~280 us a round against ~465 at 4, host-bound): its loss, until the warps are chosen per device."""
     return 4
-
-
 
 
 class PopulationRuntime:
@@ -112,14 +187,14 @@ class PopulationRuntime:
         # delivery's owner lists (fused.py _walk_batch, SPIKES.md: one delivery): the neurons sharing one list, a
         # power of 2 up to a warp's; None: the layout's default (_owner_width)
         self.owner_width: int | None = None
-        self.waves_per_eu = 0
+        self.waves_per_eu = 0  # AMD: waves a SIMD the registers are allocated for (0: compile_options)
         self.max_warps: int | None = None  # a program's warps at most (None: the device's cap, _warp_cap)
         # per-link attr slots staged in the inbox (D-7) -- every one, or none: only each entry's reference, the
         # slots loaded through it at receive; None: every one where the program fits the device's shared memory,
         # else references (connect: _direct_slots)
         self.direct_slots: int | None = None
         self._nd = 1
-        self.maxnreg: int | None = None  # NVIDIA: registers per thread at most (None: the compiler's choice)
+        self.maxnreg: int | None = None  # NVIDIA: registers per thread at most (None: compile_options)
         self.seed = 0  # random.*'s stream (the population's own seed: Population.seed)
         self.trace = None
         self.overrun = torch.zeros(1, device=self.device, dtype=torch.int32)
@@ -247,12 +322,12 @@ class PopulationRuntime:
             launch(args, stream.cuda_stream if stream is not None else None)
         else:
             consts = self.constexprs(num_warps)
-            # waves_per_eu: an AMD backend option (the CUDA backend rejects it)
-            # maxnreg: the NVIDIA backend's (fewer registers: more programs resident, maybe spills)
-            amd = {"waves_per_eu": self.waves_per_eu} if torch.version.hip else (
-                {"maxnreg": self.maxnreg} if self.maxnreg else {})
+            options = compile_options(
+                lambda opts: self.kernel.kernel.warmup(*args, **consts, num_warps=num_warps, grid=(self.n_groups,),
+                                                       **opts),
+                self.n_groups, self.waves_per_eu, self.maxnreg, self.device)
             with torch.cuda.stream(stream) if stream is not None else contextlib.nullcontext():
-                compiled = self.kernel.kernel[(self.n_groups,)](*args, **consts, num_warps=num_warps, **amd)
+                compiled = self.kernel.kernel[(self.n_groups,)](*args, **consts, num_warps=num_warps, **options)
             if aligned:
                 self._launchers[key] = _direct_launch(compiled, self.n_groups,
                                                       tuple(consts[c] for c in self._constexpr_names))
