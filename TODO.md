@@ -28,10 +28,10 @@ hours, **M** a day or two, **L** a project of its own.
 
 ## 2. Before refactor B -- designed on paper
 
-- **[M] Edge values and edge forward**, one design: what an edge attr can be (a constant, one value shared by every
-  link, a value per link), who holds it before and after the runtime is built, how it is read back and assigned, and
-  how a forward hook reads and writes it on link lanes while staging (D-8, D-9, scalar dynamic attrs; D-10 and D-11
-  not ruled out by it). The implementation comes after the refactor (section 4).
+- **[M] Edge values and edge forward**: prototyped in `toys/edge_values.py`, to be integrated -- a value's type
+  (constant, per link, a rule drawn at the build, a formula computed in the kernel) decides what it does, one
+  interface; forward is generated as the first part of receive. One value shared by every link is put off. The
+  implementation comes with and after the refactor (section 4).
 - **[M] The pattern interface**, one and batched -- `pattern(rows, source_region, target_region, rng) -> (counts, flat
   indices)` for a batch of rows (per source; `rows = "target"` where a pattern is per target, e.g. a fixed in-degree:
   the builder turns it around, a count and a scatter), `rng` counter-based by row (a row's links whatever the batching
@@ -52,9 +52,10 @@ hours, **M** a day or two, **L** a project of its own.
   way); the canonical topology chunked by source ranges (the simulation build is already). PD14's first captured
   window ~10 s (the fused compile).
 - **[M each] Edge hooks and the rest of the gaps**:
-  - `test_gap_edge_forward` -- edge forward on link lanes while staging, with D-8's limitation; `random.*` there
-    must draw by the link, not the neuron lane (RandomLoweringTransformer's `offs`)
-  - `test_gap_edge_forward_destination` -- D-9
+  - `test_gap_edge_forward` -- forward as the first part of receive (`toys/edge_values.py`), the attrs it assigns
+    stored back to the link; `random.*` there must draw by the link, not the neuron lane (RandomLoweringTransformer's
+    `offs`)
+  - `test_gap_edge_forward_destination` -- D-9, with it
   - `test_gap_source_attrs` -- D-10
   - `test_gap_edge_backward` -- D-11 (a reverse topology)
   - `test_gap_coverage_network_generates[C/D]` -- the coverage network through edge forward and D-10
@@ -122,8 +123,8 @@ hours, **M** a day or two, **L** a project of its own.
   so every variant present runs. Variants of one hook that differ in float constants alone are one code, the
   constants picked by connection; two ports are never merged. The costs: code size, registers (every attr any
   variant touches stays live), the source words; one variant costs nothing. A per-delivery send runs after the
-  variants whose receive writes what it reads. Forward hooks (still a gap) will run on link lanes while staging,
-  masked likewise.
+  variants whose receive writes what it reads. Forward hooks (still a gap) will be the first part of
+  their variants' receive.
 - **D-7 per-link attrs as one block per link** (test_per_link_attrs.py, test_pd14_split.py): a kernel reads NA attrs
   a link -- the most any variant's receive reads --, slot a its connection's a-th (in name order; receive gets w, or
   w[a]). A link's attrs are contiguous ([n_links, stride]: NA, padded to a multiple of 4 past two, 16-byte aligned),
@@ -132,11 +133,11 @@ hours, **M** a day or two, **L** a project of its own.
   PopulationRuntime._direct_slots, Population.attr_direct to choose. References are always slower (4090, 2026-12-06,
   PD14 split in 2 / 4 / 10 attrs: staged 20.3 / 22.4 / 49.0 us a round, referenced 35.7 / 41.5 / 55.4): each walk
   step waits out its entry's loads, which neither a prefetch nor vector loads change.
-- **D-8 limitation, documented in the code:** one link twice in one stream block (its source spiking in two runs
-  taken in together) is read by both lanes before either stores -- the later works on a stale value, the last store
-  wins.
-- **D-9 gap:** forward's `destination.x` (the target neuron's state) -- the link's target is known while staging,
-  its state in scope in the walk.
+- **D-8 one link twice in one batch** (its source spiking in two runs taken in together): both deliveries are the same
+  neuron's, so its lane makes them in order -- exact as long as an attr forward assigns is read at its step, not
+  staged before (the reference path; what that costs: to be measured, D-7).
+- **D-9 forward's `destination.x`** is receive's `self.x`: forward runs just before receive, on the target's lane, its
+  state in scope (a gap until forward is integrated).
 - **D-10 `source.x` unsupported for now**: read at delivery it is a later value than at emission in the pull model; a
   real solution (e.g. carried with the spike) later. Edge hooks writing `source.x` / `destination.x` stay
   unsupported.
