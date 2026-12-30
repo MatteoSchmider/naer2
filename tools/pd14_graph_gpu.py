@@ -154,7 +154,7 @@ print(f"{torch.cuda.get_device_name(0)} G={G} warps={nw} maxnreg={MAXNREG}: grap
       f"{gpu[len(gpu) // 2]:.1f} us/round (min {gpu[0]:.1f}), wall {wall:.0f} us/round; registers {regs}, "
       f"spills {spills}; captures {net.executor.captures}{timed_extra}")
 
-if "--trace" in sys.argv:  # one stepped round against one replayed round, traced inside the kernels
+if "--trace" in sys.argv:  # single rounds traced inside the kernels (by step(0.1) and by step(rounds=1))
     import statistics
     import subprocess
 

@@ -9,8 +9,7 @@ class ed_relay:
     Population.timestep), never from an "every sub-step" default. receive
     just counts deliveries; send is a no-op (this node never fires on its
     own, only in response to what it receives, and nothing here even does
-    that -- it exists purely to exercise scheduling, see
-    test_population_timestep.py / test_mixed_scheduling.py)."""
+    that -- it exists purely to exercise scheduling)."""
 
     def __init__(self):
         self.count: float = 0.0

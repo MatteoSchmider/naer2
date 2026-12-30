@@ -15,8 +15,8 @@ in one region per producing program (G programs, R spikes each):
   time   [K, G R] their emission times e (float32)
   overflow [1]    a program emitted more than R spikes in a run
   merged [K, G R] node, then [K, G R] time: the run's spikes in (e, node)
-                  order, merged by its last program (a non-uniform producer:
-                  SPIKES.md, a source run sorted once; fused.py _merge_run)
+                  order, made by its last program (SPIKES.md, a source run
+                  sorted once; fused.py _merge_if_last)
   scratch [2 G R] the merge's (one run at a time)
 Every program writes only its own region and count (no program waiting on
 another), its spikes in the order it emitted them; the run's last program
@@ -24,9 +24,7 @@ merges the regions into the merged list, (e, node) order -- the same whatever
 the programs' timing. A consumer reads the merged list (SPIKES.md: a source
 run sorted once). A uniform producer (every spike at its window's start, PD14:
 each region in lane order, a site after another) has its regions concatenated
-in program order instead -- node order, no merge needed (2026-12-04: before,
-one flat list placed by atomics, its consumers' sums in a different order
-every run).
+in program order instead -- node order, no merge needed.
 
 Visibility: a run's spikes become visible from the next round on -- a
 consumer takes a slot only if it is tagged with an earlier round than its
@@ -74,7 +72,7 @@ def history_ptrs(buf, slot, K, G, R):
 
 @triton.jit
 def history_merged(buf, slot, K, G, R):
-    """A non-uniform history's merged run (see the module docstring) for one slot: the programs-done count and the
+    """A history's merged run (see the module docstring) for one slot: the programs-done count and the
     merged spikes' count (header words 5, 6), the merged node and time lists, the merge's scratch (node, time)."""
     hdr = buf + 8 * slot
     base = buf + 8 * K + K * G + 2 * K * G * R + 1
@@ -101,8 +99,7 @@ class EmissionHistory:
         self.K, self.uniform = depth, uniform
         self.G = -(-n_neurons // group_size) if n_neurons else 1
         # (any size: a region keeps its program's emission order -- the run's merge orders it, its last program's,
-        # fused.py _merge_if_last; until 2026-12-04 each region was sorted in shared memory first, at most 4 x the
-        # group size, a step left over from the consumers' merge)
+        # fused.py _merge_if_last)
         self.R = -(-cap // self.G) if cap else min(group_size, max(n_neurons, 1))
         self.cap = self.G * self.R
         K, G, c = self.K, self.G, self.cap

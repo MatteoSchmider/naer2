@@ -17,43 +17,42 @@ test/fused_reference.py, the reference) calls
   _emit_spikes(fires, e)      one n2.spike() site's spikes into the history,
                               then _emit_close() once
 
- Intake is PULLED: every program takes in its own group's entries
+Intake is PULLED: every program takes in its own group's entries
 itself, so no program depends on another within the launch (a push intake
 appending into any group's ring would need a grid-wide barrier before
 delivery).
 
 Per program (group g):
-  1. pull intake: for every incoming connection, the runs of its source
-     since this consumer last read it (naer2/history.py: slots
-     tagged with an earlier round, run id past the last-read id); per spike
-     g's segments among the source's (sorted by (group, bucket)) through
-     the topology's group directory, every link of them one 16-byte record
-     (e, source word, link index, target) in its slot's run of g's ring
-     (naer2/ring.py: past the blocks a run holds, into its cell's overflow
-     log, moved into new blocks after the pull's last barrier -- see "the
-     ring's arenas" below). One stream over every fresh run, in (earliest e,
-     connection, run id) order, in blocks of spikes (each spike's run and
-     its connection's pointers from read-only LDS tables), a record per
-     segment (_pull): its slot by its arrival, or (every incoming
-     connection one delay value) its connection's queue -- any sources.
-  2. delivery: the due slots of g's ring in slot order, straight from the
-     link records: STREAM records at a time, each one 128-bit load, its
-     fields staged flat in LDS, walked U links per broadcast LDS read, every
-     link received in order by its target lane (the scalar receive: lanes
-     compare against the link's target, no cross-lane traffic); a
-     delivered slot's blocks go back to the free stack, but for
-     the ones it keeps (Ring.keep). Queues: merged by arrival, their segments walked in
-     batches (_walk_batch).
-  3. update and send (the entry's), emission into the history (flat list
-     per run, no per-group sort: consumers order what they need themselves).
+  1. pull intake (_pull): for every incoming connection, the runs of its
+     source since this consumer last read it (naer2/history.py: slots
+     tagged with an earlier round, run id past the last-read id), each
+     run's merged list, all of them one stream in (earliest e, connection,
+     run id) order, a block of spikes at a time. Per spike g's segments
+     among the source's (a segment: its links into g with one delay
+     bucket) through the topology's group directory, each segment ONE
+     16-byte record (e, source word, first link, links) in its cell's run
+     of g's ring (naer2/ring.py, _append_segments; new blocks off g's free
+     stack as a run fills): its slot by its arrival, or -- every incoming
+     connection one delay value -- its connection's queue.
+  2. delivery (_deliver): STREAM records at a time, in delivery order --
+     the due slots' runs in slot order (_slot_records), or the queues
+     merged by arrival (_merge_segments) -- their links expanded a batch at
+     a time into lists per owner (OW neurons a list), which every neuron
+     walks in steps, one receive across the group a step (_walk_batch). A
+     delivered slot's blocks go back to the free stack, but for the ones it
+     keeps (Ring.keep); a queue's once it has passed them.
+  3. update and send (the entry's), emission into the program's own region
+     of the history; the run's last program makes the regions one merged
+     list (_merge_if_last).
 
 Contracts: a run reads source runs from earlier rounds only (round tags);
 the last-read run ids are double-buffered by the consumer's run parity (all
 programs read the same values); entries arriving before the ring position
 go to its first undelivered slot (late), at or past N_SLOTS ahead are far
-future (flag 1), lost links flag 0, uniform violations flag 2, a run the
-ring is too small for stops (flag 3), a consumer falling behind its
-sources' history raises the overrun flag.
+future (flag 1), lost links flag 0 (only a ring shrunk below what it
+holds), uniform violations flag 2, a run the ring is too small for stops
+(flag 3), a consumer falling behind its sources' history raises the
+overrun flag.
 
 `# GAP (...)` / `# LIMITATION (...)` comments mark open work and known
 limitations, D-n the decisions in TODO.md; what limits further
@@ -78,11 +77,8 @@ FUSED_TRACE_TAGS = ("start", "state", "pulled", "slot", "headers", "streamed", "
                     "f:bar", "f:fixed", "f:stored", "d:bar", "d:freed",  # (TRACE >= 3: temporary dissection)
                     "w:counted", "w:placed", "w:stepped", "m:arrivals",  # (TRACE >= 2: the walk's, the merge's)
                     "p:loaded", "p:ranked", "p:placed")  # (TRACE >= 4: the place pass's chunks)
-# the pull: fresh runs batched by emission time (~30% over one by one: the former tools/fused_sweep.py, PD14,
-# G=256, 780M); the group directory always on (as fast again over binary search)
-# delivery walk: links staged in LDS per stream block, links per broadcast LDS read (tools/walk_sweep.py on
-# the split kernels, PD14, G=256, 780M: larger U costs more in registers than it saves; an explicit
-# occupancy target (waves_per_eu) gains <= 3% and spills beyond 12 waves)
+# delivery: records a stream block, entries a thread reads of its owner's list at once (_steps_vec; larger costs
+# more in registers than it saves)
 WALK = dict(stream=256, unroll=8)
 SPK = gl.constexpr(32)   # spikes per pull block (the slotted ring's decode)
 MSEG = gl.constexpr(4)   # the pull's spike layout (LP2: MSEG // 4 per thread); the append packs its own tiles
@@ -271,7 +267,7 @@ def _search(tab, x, base, n, N: gl.constexpr, STRICT: gl.constexpr = False):
 
 @gluon.jit
 def _store_records(rec0, at, e, srcw, l, tgt, m, NUM_WARPS: gl.constexpr):
-    """Ring records (e, source word, link index, target) as ONE 128-bit
+    """Ring records (e, source word, first link l, links tgt) as ONE 128-bit
     store each: the four words joined into a [records, 4] tensor whose rows
     sit whole in one thread. rec0: the ring's word 0; at: each record's
     first word (a multiple of 4); all 1-D, one per record."""
@@ -314,15 +310,13 @@ def _target_in(word, l, GROUP_SIZE: gl.constexpr):
 @gluon.jit
 def _run_rec(cell, pos, table, N_SLOTS: gl.constexpr, BLOCK: gl.constexpr, nb):
     """(record index, valid) of entry pos of a cell's run in its group's arena, not valid where a block is
-    missing (-1: the arena ran out when it was claimed; its links are lost)."""
+    missing (-1: the arena was shrunk below its blocks in use, Ring.resize; its links are lost)."""
     return _blk_rec(cell, pos, _table_blk(table, cell, pos, N_SLOTS, BLOCK, nb), N_SLOTS, BLOCK, nb)
 
 
 @gluon.jit
 def _table_blk(table, cell, pos, N_SLOTS: gl.constexpr, BLOCK: gl.constexpr, nb):
-    """The block id of entry pos of a cell's run, from its block table. (A slot's first blocks at fixed ids
-    instead -- no table read -- were ~1% faster on PD14, but fixed a reserve per slot: a long ring's arena
-    mostly reserves, 2026-11-29; a delivered slot keeps blocks of its own now, _deliver.)"""
+    """The block id of entry pos of a cell's run, from its block table."""
     return gl.load(table + cell * nb + gl.minimum(pos // BLOCK, nb - 1))
 
 
@@ -336,7 +330,7 @@ def _blk_rec(cell, pos, blk, N_SLOTS: gl.constexpr, BLOCK: gl.constexpr, nb):
 def _free_blocks(table, stack, tp, g, cell, lo, hi, lost, LV: gl.constexpr, nb,
                  NUM_WARPS: gl.constexpr):
     """A delivered run's blocks lo .. hi back on group g's free stack, above tp (delivery keeps the stack's
-    top in a register and stores it once at its end: no barriers here). Once an arena ran out (lost: tables
+    top in a register and stores it once at its end: no barriers here). Once links were lost (lost: tables
     may hold missing blocks, -1), they are compacted on the way (a scan): the stack never holds a -1. Returns
     the new top."""
     bi = gl.arange(0, 32 * NUM_WARPS, layout=LV)
@@ -511,7 +505,7 @@ def _entry_index(sched, sched_i):
 @gluon.jit
 def _run_entry(sched, sched_i):
     """Entry sched_i of a run schedule: (run_id, round_id, k_lo, k_hi, t_start, t_end, gated) -- read by every
-    program before anything else (the schedule: device memory for a planned window, pinned host memory for a
+    program before anything else (the schedule: device memory for a captured window, pinned host memory for a
     direct run; naer2/schedule.py)."""
     e = sched + RUN_WORDS * sched_i
     run_id = gl.load(e)
@@ -528,8 +522,8 @@ def _run_entry(sched, sched_i):
 def _status_slot(status, sched, sched_i, run_id, n_status, n_groups):
     """This run's status slot (4 n_groups words, _run_status): the entry's word 7, its offset in words -- a
     captured window's runs each their own, in one device buffer in launch order (naer2/graph.py) -- or, -1,
-    slot run_id mod n_status (a direct run's or a planned window's: the runtime's pinned host slots, written
-    straight from the kernel)."""
+    slot run_id mod n_status (a direct run's: the runtime's pinned host slots, written straight from the
+    kernel)."""
     slot = gl.load(sched + RUN_WORDS * sched_i + 7)
     return status + gl.where(slot >= 0, slot, (run_id % n_status) * (4 * n_groups))
 
@@ -1313,8 +1307,8 @@ def _place(n_links, SEG, base, n_take, s_off, m_lo, m_src, k_t, s_atp, ib_w, ib_
     owner's list -- each warp its quarter of the batch (SEG links: warp w's [w SEG, (w + 1) SEG)), 32 at a time
     in order: a link's target kept by the first pass (k_t), its record as there (_records_on), its place its
     (warp, owner)'s cursor (b_kc: the owner's list start + the earlier quarters' and chunks' links of it) + its
-    rank among its warp's 32 (their keys compared: _rank_in_warp). No warp reads another's keys or cursors: a
-    barrier a chunk (against two ranking all lanes and two more for the running counts before, 2026-12-03).
+    rank among its warp's 32 (their keys compared: _rank_in_warp). No warp reads another's keys or cursors: one
+    barrier a chunk.
     Returns n_ev (TRACE >= 4: each chunk's loads, rank, placement stamped)."""
     LV: gl.constexpr = gl.BlockedLayout([1], [32], [NUM_WARPS], [0])
     L: gl.constexpr = 32 * NUM_WARPS
@@ -1402,7 +1396,7 @@ def _log_links(hit, idx, ib_a, m_t, ib_s, nodes, log_ptr, log_e, log_cap, k_log)
 @gluon.jit
 def _entry_time(ib_a, m_t, idx):
     """Owner-list entries' time words: their records' (ib_a: each entry's record in the block, a byte -- a
-    quarter of a time word's shared memory: Brunel's delivery 6 KiB less, 2026-12-02)."""
+    quarter of a time word's shared memory)."""
     return m_t.gather(ib_a.gather(idx, 0).to(gl.int32), 0)
 
 
@@ -1546,8 +1540,8 @@ def _pull(pid, n_groups, plan, n_conns, ring, wmark_ptr, oflags, ctl, k_lo, slot
           N_SLOTS: gl.constexpr, NSP: gl.constexpr, NUM_WARPS: gl.constexpr, GROUP_SIZE: gl.constexpr,
           TRACE: gl.constexpr, TRACE_CAP: gl.constexpr, BLOCK: gl.constexpr, QUEUES: gl.constexpr = False):
     """Phase 1 of program pid: what the sources emitted since this consumer last read them, into the program's
-    group's ring -- every fresh source run as it stands (a uniform source's flat list, every spike at one e; a
-    non-uniform one's merged list, in (e, node) order: merged once, by the run's last program, _merge_run), the
+    group's ring -- every fresh source run as it stands (its merged list, made by the run's last program,
+    _merge_if_last: in (e, node) order, a uniform source's every spike at one e), the
     runs one stream in (earliest e, connection, run id) order, each spike's segments into the group one record
     each in their cells (_append_segments): the slotted ring's slots (each spike's segment by its arrival, e +
     its bucket's mean: a slot's records in stream order, every one delivered at the slot's time) or QUEUES the
@@ -1571,7 +1565,7 @@ def _pull(pid, n_groups, plan, n_conns, ring, wmark_ptr, oflags, ctl, k_lo, slot
     (rec_time, rec_src, rec_lo, rec_n, run_count, _head, flags, table, stack, top, nblk, _lost, run_cap, nb,
      stats) = _ring(ring, BLOCK)
 
-    # No user code in the pull -- it only moves (e, source, link, target) records into the ring;
+    # No user code in the pull -- it only moves (e, source, first link, links) records into the ring;
     #   every hook runs at delivery, in delivery order (strict per-link order)
     # per (connection, slot): its run's header -- one chain (plan -> history -> header) for everything below,
     # loaded first thing in the program (_pull_headers)
@@ -1609,8 +1603,8 @@ def _pull(pid, n_groups, plan, n_conns, ring, wmark_ptr, oflags, ctl, k_lo, slot
     # connection's runs never share an earliest e (their windows apart) -- each run's place in it and its first
     # spike. All at one e (a uniform round): one scan, its spikes and runs packed in one word (spikes << 32 | runs);
     # else the runs before each and their spikes, by comparison with every run (in LDS). No scan or reduction inside
-    # a data-dependent loop or branch (a scan an e-group until 2026-12-25): each gets a fallback for a diverged warp
-    # (ptxas), and Brunel's kernel then 161 registers for 128 -- 3 programs a multiprocessor for 4.
+    # a data-dependent loop or branch: each gets a fallback for a diverged warp (ptxas), and Brunel's kernel then
+    # 161 registers for 128 -- 3 programs a multiprocessor for 4.
     # The rest: past the fresh runs (the stream's search never reaches them).
     ek = gl.where(fresh, early, float("inf"))
     cj = gl.arange(0, MAX_CJ, layout=LV)
@@ -1799,9 +1793,8 @@ def _deliver(state, pid, n_groups, plan, n_conns, ring, k_lo, k_hi, offs, lane, 
     s_ltp = _table(gl.load(_link_target_addr + cq, mask=cq < n_conns, other=0), SM)
     # a batch's records as staged (m_*: time word, source word, first link, links), their links' offsets, the
     # owner lists (ib_*), the partition's counts; a batch up to QL links (Brunel: ~25 a segment, PD14 ~1.6)
-    # (the dumps inside, their last 32 words: shared memory limits the programs per multiprocessor here --
-    # Brunel on the 4090, 48.7 -> 32.7 KiB with the inboxes' (2026-11-30), -> 28.7 with b_shared below: 2 -> 3
-    # programs, the 1 KiB the driver reserves per program counted -- 3 x 32.7 KiB "fit" 100 KiB, 3 x 33.7 don't)
+    # (the dumps inside, their last 32 words: shared memory can limit the programs per multiprocessor here, and the
+    # driver reserves 1 KiB more per program)
     # (a few-owner batch: QL // owners links at most, the lists interleaved -- a slot's block whole)
     QL: gl.constexpr = QLC if QUEUES else (4 * STREAM if GROUP_SIZE // OW <= 16 else 2 * STREAM)
     m_t = gl.allocate_shared_memory(gl.float32, [STREAM], SM)
@@ -1841,8 +1834,8 @@ def _deliver(state, pid, n_groups, plan, n_conns, ring, k_lo, k_hi, offs, lane, 
             k_t = gl.allocate_shared_memory(gl.uint16, [QL], SM)
     # many owners: _rank_equal's counts per warp and owner (_place); QUEUES: the merge's candidates' arrivals per
     # queue (s_arr) -- ONE buffer, never live at once (the merge writes all of s_arr first and reads it only
-    # itself, a barrier at its end; the walk's ranks come after, a barrier after the walk): Brunel's delivery 4 KiB
-    # less, 3 programs a multiprocessor on the 4090 instead of 2 (with each one's 1 KiB reserved: 2026-12-02)
+    # itself, a barrier at its end; the walk's ranks come after, a barrier after the walk): 4 KiB less in Brunel's
+    # delivery
     NKC: gl.constexpr = NUM_WARPS * GROUP_SIZE if GROUP_SIZE // OW > 16 else 0
     NARR: gl.constexpr = MAX_CONNS * STREAM if QUEUES else 0
     if NKC > 0 or NARR > 0:
@@ -1938,7 +1931,7 @@ def _deliver(state, pid, n_groups, plan, n_conns, ring, k_lo, k_hi, offs, lane, 
                 if TRACE >= 3:
                     n_ev = mark(trace, n_ev, 22, 0, TRACE_CAP)
             # the delivered cell's blocks back on the group's free stack but its first keep_n (Ring.keep: the
-            # slot's next run starts with them, no fix-up for what they hold; none once links were lost -- a table
+            # slot's next run starts with them, nothing to take for what they hold; none once links were lost -- a table
             # may hold missing blocks then, never to be kept)
             keep = gl.where(lost_v != 0, 0, gl.minimum(held, keep_n))
             tp = _free_blocks(table, stack, tp, pid, cell, keep, held, lost_v, LV, nb, NUM_WARPS)
@@ -2022,7 +2015,7 @@ def _emit_delivered(fire, t, nodes, ectx):
     # (per lane, masked: no block-wide reduction -- it runs per step of the walk, firing lanes are rare, and a
     # lane that doesn't fire issues its atomics predicated off. Relaxed: only atomic -- the run's close orders the
     # region before its merge, _merge_if_last. The default, acq_rel, puts barriers around each on AMD, outside the
-    # mask: ~10 a step, spikes or none, 2026-12-25)
+    # mask: ~10 a step, spikes or none)
     zero1 = gl.zeros_like(fire.to(gl.int32))
     pos1 = gl.atomic_add(p_count + zero1, 1, mask=fire, sem="relaxed")
     gl.atomic_add(h_count + zero1, 1, mask=fire, sem="relaxed")
@@ -2059,11 +2052,11 @@ def _merge_if_last(pid, n_groups, history, hist_cap, run_id, t_end, K: gl.conste
     itself done -- one atomic, acquire-release at GPU scope -- and the program that completes the count (the run's
     last: in its launch or a rerun) merges the run into its merged list: by (e, node) (_merge_run), or UNIFORM
     (every spike at the window's start, each region in lane order: node order) its regions concatenated in
-    program order (_concat_run) -- the same list every time, whatever the programs' timing (2026-12-04: a
-    uniform producer's one flat list, placed by atomics, ordered its consumers' sums differently every run)."""
+    program order (_concat_run) -- the same list every time, whatever the programs' timing (so its
+    consumers' sums the same bits)."""
     (_ht, _hc, _hw, h_min, h_counts, h_node, h_time, _ho) = history_ptrs(history, run_id % K, K, n_groups, hist_cap)
     done_p, mcnt_p, mnode, mtime, snode, stime = history_merged(history, run_id % K, K, n_groups, hist_cap)
-    gl.barrier()  # (every warp's region stores, the region's sort, before the count)
+    gl.barrier()  # (every warp's region stores before the count)
     if gl.atomic_add(done_p, 1, sem="acq_rel", scope="gpu") == n_groups - 1:
         if UNIFORM:
             _concat_run(n_groups, h_counts, h_node, h_time, hist_cap, mcnt_p, mnode, mtime, NUM_WARPS, GS)

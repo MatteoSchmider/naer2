@@ -84,8 +84,8 @@ class _Rows:
     """A pattern's rows (targets, int32) as Topology.build gets them, one per source: copied into blocks that
     grow from 64 Ki entries to BLOCK (64 MiB), not kept a tensor each -- a block is one allocation, the large
     ones mmap'd by the allocator and returned to the system when freed (a tensor per row: tens of KiB each,
-    from its heap -- kept by the process after the concatenation freed them: Brunel 100k ~5 GB a 640 M-link
-    connection, 2026-11-30); concatenated once, at the end."""
+    from its heap -- kept by the process after the concatenation freed them: ~5 GB for Brunel 100k's 640 M-link
+    connection); concatenated once, at the end."""
 
     BLOCK = 1 << 24
 
@@ -771,18 +771,12 @@ class SimulationTopology:
         """Links per segment: how well connectivity and delays line up with
         target groups (higher is better; ~1 is the per-link regime).
 
-        TODO (choosing group_size automatically, at reintegration): with the
-        scalar receive every wave of a program executes every link (~9 VALU
-        per link per wave), so delivery's ALU work is ~ links * group_size /
-        32, independent of locality; per-entry costs (headers, the stream
-        gather) and intake's work are ~ entries = links / locality(group_size),
-        and fewer, larger programs shorten the per-program chains. The
-        optimum is set by latency and occupancy more than by ALU work and
-        depends on the device: PD14, 0.1ms buckets, full round trip -- 780M:
-        G=32 3.40, 128 1.76, 256 1.31, 512 1.29 ms/round (one-hot receive
-        before: best 3.11 at G=128); RX 6600 (one-hot): best at G=32. Model
-        it as  a * links * G + b * entries(G) + latency(n_groups, per-program
-        chain), fitted per device, subject to n_groups >= a few programs per
-        compute unit; entries(G) can be estimated by building at a small G
-        and counting how many of a source's segments share a larger group."""
+        TODO (choosing group_size automatically): intake's work and delivery's
+        per-record work are ~ segments = links / locality(group_size), and
+        fewer, larger programs shorten the per-program chains, but the optimum
+        is set by latency and occupancy and depends on the device: a model
+        fitted per device, subject to n_groups >= a few programs per compute
+        unit; the segments at a larger group size can be estimated by building
+        at a small one and counting how many of a source's segments share a
+        larger group."""
         return self.n_links / max(self.n_segments, 1)

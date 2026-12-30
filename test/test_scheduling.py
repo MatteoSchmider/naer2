@@ -62,7 +62,7 @@ def _every_kind():
     (p["E1"] >> all_to_all >> p["E2"]).fabric.delay = 0.3
     (p["E2"] >> all_to_all >> p["E1"]).fabric.delay = 0.3
     net = p["A"].network + p["B"].network + p["E1"].network
-    net.resolution = 0.1  # (the schedules below at 0.1 ms slots; derived widths: test_derived_widths_plan_as_they_step)
+    net.resolution = 0.1  # (the schedules below at 0.1 ms slots)
     return pops, net
 
 

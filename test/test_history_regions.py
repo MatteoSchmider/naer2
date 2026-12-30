@@ -1,7 +1,7 @@
 """
 Emission histories (naer2/history.py, SPIKES.md): a non-uniform producer writes each program's spikes into its own
 region of the run, as emitted, and its last program merges the run into (e, node) order -- the same whatever the
-warps' timing, any region size; a uniform one keeps one flat list.
+warps' timing, any region size; a uniform one's regions are concatenated.
 """
 
 import pytest
@@ -75,8 +75,7 @@ def test_a_non_uniform_producer_s_run_comes_merged_in_order():
 
 def test_a_region_past_four_spikes_a_neuron():
     """Ten spikes a neuron and run (0.003 apart), groups of 128: a region of 1280 (the cap over the 3 programs: a
-    full program's 128 neurons x 10), past the 4 x the group size its sort in shared memory held until 2026-12-04 --
-    every spike in the run's merged list, in (e, node) order."""
+    full program's 128 neurons x 10) -- every spike in the run's merged list, in (e, node) order."""
     n = 300
     start = 1.0 + (torch.arange(n) % 7).float() * 1e-3
     rt = _run(_late_first, n, history_cap=3 * 10 * 128, left=torch.full((n,), 10.0), next_spike=start.clone())
@@ -98,7 +97,7 @@ def test_a_non_uniform_producer_s_history_is_the_same_every_time():
 
 def test_a_uniform_producer_s_regions_concatenate_in_node_order():
     """Its regions -- each in lane order -- concatenated in program order by the run's last program: the run in
-    node order, the same every time (until 2026-12-04 one flat list, placed by atomics in any order)."""
+    node order, the same every time."""
     runs = []
     for _ in range(3):
         rt = _run(_bare, 300, fire=(torch.arange(300) % 2).float())

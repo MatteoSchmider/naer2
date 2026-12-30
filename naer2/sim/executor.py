@@ -260,9 +260,9 @@ class Executor:
     def _done_window(self, schedule) -> None:
         """After a window's launches: the runtimes moved on past it (run ids, ring positions); an event-driven
         population's ring position the device's (its gated runs': only their kernels know which ran) -- read
-        back when the host next needs it (a stepped run, a pending-arrival scan: PopulationRuntime.
-        ring_pos_on_device), not here: a window's gated runs start from the device's own position
-        (fused.py _run_from), so the next window is planned and filled while this one runs, no drain."""
+        back when the host next needs it (a direct run: PopulationRuntime.ring_pos_on_device), not here: a
+        window's gated runs start from the device's own position (fused.py _run_from), so the next window is
+        planned and filled while this one runs, no drain."""
         schedule.commit()
         for pop in self.network.populations:
             if pop._event_driven and pop.incoming:

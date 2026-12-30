@@ -48,8 +48,8 @@ class Window:
 
 
 class Recovery:
-    """See the module docstring. journal: (runtime id, run id) -> (runtime, RunParams) of a direct or planned
-    run; ("window", id) -> a replayed window's runs (Window) -- in launch order."""
+    """See the module docstring. journal: (runtime id, run id) -> (runtime, RunParams) of a run launched on
+    its own; ("window", id) -> a replayed window's runs (Window) -- in launch order."""
 
     def __init__(self, device):
         self.ctl = torch.zeros(1, device=device, dtype=torch.int32)
@@ -88,7 +88,7 @@ class Recovery:
 
     def resize(self) -> None:
         """Every resize a runtime's sizer wants, together: once no kernel runs on the device any more (a
-        precaution: reallocating while other streams' kernels ran faulted the GPU, see TODO.md) -- one drain
+        precaution: reallocating while other streams' kernels ran faulted the GPU, limitations.md) -- one drain
         for all of them, every runtime's landed statuses judged first (any resize they want joins in)."""
         if self._resizing:
             return  # (a resize or recovery under way applies it)
@@ -121,13 +121,12 @@ class Recovery:
 
     def _recover(self) -> None:
         """The journal's launches rerun -- a replayed window's round by round, the way the window ran them
-        (one fused kernel a round: Window.launch_round), a direct or planned run on its own -- in chunks of
+        (one fused kernel a round: Window.launch_round), any other run on its own -- in chunks of
         rerun_chunk, the stop word read after each: a rerun that stops again (a burst growing over several runs:
         PD14's volley) grows its ring and goes on from the chunk it stopped in -- the chunks before it are
         complete -- and a round (a run) every group of its runs finished isn't relaunched (the rings' groups
         done). Each pass, every ring grows that a rerun stopped or the reruns so far brought near its size
-        (RingSizer.stopped). (PD14's volley on the 4090: 21 passes of 1800 launches each, one at a time, ~500
-        ms -> 8 passes, ~125 fused launches; 2026-11-28.)"""
+        (RingSizer.stopped)."""
         units, start = None, 0
         while True:
             torch.cuda.synchronize()  # nothing runs from here on: the rings can be reallocated

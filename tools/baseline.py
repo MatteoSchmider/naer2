@@ -1,5 +1,5 @@
 """Construction, steady-state and resizing costs of one network, the baseline refactors A and B are measured
-against (PLAN.md, phase 1): time and memory, host and device, per phase -- totals, per link and per node.
+against (PLAN.md, the baseline): time and memory, host and device, per phase -- totals, per link and per node.
 
     python tools/baseline.py pd14 [--T=1000] [--window=100] [--G=256] [--owner=OW]
     python tools/baseline.py brunel [--N=50000] [--K=...] [--T=200] [--window=100] [--owner=OW]

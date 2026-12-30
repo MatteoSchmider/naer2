@@ -6,7 +6,7 @@ class clock_source:
     """Autonomous (update() assigns real state -> has_autonomous_dynamics
     True) and fires unconditionally on every call -- a deterministic,
     repeating signal for scheduling tests that need more than one spike to
-    show a cadence (see test_mixed_scheduling.py). counter doesn't serve
+    show a cadence. counter doesn't serve
     this: it only fires once (crosses threshold, resets to 0, nothing
     refills it, never crosses again)."""
 

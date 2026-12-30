@@ -1,8 +1,7 @@
 """
 Hybrid scheduling showcase — one network, three populations of 2,000
 neurons each, mixing clock-driven and event-driven dynamics, deliberately
-outside the SNN domain to show the scheduling mechanism is generic (see
-TODO.md).
+outside the SNN domain to show the scheduling mechanism is generic.
 
   generator     -- only a send(): fires every call it's due for, on its
                     own explicit Population.timestep. No state.
@@ -22,7 +21,7 @@ Nodes read `time` rather than a `source.<attr>` on purpose: a receive
 hook's `source.attr` (unsupported for now: TODO.md, D-10) would reflect the source's CURRENT state, not a snapshot
 pinned to that delivery -- while a delivery waits to be scheduled it would reflect the source's
 latest value by the time it's finally read, not its value as of that
-delivery. `time` is fixed forever once recorded. See TODO.md.
+delivery. `time` is fixed forever once recorded.
 
 The first step compiles several Triton kernels at this population size;
 cost varies with whether Triton's on-disk kernel cache is already warm

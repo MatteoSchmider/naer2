@@ -75,7 +75,7 @@ def _apply_inv(self, ring, run_id):
     _check_arena(ring, f"{run_id}, after resizing {nb0} -> {ring.n_blocks}")
     return out
 CHECK_ARENA = "--check-arena" in sys.argv  # (diagnostic: copies the arenas' tables at every resize -- a sync
-if CHECK_ARENA:                           # that hides the race, TODO.md)
+if CHECK_ARENA:                           # that hides the race)
     SZ.RingSizer.apply = _apply_inv
 PROFILE = "--profile" in sys.argv
 t0 = time.time()

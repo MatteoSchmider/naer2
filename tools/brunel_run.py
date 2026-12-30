@@ -4,14 +4,13 @@
                                [--unfused]
 
 --owner: delivery's owner width for the queue populations (PopulationRuntime.owner_width). --graph: captured
-windows of --window rounds (Network.step) after the first step, nothing read back -- the speed alone: T in windows twice, the first a warm-up, so the timed pass replays its windows' graphs (a window's
-shape captured anew costs ~6 ms a round -- a 532-round window ~3.4 s, Brunel 10k on the 4090: timed, it hid a
-~300 us round, 2026-11-30); the timed pass's captures reported; --unfused: a round's populations each its own kernel (build's default: fused,
-Network.fuse_rounds).
+windows of --window rounds (Network.step) after the first step, nothing read back -- the speed alone: T in
+windows twice, the first a warm-up, so the timed pass replays its windows' graphs (a window's shape captured anew
+costs ~6 ms a round -- timed, it would hide the rounds' own time); the timed pass's captures reported; --unfused:
+a round's populations each its own kernel (build's default: fused, Network.fuse_rounds).
 
 Steps of D (1.5 ms), every population's spikes collected from its history after each; after a 50 ms transient:
-rates
-(E, I, the Poisson sources against eta nu_thr), the mean CV of 2000 neurons' ISIs, the population activity's
+rates (E, I, the Poisson sources against eta nu_thr), the mean CV of 2000 neurons' ISIs, the population activity's
 std / mean in 1 ms bins and its strongest frequencies. Compare: tools/brunel_reference.py (time-driven).
 """
 

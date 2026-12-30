@@ -1,7 +1,7 @@
 """
 A population's runtime on the fused kernel: its state, its emission history,
 its rings of arrival slots, its plan of incoming connections, and the
-launch of its kernel (TODO.md, runtime integration step 1).
+launch of its kernel.
 
 The kernel is a FusedKernel (naer2/transpiler/templates/fused_template.py):
 generated from the population's hooks, or any kernel with the same entry
@@ -21,8 +21,8 @@ arguments, then its constexprs (+ the kernel's own, FusedKernel.consts).
               run, outside any network (the kernel tests' and the PD14
               harness's: tools/pd14_setup.py; a population runs through
               Network.step)
-  launch()    one run's kernel launch, from its RunParams (a direct run, a
-              planned one, a rerun)
+  launch()    one run's kernel launch, from its RunParams (a direct run,
+              a captured round's, a rerun)
 
 Around it, in this package: its runs until known complete and their status
 (ledger: naer2/sim/ledger.py), its ring's sizes following the runs' need
@@ -150,11 +150,9 @@ def compile_options(compile, n_programs: int, waves_per_eu: int, maxnreg: int | 
 
 def _warp_cap(device) -> int:
     """The most warps a program gets by default: 4, on every device for now (a per-device choice -- an
-    autotuning at startup -- is a later feature, TODO.md). Measured: PD14 at G=256 replayed from captured
-    windows on the 4090 ~29 us a round at 4 warps against ~35-40 at 8 (4 warps: a round's 309 programs all
-    resident at once, 4 a multiprocessor by registers; 8: 2, the rest a second wave -- tools/pd14_occupancy.py);
-    the 780M ~425 us stepped at 4 against ~470 at 8. The RX 6600 (14 WGPs) was faster at 8 when stepped
-    (~280 us a round against ~465 at 4, host-bound): its loss, until the warps are chosen per device."""
+    autotuning at startup -- is a later feature, TODO.md). PD14 at G=256 is faster at 4 than at 8 on the 4090 (a
+    round's programs all resident at once, at 8 the rest a second wave: tools/pd14_occupancy.py) and on the 780M;
+    the RX 6600 (14 WGPs) was faster at 8: its loss, until the warps are chosen per device."""
     return 4
 
 
@@ -270,8 +268,8 @@ class PopulationRuntime:
         run id): take in what the sources emitted in earlier rounds, deliver
         every ring slot that ends by `deliver_until` (default t_end), update,
         send, emit. stream: a torch.cuda.Stream to launch on (default: the
-        current one). num_warps: default one lane per neuron, up to 8 warps;
-        never more lanes than the group has neurons (see _warps)."""
+        current one). num_warps: default one lane per neuron, up to
+        max_warps; never more lanes than the group has neurons (see _warps)."""
         self.start(self.direct_params(t_start, t_end, deliver_until, round_id, num_warps), stream)
 
     def direct_params(self, t_start, t_end, deliver_until=None, round_id=None, num_warps=None,
@@ -297,7 +295,7 @@ class PopulationRuntime:
         return RunParams(self.ledger.sched_host, slot, self.run_id, num_warps, self._state())
 
     def entry_params(self, sched: torch.Tensor, i: int, run_id: int, num_warps=None, status=None) -> RunParams:
-        """A planned run's launch (RunParams): entry i of schedule sched; status: where the kernel writes its
+        """A captured window's run's launch (RunParams): entry i of schedule sched; status: where the kernel writes its
         status (None: the ledger's host slots)."""
         return RunParams(sched, i, run_id, self._warps(num_warps), self._state(), status)
 
@@ -312,7 +310,7 @@ class PopulationRuntime:
         self.ledger.launched(params)
 
     def launch(self, params: RunParams, stream) -> None:
-        """One run's kernel launch (run(): the direct schedule; a planned window: naer2/schedule.py; a rerun:
+        """One run's kernel launch (run(): the direct schedule; a captured window's: naer2/schedule.py; a rerun:
         Recovery.recover)."""
         args, aligned = self.launch_args(params)
         num_warps = params.num_warps
@@ -381,7 +379,7 @@ class PopulationRuntime:
 
     def _owner_width(self, num_warps: int) -> int:
         """Delivery's owner width (fused.py _walk_batch): owner_width, else the layout's default -- queues a
-        neuron's inbox (1), a slotted ring a warp's list (its neurons: the per-warp walk it had)."""
+        neuron's inbox (1), a slotted ring a warp's list (its neurons)."""
         npw = max(self.group_size // num_warps, 1)
         ow = self.owner_width if self.owner_width is not None else (1 if self.queues else npw)
         if ow < 1 or ow & (ow - 1) or ow > npw:
@@ -475,6 +473,6 @@ class PopulationRuntime:
         return [(k, ei, c, s, t) for (k, c, s, t), ei in zip(rec, e)]
 
     def emitted(self) -> list[tuple[float, int]]:
-        """The last run's spikes, [(e, node)] in flat-list order."""
+        """The last run's spikes, [(e, node)] in (e, node) order."""
         self.settle()
         return self.history.spikes(self.run_id)

@@ -1,5 +1,4 @@
-"""PD14 through Network.step against the harness (TODO.md, runtime
-integration step 7): the real network (test/networks/PD14/net.py) run by
+"""PD14 through Network.step against the harness: the real network (test/networks/PD14/net.py) run by
 the library's scheduling -- Network.step, the populations' own runtimes --
 and by the hand-built harness (tools/pd14_setup.py, model "pd14": the same
 generated kernels, connected and launched by hand, one round per 0.1 ms).
@@ -14,9 +13,7 @@ record: per round, every population's spikes ((e, node) per run; one
 readback per run, so not timed). Run each path in its own process (two
 copies of PD14 don't fit next to each other on the 780M).
 compare: the round structure (each run's window), then per population the
-spikes round by round -- identical up to the first difference (delivery
-order within a slot is nondeterministic in the last bits, TODO.md, so
-the trajectories part eventually) -- and the rates (Hz) over the whole run,
+spikes round by round -- identical up to the first difference -- and the rates (Hz) over the whole run,
 the thalamic volley's window and before it.
 time: wall time per round, the path running freely (no readback) through
 `--rounds` rounds after --ms of simulated time (default: into the volley).

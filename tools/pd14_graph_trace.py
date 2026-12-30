@@ -8,7 +8,8 @@ between dependent graph nodes, the barrier).
     python tools/pd14_graph_trace.py analyze OUT_cuda_gpu_trace.csv [--window=100]
 (cloud/remote run: the three in one go, see the commit's notes)
 
-run: warm up stepped, three windows through step(rounds=W) (captured, replayed), then one more with the profiler on.
+run: warm up a round at a time, three windows through step(rounds=W) (captured, replayed), then one more with the
+profiler on.
 analyze: the trace's kernels in start order, split into rounds (by the barrier kernel, else 9 kernels a round).
 """
 

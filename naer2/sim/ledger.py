@@ -24,7 +24,7 @@ from .sizing import NEED_BINS
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class RunParams:
-    """One run's launch: entry `index` of schedule `sched` (a runtime's direct schedule, a planned window's
+    """One run's launch: entry `index` of schedule `sched` (a runtime's direct schedule, a captured window's
     entries: naer2/schedule.py), its run id, its warps, the state tensors as launched (a rerun reads what this
     launch read, whatever replaces them later), and where its kernel writes its status (None: the runtime's
     host slots)."""
@@ -145,7 +145,7 @@ class Ledger:
     # ---- runs pending
 
     def launched(self, params: RunParams) -> None:
-        """A direct or planned run launched: pending, journaled for a rerun."""
+        """A run launched on its own: pending, journaled for a rerun."""
         if self.cuda:
             self.owner.recovery.launched(self.owner, params)
             self.pending.append(params.run_id)

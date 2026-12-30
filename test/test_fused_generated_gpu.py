@@ -49,7 +49,7 @@ def _runtime(kernel, population, **state):
 
 def _connect(gen, dst_pop, conns, srcs, topos, log_cap=0):
     """gen connected as its Population would be: a queue per connection where every connection has one delay
-    value (SPIKES.md: any sources), else the slotted ring (8 slots of 0.1 ms: uniform sources). log_cap: the
+    value (SPIKES.md), else the slotted ring (8 slots of 0.1 ms) -- either for any sources. log_cap: the
     delivery log's records."""
     if dst_pop._queues():
         gen.connect(srcs, topos, len(conns), arena=(256, len(conns) * 3 + 9),
@@ -614,8 +614,7 @@ def test_a_burst_at_one_time_arrives_in_order(uniform):
     _merge_run: its last program ranks a bin's spikes by (e, node); a bin meant for a few, here 1500): every link
     delivered once, at its arrival, every target's inputs in (arrival, source) order (an order hash, its weight
     the source's, against a host reference) -- timed: the source programs' regions merged once by (e, node);
-    uniform: its regions concatenated in program order (node order: reproducible since 2026-12-04, its one flat
-    list placed by atomics before)."""
+    uniform: its regions concatenated in program order (node order)."""
     n_src = 1500
     src, dst = PD14_neuron(K_cortical=2000) * n_src, _order_hash() * 300
     conn = src >> PD14_connection(0.1) >> dst
@@ -726,7 +725,7 @@ def test_a_queue_neuron_sends_once_its_inputs_at_one_time_are_in(n_src, weights)
     send would fire on the excitation first. 30 sources a connection: a time's records in one batch; 600 (~180
     firing each): ~360 records a group at one time, past a merge block (STREAM - 32) -- the time's E records in
     one batch, its I records in the next (ties: the lower connection first), its send only after both (Brunel
-    at 60k ran away from one such volley, 2026-12-02). Weights binary fractions: V exact. Every neuron's spikes
+    at 60k ran away from one such volley). Weights binary fractions: V exact. Every neuron's spikes
     and V against a host reference."""
     a, b = PD14_neuron(K_cortical=2000) * n_src, PD14_neuron(K_cortical=2000) * n_src
     dst = _fires_at_one() * 300

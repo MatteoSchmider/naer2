@@ -56,8 +56,8 @@ class Population:
         for member in sorted(assigned_members - instance.__dict__.keys()):
             raise ValueError(f"Node instance needs to have a member {member}")
         # (in the instance's declaration order, not the set's: a set of names iterates in the process's string
-        # hash order, and the generated kernel's code order -- its state tuple, its arguments -- with it: ptxas
-        # then compiled Brunel's kernel to 128 or 161 registers by process, 2026-12-03)
+        # hash order, and the generated kernel's code order -- its state tuple, its arguments, its registers with
+        # them -- would differ from process to process)
         for member in instance.__dict__:
             if member in assigned_members:
                 self.dynamic_attrs[member] = instance.__dict__[member].__class__
@@ -153,10 +153,10 @@ class Population:
     def _own_timestep(self) -> float | None:
         """The population's clock: its explicit timestep; else, for update() dynamics without incoming
         connections (a source: e.g. a Poisson generator), the smallest delay of its outgoing connections
-        (BRUNEL.md, step 4) -- a run [t, t + D) emits nothing a consumer receives before t + D, so no consumer
-        ever waits on a run of it it couldn't have had (and the longest window that holds for). None: no clock
-        of its own (event-driven, an update() population its inputs bound, a source without outgoing
-        connections or with a zero delay)."""
+        (BRUNEL.md, a source's derived timestep) -- a run [t, t + D) emits nothing a consumer receives before
+        t + D, so no consumer ever waits on a run of it it couldn't have had (and the longest window that holds
+        for). None: no clock of its own (event-driven, an update() population its inputs bound, a source
+        without outgoing connections or with a zero delay)."""
         if self.timestep is not None:
             return self.timestep
         if not (self.has_autonomous_dynamics and not self.incoming):
@@ -442,7 +442,7 @@ class Population:
 
     def emitted(self) -> list[tuple[float, int]]:
         """The spikes of its last run made (the device's: Network.position -- mid-window, its window's plan
-        is committed further), [(e, node)] in flat-list order."""
+        is committed further), [(e, node)] in (e, node) order."""
         rt = self._runtime
         rt.settle()
         return rt.history.spikes(self.network.position(self).run_id)
@@ -502,11 +502,6 @@ class Population:
         hits this method, treating B as a brand-new source (the chain then
         raises, ConnectionBuilder.connect, naming the fix). Post-target mapping
         requires explicit parens: `(A >> edge @ pattern >> B) @ {...}`.
-        A prior design used deliberately different operator binding strengths
-        (mirroring how | already binds looser than >> for delay()) to make bare
-        post-target chaining just work; we dropped that in favor of the current
-        type-dispatch design since it's more robust to a user not remembering
-        precedence rules. If we want bare post-target @ back, revisit that.
         """
         from .connection import ConnectionBuilder
 

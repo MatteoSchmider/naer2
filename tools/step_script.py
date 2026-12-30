@@ -14,8 +14,7 @@ fingerprint at the end (every population's attrs summed: the same rounds, the sa
 
 --window: Network.step_window. --loop=DxN: the loop's N steps of D ms. The init steps each timed on its own too
 (synced after each). Per phase also the blocks the windows run in pieces captured (naer2/graph.py: each the first
-time a piece needs it) and their capture time. (2026-12-05: windows per step 1.90 s, one window per step 2.15,
-step's windows run in pieces 0.70 -- the strategies compared before step() was the last.)
+time a piece needs it) and their capture time.
 """
 
 import itertools

@@ -89,9 +89,9 @@ def _ring_at(ring, word):
 
 @triton.jit
 def _ring(ring, BLOCK: tl.constexpr):
-    """Typed pointers into a Ring buffer, from its header (Ring.header: the regions' addresses): the four fields of a record -- time,
-    source word, link index, target (a segment record: first link, links) -- (field f of record i at field_ptr +
-    4 * i, see _run_rec), the per-cell counts, the queue heads, the flags, the cells' block tables, the groups'
+    """Typed pointers into a Ring buffer, from its header (Ring.header: the regions' addresses): the four fields of
+    a record -- time, source word, first link, links -- (field f of record i at its pointer + 4 * i, see
+    fused.py _run_rec), the per-cell counts, the queue heads, the flags, the cells' block tables, the groups'
     free stacks and their tops, the cells' block counts, the lost flag; then the sizes, runtime values (a ring
     grows or shrinks without a recompile): the runs' capacity, the arena's blocks per group; and the group stats,
     two words per group: the blocks the group holds after the pull (or would need: a stopped run), and

@@ -160,9 +160,9 @@ def _periodic_expected(conn, phases, period, delay, until):
 
 
 def test_a_source_runs_every_smallest_outgoing_delay():
-    """BRUNEL.md, step 4: an update() population without inputs or a timestep (a source) runs every smallest
-    delay of its outgoing connections (0.3 here, of 0.3 and 0.5): its runs [t, t + 0.3), every spike at its
-    exact time -- each consumer receives exactly the spikes arriving before its last window's end."""
+    """BRUNEL.md, a source's derived timestep: an update() population without inputs or a timestep (a source)
+    runs every smallest delay of its outgoing connections (0.3 here, of 0.3 and 0.5): its runs [t, t + 0.3),
+    every spike at its exact time -- each consumer receives exactly the spikes arriving before its last window's end."""
     network, A, Bs, conns, phases = _periodic_net(delays=(0.5, 0.3))
     network.step(5.0)
     assert A.timestep is None and A._own_timestep() == 0.3
@@ -187,7 +187,7 @@ def test_an_event_driven_consumer_idle_longer_than_its_ring():
     """An event-driven consumer idle past its ring's length (its inputs arrive around 0.6, then 3.6; the ring:
     13 slots of 0.1): its next run starts from its own start, not its last run's end -- the slots between are
     empty, the later arrivals aren't far future (fused.py _run_from).
-    (Idle much longer, its sources' runs outgrow its history: the slow-consumer gap, test_gap_history_grows.)"""
+    (Idle much longer, it gets intake runs to keep up with its sources' histories: Scheduler.take.)"""
     network, A, (B,), (conn,), phases = _periodic_net(delays=(0.5,), period=3.0)
     network.step(5.0)
     B.check()
@@ -296,7 +296,7 @@ def test_a_slow_event_driven_consumer_takes_in_every_run_at_any_history_depth(mo
 
 def test_a_receive_reading_no_edge_attr_loads_none():
     """A consumer whose receive reads no edge attr (ed_relay: counts its links) -- the delivery stages no
-    per-link attr (fused.py _stage_records, STAGE_W off: no load, no table) and every link still arrives once."""
+    per-link attr (fused.py _attrs_at, STAGE_W off: no load, no table) and every link still arrives once."""
     from test.nodes.ed_relay import ed_relay
     torch.manual_seed(0)
     A, B = commanded() * 40, ed_relay() * 60

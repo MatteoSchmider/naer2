@@ -1,5 +1,5 @@
 """
-Toy model of the bucketed to-deliver buffer (TODO.md, item 1c), outside the
+Toy model of the bucketed to-deliver buffer (naer2/ring.py), outside the
 library, to reason about with concrete numbers.
 
 Network: three source populations S1-S3 (4 neurons each, timestep 0.1;

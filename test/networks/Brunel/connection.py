@@ -14,8 +14,8 @@ class Brunel_indegree:
     The draw goes a chunk of targets at a time, twice (each chunk its own generator, seeded from the global
     one and its index: the same draws both times): counting every source's links, then placing each chunk's
     links at their sources' next free positions -- targets ascending in every row. Its memory: the result
-    (int32, 4 B a link) and a chunk's, not a sort of the whole connection (Brunel 100k: ~17 GB transient a
-    640 M-link connection before, 2026-11-30)."""
+    (int32, 4 B a link) and a chunk's, not a sort of the whole connection (~17 GB more for Brunel 100k's
+    640 M links)."""
 
     CHUNK_LINKS = 1 << 24
 

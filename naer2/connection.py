@@ -12,11 +12,6 @@ evaluates (@ binds tighter than >>) as:
         .connect(_PartialConnection(edge, pattern))
         .connect(pop_b)                              # builds Topology eagerly
 
-When the target population is not known in advance, target_from_pattern infers
-its size from the pattern's output and creates the population in one step:
-
-    conn, pop_b = (pop_a >> edge @ pattern).target_from_pattern(node_instance)
-
 Delay is set on the finished Connection, either as an attribute or via |:
 
     conn.delay = delay_tensor        # per-link tensor
@@ -285,14 +280,7 @@ class Connection:
         # than >>, so `B @ {"weight": "w"}` evaluates first, hits
         # Population.__matmul__, and produces a source_map builder for B as a
         # brand-new source instead of a fabric_map on this Connection
-        # (ConnectionBuilder.connect then raises, naming the parens). A prior
-        # design used deliberately different operator binding strengths
-        # (mirroring how | already binds looser than >> for delay(), enabling
-        # `... >> B | 1.5` to work bare) so post-target @ would just work
-        # without parens; we dropped that for the current type-dispatch design,
-        # which is more robust to a user not remembering precedence rules
-        # (see Population.__matmul__'s TODO). Revisit if bare post-target
-        # chaining turns out to matter enough.
+        # (ConnectionBuilder.connect then raises, naming the parens).
         self.builder.at(other)
         return self
 
@@ -301,8 +289,8 @@ class Connection:
 
 
 def _check_not_running(target, what: str) -> None:
-    """A consumer's incoming connections are read once, as its runtime is built (Population._create_runtime,
-    _connect): its kernel (a homogeneous delay, constant edge attrs baked in), its ring and its simulation
+    """A consumer's incoming connections are read once, as its runtime is built (Population._ensure_runtime):
+    its kernel (a homogeneous delay, constant edge attrs baked in), its ring and its simulation
     topologies (the links, delays and per-link attrs on the device). Changing them afterwards would be ignored
     without a word -- it raises instead (rebuilding the consumer would drop what its ring holds)."""
     if target is not None and target._runtime is not None:

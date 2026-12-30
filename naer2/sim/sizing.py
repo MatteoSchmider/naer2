@@ -17,8 +17,8 @@ NEED_BINS = 128  # (a need: a group's status word, fused.py _deliver -- past the
 
 class RingSizer:
     def __init__(self):
-        # (1.25 / 1.5, 2026-11-29: PD14's device peak 18.6 -> 16.7 B a link, the rings at the volley's height --
-        # at the same speed, fewer resizes; 1.5 / 2.0 before. 1.1 / 1.25: more recovery passes, no lower peak)
+        # (PD14's volley: 1.5 / 2.0 peaks higher in device memory at the same speed; 1.1 / 1.25 takes more recovery
+        # passes, for no lower peak)
         self.grow_at, self.grow_to, self.shrink_window = 1.25, 1.5, 200
         self.growths: list[tuple[int, str, int]] = []  # (run id, "arena", new size)
         self.resizes: list[tuple[int, int]] = []  # (run id, blocks per arena)
@@ -43,7 +43,7 @@ class RingSizer:
         shrink window's filled slots (`need` past 0), set at each window's end: a slot that keeps what it
         filled starts its next run without popping more, one that fills more pops the rest. Not the most a
         slot filled: a rare slot's peak would raise every slot's keep -- the arena grown for blocks nobody fills
-        (PD14: keep 2 <-> 4, a resize a window, 2026-11-29). From 0: PD14's slots fill ~2 blocks, a long ring's
+        (PD14: keep 2 <-> 4, a resize a window). From 0: PD14's slots fill ~2 blocks, a long ring's
         sparse ones 1."""
         w = self._window
         w[0], w[1] = max(w[0], blocks), w[1] + n_runs
@@ -67,8 +67,8 @@ class RingSizer:
         needs x grow_to, its flag cleared. One that didn't grows as a judged run's need would grow it (follow),
         from what its pull last needed (the group stats): the reruns' completed chunks are never judged -- a
         burst growing over several runs (PD14's volley) grows every ring it nears in one pass, not a ring a
-        pass when it stops (21 passes -> 8). (Growing a ring that stops again by more as well cut no time, and
-        raised the device's peak: 2026-11-28.)"""
+        pass when it stops. (Growing a ring that stops again by more cuts no time, and raises the device's
+        peak.)"""
         blocks = int(ring.stats[:, 0].max())
         if not int(ring.flags[FLAG_STOPPED]):
             if self.wanted is None:

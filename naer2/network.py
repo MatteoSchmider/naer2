@@ -46,7 +46,7 @@ class Network:
         # Device every population's state lazily moves onto on its first
         # real kernel launch (Population._ensure_on_device).
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        # Running what the scheduler decides: stepped rounds, planned and captured windows (naer2/sim/executor.py)
+        # Running what the scheduler decides, in captured windows (naer2/sim/executor.py)
         self.executor = Executor(self)
         # Periodic windows (naer2/periodic.py): a clock-only network's captured windows extrapolated once
         # learned, not planned -- off by default; PD14 turns it on (its tune)
@@ -159,8 +159,8 @@ class Network:
         minimum delays alone. An event-driven population's runs depend on its arrivals -- data: it gets a
         GATED launch at every time an arrival could make a run due (Scheduler.intake: per
         source run, its start + the minimum delay, and the end of every slot its arrivals can land in), its
-        window ending at its input bound as step() computes it; its kernel is to skip when nothing is due
-        then (not implemented yet). Every run step() makes is among them, at the same time; the window ends
+        window ending at its input bound as step() computes it; its kernel skips when nothing is due
+        then (fused.py _gate_skip). Every run step() makes is among them, at the same time; the window ends
         of a population whose sources are event-driven too are conservative (their pending arrivals unknown,
         every possible one assumed). commit: the plan on the scheduling state itself, left where the plan
         ends (Executor.advance then captures and runs its window), else on a copy."""
@@ -192,11 +192,10 @@ class Network:
         return any(pop._runtime is None or not pop._connected for pop in self.populations)
 
     def _ensure_runtimes(self) -> None:
-        """Every population's runtime built and connected (as a stepped round's launches build their runs'),
-        before a planned or captured window: a fresh network's windows start with every population in each
-        round, aligned from its start (Brunel: the fused round -- a first step() put an event-driven
-        population's runs at its first arrival, a fraction of a run behind its sources' for good, and its rounds
-        unfused: 2026-11-30)."""
+        """Every population's runtime built and connected, before a window is planned: a fresh network's
+        windows start with every population in each round, aligned from its start (else an event-driven
+        population's runs start at its first arrival, a fraction of a run behind its sources' for good, its rounds
+        unfused)."""
         if self._runtimes_missing():
             self._prepare()
             for pop in self.populations:

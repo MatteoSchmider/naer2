@@ -294,7 +294,7 @@ def test_a_shrink_below_the_blocks_in_use_loses_links_and_runs_on(queues):
         if r == 1:  # the burst in the ring (round 1's pull), arriving at 0.3
             rt.settle()
             ring = rt.ring
-            floor = ring.n_slots * (ring.keep + 1) + 1  # (the sizer's floor: RingSizer._floors)
+            floor = ring.n_slots * (ring.keep + 1) + 1  # (the sizer's floor: RingSizer._floor)
             in_use = int(ring.stats[:, 0].max())
             assert in_use // 2 > floor  # (half the blocks in use, past the floor: some kept, some lost)
             ring.resize(n_blocks=in_use // 2)

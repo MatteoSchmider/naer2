@@ -1,8 +1,8 @@
 """
 Generates a population's fused kernel from its hooks: the entry and the
 receive function around the fixed template (naer2/transpiler/templates/
-fused.py), in exactly the shape of the hand-written reference (test/
-fused_reference.py) -- see TODO.md for the decisions (D-n) it follows.
+fused.py) -- see TODO.md for the decisions (D-n) it follows; a small
+hand-written one: test/fused_reference.py.
 
   entry    one <attr>_ptr per dynamic node attr, then the template's fixed
            arguments; _pull; the attrs receive (or a per-delivery send)
@@ -20,14 +20,15 @@ fused_reference.py) -- see TODO.md for the decisions (D-n) it follows.
            masked to the lanes whose link is one of its connections (by
            srcword's connection id: fused.py, SRC)
 
-Hook bodies go through HookTranspiler as for the old templates, then
+Hook bodies go through HookTranspiler, then
 GluonTransformer (tl -> gl). n2.spike() lowers to a fire mask and an
 emission-time tensor per site (bare: t_start, D-4), flushed after send;
 inside delivery (receive, a send after every delivery: D-3) straight into
 the run's history (fused.py _emit_delivered; bare: the delivery time).
 UNIFORM_EMISSION holds when every site is bare and none is inside
 delivery. Not supported yet (NotImplementedError, each with its decision):
-edge forward hooks (HOOK(forward)), source.x (D-10), edge backward (D-11). Receive's time follows the incoming delays (D-1, BRUNEL.md): the
+edge forward hooks (HOOK(forward)), source.x (D-10), edge backward (D-11).
+Receive's time follows the incoming delays (D-1, BRUNEL.md): the
 constexprs T_A, T_C, T_B (Population._delivery_time).
 """
 
@@ -137,8 +138,9 @@ def attr_stride(n_slots: int) -> int:
 class FusedKernel:
     """A generated fused kernel: its source, the loaded entry, and what the
     runtime needs to call it -- the dynamic attrs in argument order, which
-    of them the receive state holds, the per-link attr staged as w, and
-    whether its emission is uniform."""
+    of them the receive state holds, the per-link attrs each connection's
+    receive reads (edge_attrs, conn_order; edge_attr: the first variant's
+    first), and whether its emission is uniform."""
 
     def __init__(self, source: str | None, kernel, attrs: list[str], state_attrs: list[str], edge_attr: str | None,
                  uniform_emission: bool, consts: dict | None = None, conn_order: list[int] | None = None,
@@ -148,7 +150,7 @@ class FusedKernel:
         self.uniform_emission = uniform_emission
         self.consts = dict(consts or {})  # constexprs of the kernel's own, beyond the template's
         # the plan's connections: the population's incoming ones in this order (grouped by receive variant), each
-        # its per-link attrs staged, slot by slot (a tuple; () its receive reads none) -- Population._connect;
+        # its per-link attrs staged, slot by slot (a tuple; () its receive reads none) -- Population._ensure_runtime;
         # n_attr_slots the most of them (NA, D-7)
         self.conn_order = conn_order
         self.edge_attrs = edge_attrs
