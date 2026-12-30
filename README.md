@@ -9,6 +9,7 @@ naer2/        the library
 test/         reusable components (nodes/edges/patterns/networks) + integration tests
 unit/         unit tests — mirrors naer2/'s layout 1:1
 showcases/    narrated demos — run and read, not part of the test suite
+tools/        benchmarks and diagnostics
 ```
 
 ### `naer2/` — the library
@@ -23,11 +24,10 @@ scaffolding** — they're a small set of standard components built with naer2
 PD14 and the mini_ei / coverage fixtures), versioned and tested alongside the
 library itself. Integration tests, unit tests, and showcases all consume them.
 
-`test/test_*.py` are the integration tests: each builds a real network through
-the full node/edge/pattern/connection chain, compiles it, and asserts on the
-generated kernel's structure (dispatch shape, masking, signature, etc.) by
-inspecting the AST. They do **not** invoke the real Triton compiler or run
-anything — see "What's deliberately not here yet" below.
+`test/test_*.py` are the integration tests: each builds a real network through the full
+node/edge/pattern/connection chain, compiles its kernels and runs them, comparing spikes and state with a
+reference. Most need a GPU (CUDA or ROCm). The gap tests (`-k gap`) fail by design: each is an open feature
+in TODO.md.
 
 Run: `python -m pytest test/`
 
@@ -59,17 +59,8 @@ python -m pytest          # unit/ + test/ — the actual regression suite
 python -m showcases.pd14  # one showcase at a time, by hand
 ```
 
-`main.py` is not a test runner — it's reserved for running naer2 on real
-hardware.
+## Notes
 
-## What's deliberately not here yet
-
-Nothing here invokes the real Triton compiler or runs a kernel (interpreted
-or on a GPU). Compiling and especially *running* a network is a later,
-separate **system-test** tier: it needs a machine actually capable of it, and
-its purpose is performance / numerical correctness once there's a real
-execution pipeline (today, `Population._execute_update_kernel` etc. are still
-stubs). Until then, kernel correctness is checked by unit and integration
-tests inspecting the generated AST — that's the right bar for now. See
-TODO.md for what this would need before it's worth adding, and for anything
-that was deliberately dropped to get here.
+STATUS.md (performance, bottlenecks, the code's worst parts), TODO.md (open points and decisions), PLAN.md (their
+order), SPIKES.md (how spikes are stored and delivered), BRUNEL.md (the Brunel model),
+`naer2/transpiler/templates/limitations.md` (what limits the kernel), `tools/README.md` (benchmarks).

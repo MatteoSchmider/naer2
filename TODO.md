@@ -1,193 +1,145 @@
 # naer2 — status and open points
 
-Every population runs one fused Gluon kernel per run (pull intake, delivery, update, send, emission),
-generated from its hooks (`naer2/transpiler/templates/fused.py` the fixed template -- what limits optimizing it
-further: `limitations.md` next to it -- and `fused_template.py` its generator). The host side (`naer2/sim/`): the
-scheduler plans who runs when (horizons, rounds), the executor launches it -- `Network.step` runs windows
-replayed from captured device graphs in pieces (`naer2/schedule.py`, `naer2/graph.py`), every round's populations
-fused into one kernel by default (`naer2/fusion.py`, one per warps class), a clock-only network's windows extrapolated
-(`naer2/periodic.py`); each population's runtime holds its state, emission history (`naer2/history.py`), ring
-(`naer2/ring.py`: per group an arena of blocks) and plan of incoming `SimulationTopology`s, its ledger judges the
-runs' statuses, its sizer follows their need, the device's recovery reruns a stopped run. `Network` is the
-facade. PD14 (`test/networks/PD14/net.py`): rates within a few percent of the published model, 19.7 us GPU / 20.0
-wall per 0.1 ms round warm on the RTX 4090 -- a real-time factor of 0.20 (`tools/pd14_bench.py`, 2026-12-05);
-Brunel A (`test/networks/Brunel/`): GPU per 1.5 ms round 276 / 454 / 586 / 647 us at 10k / 50k / 100k / 120k,
-latency- and synchronization-bound (~20% of the 4090's DRAM bandwidth; BRUNEL.md, limitations.md: the chains).
+Every population runs one fused Gluon kernel per run (pull intake, delivery, update, send, emission), generated from
+its hooks: `naer2/transpiler/templates/fused.py` is the fixed template, `fused_template.py` its generator,
+`limitations.md` next to them what limits optimizing it further. The host side is `naer2/sim/`: the scheduler plans
+who runs when, the executor launches it. `Network.step` replays windows captured as device graphs
+(`naer2/schedule.py`, `naer2/graph.py`), every round's populations fused into one kernel by default
+(`naer2/fusion.py`), a clock-only network's windows extrapolated (`naer2/periodic.py`). Each population's runtime
+holds its state, emission history (`naer2/history.py`), ring (`naer2/ring.py`) and plan of incoming
+`SimulationTopology`s; its ledger judges the runs' statuses, its sizer follows their need, the device's recovery
+reruns a stopped run.
+
+The other notes: STATUS.md (performance, bottlenecks, the code's worst parts), PLAN.md (the order of the work),
+SPIKES.md (how spikes are stored, taken in and delivered), BRUNEL.md (the model and its validation).
 
 Run everything with `python -m pytest` (unit + test; the gap tests -- `-k gap` -- fail by design). Open gaps are those
-tests and `# GAP (...)` comments in the code (`grep -rn "GAP (" naer2`); known limitations are
-`# LIMITATION (...)` comments and `naer2/transpiler/templates/limitations.md`; D-n are the decisions below.
-PLAN.md has the order of the larger work.
+tests and `# GAP (...)` comments in the code (`grep -rn "GAP (" naer2`); D-n are the decisions below. Sizes: **S**
+hours, **M** a day or two, **L** a project of its own.
 
-Open points, ordered around refactor B (the front end and model structures: PLAN.md), 2026-12-04. Before it: what
-is independent of the front end (small, long open), and the features whose implementation decides how the
-refactor looks around them. With it: what reshapes the structures it touches. After it: what gets considerably
-easier on the new structure. Sizes: **S** hours, **M** a day or two, **L** a project of its own.
+## 1. Small, independent of the front end
 
-## 1. Now -- small, long open, independent of the front end
+- **[S] The register retry on NVIDIA**: `compile_options` was rewritten for every device without an NVIDIA card at
+  hand. On the next instance: `test/test_register_cap.py`, then Brunel 100k (expected: 128 registers, ~480 us).
+- **[S] `tools/pd14_occupancy.py`** prints an empty table.
+- **[?] PD14 crashes the 780M now and then** (launch failure or hang, a GPU reset). A lead, not
+  confirmed: at least one died before its fused kernel was compiled, and torch's `argsort` / `unique` are known to
+  fail that way in topology builds on ROCm (tools/README.md).
 
-Nothing open.
+## 2. Before refactor B -- designed on paper
 
-## 2. Before refactor B -- features whose implementation shapes it
-
-Nothing open.
+- **[M] Edge values and edge forward**, one design: what an edge attr can be (a constant, one value shared by every
+  link, a value per link), who holds it before and after the runtime is built, how it is read back and assigned, and
+  how a forward hook reads and writes it on link lanes while staging (D-8, D-9, scalar dynamic attrs; D-10 and D-11
+  not ruled out by it). The implementation comes after the refactor (section 4).
+- **[M] The pattern interface**, one and batched -- `pattern(rows, source_region, target_region, rng) -> (counts, flat
+  indices)` for a batch of rows (per source; `rows = "target"` where a pattern is per target, e.g. a fixed in-degree:
+  the builder turns it around, a count and a scatter), `rng` counter-based by row (a row's links whatever the batching
+  or device); today's per-position patterns looped over as the fallback. What the build-time work runs on.
 
 ## 3. With refactor B
 
-- **[L] Refactor B** (front end, model structures): `Population` is a god class (shape and config, dynamic attrs,
-  the ring and delivery configuration, kernel generation and cache, device placement); `Topology` as plain
-  tensors (regions and positions lighter -- doubtful there); edges, nodes, patterns, updates, receives, kernel,
-  fabric each a file -- packaged more tightly. (The runtime keeps its buffers and its running in one class: a
-  buffer structure apart would move ~90 outside reads -- revisit with it.)
-- **[M] The pattern interface**, designed with it: one interface, batched -- `pattern(rows, source_region,
-  target_region, rng) -> (counts, flat indices)` for a batch of rows (per source; `rows = "target"` where a
-  pattern is per target, e.g. a fixed in-degree: the builder turns it around, a count and a scatter), `rng`
-  counter-based by row (a row's links whatever the batching or device); today's per-position patterns looped
-  over as the fallback. What the build-time work below runs on.
+- **[L] Refactor B** (front end, model structures): what is wrong today and what is proposed is in STATUS.md. The
+  runtime keeps its buffers and its running in one class; a buffer structure apart would move ~90 outside reads --
+  revisit with it.
 
 ## 4. After refactor B -- easier on the new structure
 
-- **[L] Build time** (PLAN.md, phase 1's baseline): Brunel 100k takes ~60 s to build its topologies and ~14 s
-  more to its first window (120k: 87 + 18 s, the host at 25.8 GiB of the instance's 27: the largest that builds;
-  2026-12-02); it should take a few seconds. The host keeps ~3.5 B a link past the first step (0.4 once
-  malloc_trim'd: the rest is the allocator's), the canonical topologies (int32 targets, 4 B a link: the device's
-  are already a byte or two) until it -- each build phase keeps its result only (2026-11-30). Left: the topology
-  build -- a pattern called per source from Python (Brunel 100k: 36 s), a pattern drawing a whole connection at
-  once (Brunel's fixed in-degree: its sort, ~20 B per link of its largest connection at the host's peak). With
-  the batched patterns (section 3): batch size and device the builder's (bounded memory, built on the GPU the
-  same way); the canonical topology chunked by source ranges (the simulation build is already). PD14's first
-  captured window ~10 s (the fused compile).
-- **[M each] Edge hooks and the rest of the gaps**, on the new structure:
-  - `test_gap_edge_forward` -- edge forward on link lanes while staging, with D-8 documented in the code;
-    `random.*` there must draw by the link, not the neuron lane (RandomLoweringTransformer's `offs`)
+- **[L] Build time** (the baseline: PLAN.md): Brunel 100k took ~60 s to build its topologies and ~14 s more to its
+  first window (2026-12-02); it should take a few seconds. The cost: a pattern called per source from Python (36 of
+  the 60 s), a pattern drawing a whole connection at once (Brunel's fixed in-degree: its sort sets the host's memory
+  peak). With the batched patterns: batch size and device the builder's (bounded memory, built on the GPU the same
+  way); the canonical topology chunked by source ranges (the simulation build is already). PD14's first captured
+  window ~10 s (the fused compile).
+- **[M each] Edge hooks and the rest of the gaps**:
+  - `test_gap_edge_forward` -- edge forward on link lanes while staging, with D-8's limitation; `random.*` there
+    must draw by the link, not the neuron lane (RandomLoweringTransformer's `offs`)
   - `test_gap_edge_forward_destination` -- D-9
   - `test_gap_source_attrs` -- D-10
   - `test_gap_edge_backward` -- D-11 (a reverse topology)
-  - `test_coverage::test_gap_coverage_network_generates[C/D]` -- the coverage network through edge forward and
-    D-10
+  - `test_gap_coverage_network_generates[C/D]` -- the coverage network through edge forward and D-10
 - **[M] Scalar dynamic attrs** (with the edge hooks): a scalar given to an edge attr the edge's forward or backward
   assigns (conn.weight = 0.2 on a plastic synapse) is one value shared by every link -- it needs that value in
   memory, read and written atomically by every delivery that updates it; today the kernel build raises
-  (`Fabric.dynamic_scalars`, fused_template `_variants`). A scalar no hook assigns is a literal in the receive
-  code (2026-12-10: Brunel's J and -g J, test_scalar_weights.py -- bit for bit its per-link run); one port's
-  float values share its code, each picked by the link's connection (a select a value: past a few, a
-  per-connection value in the plan instead).
-- **[L] The kernel path, refactored once more** (after refactor B): the fused template and its walk have grown
-  through D-6 / D-7 (variants, attr slots, references), the trace marks, the queues and owner lists -- many
-  constexpr branches and parameters threaded through each function; restructured on the new front end's shapes.
-- **[L] More models and learning rules**: beyond PD14 and Brunel A -- on the edge hooks: Brunel with STDP
-  (Morrison et al. 2007, NEST's hpc_benchmark: naer1's main benchmark) first, then further rules and node models.
-- **[L] Autotuning per device**: the group size (`SimulationTopology.locality`; default 32, PD14 measured at 256
-  only), the warps per program (4 everywhere for now, `runtime._warp_cap` -- the RX 6600 was faster at 8 when
-  stepped), the walk split by target warp (slower on the 780M, limitations.md) -- measured at startup.
-- **[M] README.md** (out of date: "What's deliberately not here yet" says nothing runs a kernel, and names
-  `Population._execute_update_kernel`) and **[M] the test suite** (structure, speed, coverage; no direct unit
-  tests for `AttrPrefixTransformer`, `SelfAttrTransformer`, `TargetMaskTransformer`, `GluonTransformer`,
-  `UsedMemberFinder` / `AssignedMemberFinder`; unused fixtures `lif_cd_weightless`, the two triplet STDP edges).
-- **[L] PD14 with a Poisson background, and Brunel, against NEST and GeNN**: PD14 exists with a DC drive (here:
-  V_rest shifted) and with a Poisson one; compared directly with NEST (its most rigorous settings) and GeNN
-  (2023, Poisson drive on an RTX 4090: real-time factor 0.272, ~27 us per 0.1 ms round; naer2 0.19 with the DC
-  drive, 2026-12-04) -- accuracy, speed, and the front end's definition and build time. They use scalar weights:
-  a rough comparison until naer2 has them too (section 2).
-- **[L] The raw kernel's performance, again**: Brunel runs 5-14x above its bandwidth floor (a link's target and
-  weight, 32-118 MB a round at 50k-100k) and ~2-3x above its program's own dependent chain -- bound by shared
-  memory chains and barriers, ~20% of the DRAM bandwidth (limitations.md: the chains, with what's left: the record
-  search per link -- a per-batch table measured, set aside for its registers --, the steps' imbalance, the
-  merge's cross-queue searches, the pull's directory chain, ptxas's register choice per variant). With tensor
-  weights there's no external target (the other simulators use scalar weights): our own models and the
-  physical and algorithmic limits -- bandwidth, latency -- are the measure.
+  (`Fabric.dynamic_scalars`, fused_template `_variants`). A scalar no hook assigns is a literal in the receive code
+  (Brunel's J and -g J, test_scalar_weights.py); values picked by connection cost a select each -- past a few, a
+  per-connection value in the plan instead.
+- **[L] The kernel path, refactored once more**: many constexpr branches and parameters threaded through each
+  function (variants, attr slots, references, trace marks, queues, owner lists); restructured on the new front
+  end's shapes.
+- **[L] More models and learning rules** on the edge hooks: Brunel with STDP (Morrison et al. 2007, NEST's
+  hpc_benchmark: naer1's main benchmark) first, then further rules and node models. Without them: Brunel's model B
+  (different parameters per population, a delay distribution; BRUNEL.md).
+- **[L] Tuning per device**, measured at startup: the group size (`SimulationTopology.locality`; default 32, PD14
+  measured at 256 only), the warps per program (4 everywhere, `runtime._warp_cap` -- the RX 6600 was faster at 8).
+- **[M] README.md** (a proper introduction; today only the directory layout) and **[M] the test suite** (structure,
+  speed, coverage; no direct unit tests for `AttrPrefixTransformer`, `SelfAttrTransformer`, `TargetMaskTransformer`,
+  `GluonTransformer`, `UsedMemberFinder` / `AssignedMemberFinder`).
+- **[L] The comparisons**: accuracy, speed, and the front end's definition and build time. Brunel against NEST, GeNN and
+  Spice -- the speed targets for it, all with scalar weights as naer2 now has. PD14 with a Poisson background against
+  NEST (its most rigorous settings) and GeNN (2023, RTX 4090: a real-time factor of 0.272, ~27 us per 0.1 ms round;
+  naer2 0.20 with a DC drive).
+- **[L] The raw kernel's performance, again** -- bound by shared memory chains and barriers. What is left: the
+  receive steps' imbalance (~45% of the lanes busy in Brunel), the merge's searches across queues, the pull's
+  directory chain. Ideas not tried: the slotted pull's flag atomic relaxed (fused.py `_append_segments`, the
+  far-future flag: PD14), a batch's spikes emitted once instead of per step, larger batches or a long list carried
+  over into the next. The chains haven't been measured on the 4090 since the 2026-12-25 changes.
 
 ## Known limitations (not open work)
 
-- Runs are reproducible -- every producer's run in one order, its regions merged (non-uniform) or concatenated
-  (uniform) by its last program, the consumers' records in the pull's stream order (2026-12-04; PD14 +1 us GPU a
-  round for its concatenation: 18.7 -> 19.7). fp32 time, though, merges distinct events on long runs (~1 us apart
-  at 10 s).
+- Runs are reproducible: a producer's run has one order (merged by (e, node), or concatenated, by its last
+  program), and a consumer's records follow the pull's stream. fp32 time, though, merges distinct events on long
+  runs (~1 us apart at 10 s).
 - Host readbacks of device state go through `PopulationRuntime.settle()` (a stopped run rerun first) -- anything
   reading a history or ring directly on the host must call it; a rerun reads the state tensors its launch read
   (the journal keeps them): replacing a state tensor between runs is safe (Population attrs do), writing into one
   in place isn't without a settle() first.
 
-## Decisions (D-n, judged together 2026-11-14; referenced from the code)
+## Decisions (D-n, referenced from the code)
 
-- **D-1 receive's `time` by the population's incoming delays** (revised
-  2026-11-22, BRUNEL.md) -- the records keep the emission time, in
-  emission order; per target the times never step back. One homogeneous
-  delay D over every incoming link: exact, e + D. Several homogeneous
-  values: exact too -- a queue per connection (SPIKES.md), merged by
-  arrival (ties: the lower connection first); the delivery log then
-  records arrivals. Per-link delays: every link
-  of a slot at the slot's time, its center by default, its end with
-  `Population.slot_time = "end"`. A bare n2.spike() in receive fires at
-  exactly that time.
-- **D-2 send runs after every delivery** (rooted at the target lane) and
-  once more after update -- only where the delivery can change send's
-  outcome: the connection's receive writes a node attr send reads
-  (`ReadMemberFinder`). PD14_neuron: no per-delivery send. With one owner
-  a neuron (OW = 1), once per neuron and time, after all its inputs at that
-  time -- across batches too (2026-12-02: a tied volley past a batch ran it
-  early, Brunel 60k's runaway; SPIKES.md).
-- **D-3 any number of spikes per neuron and run** (n2.spike() in receive,
-  in the per-delivery send, at several send sites) -- revised 2026-11-22:
-  inside delivery each spike goes straight into the run's history (one
-  masked atomic per firing lane: fused.py `_emit_delivered`), not through
-  a per-program buffer -- the history is a flat list in no order, and
-  spikes are rare next to links. The history's cap per population
-  (`Population.history_cap`, default one spike per neuron and run); a run
-  beyond it loses the rest and check() raises. Queues and the slotted ring
-  alike (one walk, 2026-12-02): on a slotted ring at the slot's time.
-- **D-4 bare n2.spike() emits at the window's start, t_start** -- inside
-  delivery at exactly the delivery time (BRUNEL.md).
-- **D-5 `uniform_emission`** (this population's own spikes, every
-  n2.spike() bare; `FusedKernel.uniform_emission`): its history one flat
-  list (else a region per program, as emitted -- any size --, merged once
-  by the run's last program into (e, node) order). The pull takes any sources, the slotted ring and queues alike
-  (2026-12-02, SPIKES.md).
-- **D-6 per-connection receive code, selected per link** (2026-12-05,
-  test_receive_variants.py): connections share a VARIANT where their
-  (receive hook, per-link attr, edge constants, fabric map) agree (PD14:
-  one for all 8); the plan's connections numbered grouped by variant
-  (FusedKernel.conn_order), so the generated receive runs each variant's
-  code masked to the lanes whose link's connection id -- the record's
-  source word, kept in the inbox (fused.py SRC) -- is in its range: a
-  step's lanes hold different links, so every variant present runs --
-  one hook's that differ in float constants alone as one code, the
-  constants picked by connection (2026-12-25; two ports' never). The
-  costs: code size and registers (every attr any variant touches stays
-  live), the inbox's source words; one variant, none (the code as before).
-  A per-delivery send runs after the variants whose receive writes what
-  it reads. Forward hooks (still a gap) will run on link lanes while
-  staging, each variant present masked to its lanes likewise.
-- **D-7 per-link attrs as one block per link** (2026-12-06; test_per_link_attrs.py, test_pd14_split.py: PD14 with
-  its weights split in 2 to 10 exact parts, bit for bit PD14's run): a kernel reads NA attrs a link -- the most
-  any variant's receive reads --, slot a its connection's a-th (in name order; receive gets w, or w[a]). A link's
-  attrs contiguous ([n_links, stride]: NA, padded to a multiple of 4 past two, 16-byte aligned), read in vector
-  loads (fused.py _slots_at). Staged in the inbox by default (every slot, in the place pass: the reads coalesced,
-  many links at once); only where that program would need more shared memory than the device gives one, each
-  entry's reference instead (its link and source word; the slots loaded at receive) -- PopulationRuntime.
-  _direct_slots, Population.attr_direct to choose. Measured (4090, PD14 split in n, median GPU a round, PD14
-  itself 19.7 us), staged (its shared memory) / referenced: 2: 20.3 (20.5 KiB) / 35.7; 3: 22.6 (22.3) / 41.2;
-  4: 22.4 (26.3) / 41.5; 5: 25.8 (30.3) / 51.9; 6: 34.0 (34.3) / 52.0; 8: 35.1 (42.3) / 53.0; 10: 49.0 (50.3) /
-  55.4. Staged steps with the programs a multiprocessor fits; referenced, each walk step waits out its entry's
-  loads (in-kernel trace: 232 cycles an entry against 24; with the loads zeroed ~10) -- one entry's in flight a
-  warp, the next one's issued after this one's receive (the SASS: a prefetch a step ahead, tried and removed,
-  undone by the compiler at 128 registers), so neither prefetch nor vector loads change it. Per-attr rows (an address
-  each, the first design) 21.5 at 2.
-- **D-8 limitation, documented in the code:** one link twice in one
-  stream block (its source spiking in two runs taken in together) is read
-  by both lanes before either stores -- the later works on a stale value,
-  the last store wins.
-- **D-9 gap:** forward's `destination.x` (the target neuron's state) --
-  the link's target is known while staging, its state in scope in the
-  walk.
-- **D-10 `source.x` unsupported for now**: read at delivery it is a later
-  value than at emission in the pull model; a real solution (e.g. carried
-  with the spike) later. Edge hooks writing `source.x` / `destination.x`
-  stay unsupported.
+- **D-1 receive's `time` by the population's incoming delays** (BRUNEL.md) -- the records keep the emission time;
+  per target the times never step back. Every incoming connection one delay value: exact, e + D, a queue per
+  connection merged by arrival (ties: the lower connection first). Per-link delays: every link of a slot at the
+  slot's time, its center by default, its end with `Population.slot_time = "end"`. A bare n2.spike() in receive
+  fires at exactly that time.
+- **D-2 send runs after every delivery** (rooted at the target lane) and once more after update -- only where the
+  delivery can change send's outcome: the connection's receive writes a node attr send reads
+  (`ReadMemberFinder`). PD14_neuron: no per-delivery send. With one owner a neuron (OW = 1), once per neuron and
+  time, after all its inputs at that time -- across batches too (SPIKES.md).
+- **D-3 any number of spikes per neuron and run** (n2.spike() in receive, in the per-delivery send, at several send
+  sites): inside delivery each spike goes straight into the run's history (one masked atomic per firing lane:
+  fused.py `_emit_delivered`), on queues and the slotted ring alike. The history's cap per population
+  (`Population.history_cap`, default one spike per neuron and run); a run beyond it loses the rest and check()
+  raises.
+- **D-4 bare n2.spike() emits at the window's start, t_start** -- inside delivery at exactly the delivery time.
+- **D-5 `uniform_emission`** (every n2.spike() of the population bare, none inside delivery): its run's regions are
+  in node order already, so its last program concatenates them; any other run is merged by (e, node) (SPIKES.md).
+  The pull takes any sources.
+- **D-6 per-connection receive code, selected per link** (test_receive_variants.py): connections share a VARIANT
+  where their receive hook, per-link attrs, edge constants and fabric map agree; the plan numbers the connections
+  grouped by variant (FusedKernel.conn_order), and each variant's code runs masked to the lanes whose link's
+  connection id -- the record's source word (fused.py SRC) -- is in its range. A step's lanes hold different links,
+  so every variant present runs. Variants of one hook that differ in float constants alone are one code, the
+  constants picked by connection; two ports are never merged. The costs: code size, registers (every attr any
+  variant touches stays live), the source words; one variant costs nothing. A per-delivery send runs after the
+  variants whose receive writes what it reads. Forward hooks (still a gap) will run on link lanes while staging,
+  masked likewise.
+- **D-7 per-link attrs as one block per link** (test_per_link_attrs.py, test_pd14_split.py): a kernel reads NA attrs
+  a link -- the most any variant's receive reads --, slot a its connection's a-th (in name order; receive gets w, or
+  w[a]). A link's attrs are contiguous ([n_links, stride]: NA, padded to a multiple of 4 past two, 16-byte aligned),
+  read in vector loads (fused.py _slots_at). Staged in the inbox by default; only where that program would need more
+  shared memory than the device gives one, each entry's reference instead, the slots loaded at receive --
+  PopulationRuntime._direct_slots, Population.attr_direct to choose. References are always slower (4090, 2026-12-06,
+  PD14 split in 2 / 4 / 10 attrs: staged 20.3 / 22.4 / 49.0 us a round, referenced 35.7 / 41.5 / 55.4): each walk
+  step waits out its entry's loads, which neither a prefetch nor vector loads change.
+- **D-8 limitation, documented in the code:** one link twice in one stream block (its source spiking in two runs
+  taken in together) is read by both lanes before either stores -- the later works on a stale value, the last store
+  wins.
+- **D-9 gap:** forward's `destination.x` (the target neuron's state) -- the link's target is known while staging,
+  its state in scope in the walk.
+- **D-10 `source.x` unsupported for now**: read at delivery it is a later value than at emission in the pull model; a
+  real solution (e.g. carried with the spike) later. Edge hooks writing `source.x` / `destination.x` stay
+  unsupported.
 - **D-11 edge backward out of scope for now** (needs a reverse topology).
-- **D-12 one slot width per consumer: the finest resolution its incoming
-  connections require**; the coarser-resolution case may be optimized
-  later.
-- **D-13 event-driven scheduling reads the source's summary (count,
-  earliest e) from the history header on the host** -- gone with the stepped path (2026-12-05): planned
-  windows assume every possible arrival, a gated run reads the header on the device (fused.py _gate_skip).
+- **D-12 one slot width per consumer: the finest resolution its incoming connections require**; the
+  coarser-resolution case may be optimized later.
