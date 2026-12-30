@@ -68,6 +68,10 @@ hours, **M** a day or two, **L** a project of its own.
 - **[L] The kernel path, refactored once more**: many constexpr branches and parameters threaded through each
   function (variants, attr slots, references, trace marks, queues, owner lists); restructured on the new front
   end's shapes.
+- **[S] PD14 with its true fixed total number of links** (spec eq. (1)): every link draws both its ends (`fixed_total`
+  in `toys/test_toyhook.py`). `PD14_connection` gives every source the same rounded number: no spread in the
+  out-degrees, and small connections off (I_4 -> I_6 -32%, I_4 -> I_5 -15%; all together 0.02%). Its links change: the
+  PD14 baselines are measured again with it.
 - **[L] More models and learning rules** on the edge hooks: Brunel with STDP (Morrison et al. 2007, NEST's
   hpc_benchmark: naer1's main benchmark) first, then further rules and node models. Without them: Brunel's model B
   (different parameters per population, a delay distribution; BRUNEL.md).
