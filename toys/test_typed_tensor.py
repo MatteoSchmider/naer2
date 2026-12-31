@@ -255,6 +255,12 @@ def test_an_implicit_one_kept_is_an_explicit_one():
     assert torch.equal(EdgeValue(w).on(kept), w)
 
 
+def test_weights_of_a_link_list():
+    s, t = torch.tensor([[2, 0, 1], [0, 1, 2]], device=DEVICE)  # (not sorted: the weights as the list)
+    links = Pattern((s, t)).links(Neurons(3), Neurons(3))
+    assert EdgeValue(torch.tensor([20.0, 1.0, 12.0])).on(links).tolist() == [1, 12, 20]
+
+
 def test_the_types():
     """Any annotation makes a type, in any order; whether it fits is up to whoever uses it."""
     def swapped(t: target, s: source):

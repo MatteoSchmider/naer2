@@ -7,6 +7,7 @@ import importlib.util
 import pathlib
 import tempfile
 from types import SimpleNamespace
+from typing import Any
 
 import torch
 
@@ -15,16 +16,17 @@ from naer2.transpiler.analyzers.used_members import UsedMemberFinder
 from naer2.transpiler.context import TranspilerContext
 from naer2.transpiler.hook_transpiler import HookTranspiler
 from naer2.transpiler.transformers import AttrPrefixTransformer
-from typed_tensor import ALL, LINK, PAIR, SOURCE, TARGET, ExplicitTypedTensor, link, source, sources, target, targets
+from typed_tensor import (ALL, LINK, NODE, PAIR, SOURCE, TARGET, ExplicitTypedTensor, link, node, source, sources,
+                          target, targets)
 
 DEVICE = "cuda:0"
 BLOCK = 1024
 
 
 class Evaluator:
-    """Between two populations; links: the ones there are (an edge value's)."""
+    """Between two populations (of A alone: a node's); links: the ones there are (an edge value's)."""
 
-    def __init__(self, A, B, seed=0, links=None):
+    def __init__(self, A, B=None, seed=0, links=None):
         self.A, self.B, self.seed, self.links = A, B, seed, links
 
     def __call__(self, tensor, dtype=torch.float32):
@@ -32,6 +34,8 @@ class Evaluator:
         if isinstance(tensor, ExplicitTypedTensor):
             return self._read(tensor)
         n, given = self._lanes(tensor)
+        if len(tensor.type) == 1:  # (what a row is for: Any is that)
+            given[Any] = given.get(*tensor.type)
         pairs = tensor.type == PAIR and not self.links
         source_code, width, args = kernel_source(tensor, {**given, sources: self.A, targets: self.B})
         out = torch.empty((n, width), dtype=torch.float32 if pairs else dtype, device=DEVICE)
@@ -56,6 +60,8 @@ class Evaluator:
         match tensor.type:
             case type if type == ALL:
                 return 1, {}
+            case type if type == NODE:
+                return len(A), {node: A.at(every(len(A)))}
             case type if type == SOURCE:
                 return len(A), {source: A.at(every(len(A)))}
             case type if type == TARGET:

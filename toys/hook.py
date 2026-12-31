@@ -1,10 +1,10 @@
-"""naer2's Hook as it is today: an exact copy of naer2/types/hook.py and the finder it uses."""
+"""naer2's Hook (naer2/types/hook.py and the finder it uses), and one addition: verify knows typing.Any."""
 
 import ast
 import inspect
 from inspect import Parameter, signature
 from textwrap import dedent
-from typing import Callable, Self, Set, Type
+from typing import Any, Callable, Self, Set, Type
 
 
 class AssignedMemberFinder(ast.NodeVisitor):
@@ -56,7 +56,9 @@ class Hook:
         self.ast: ast.FunctionDef = parsed_ast.body[0]
         self.assigned_members: Set[str] = AssignedMemberFinder(self.ast).run()
 
-    def verify(self, allowed_types: Set[Type]) -> Self:
+    def verify(self, allowed_types: Set[Type] | None = None) -> Self:
+        """allowed_types: None for no restriction. Where Any is allowed, a required parameter without an annotation is
+        one."""
         sig = signature(self.function)
         params = list(sig.parameters.values())
 
@@ -71,6 +73,12 @@ class Hook:
                 else:
                     self_adjust = 1
 
+        if allowed_types is None or Any in allowed_types:
+            params[self_adjust:] = [
+                p.replace(annotation=Any) if p.annotation == p.default == Parameter.empty else p
+                for p in params[self_adjust:]
+            ]
+
         # Map annotated parameter types to their names (excludes unannotated params)
         type_to_name = {
             param.annotation: param.name
@@ -79,7 +87,7 @@ class Hook:
         }
 
         # All annotations must be from the allowed set
-        if set(type_to_name.keys()) - allowed_types:
+        if allowed_types is not None and set(type_to_name.keys()) - allowed_types:
             raise TypeError(
                 f"{self.name} arguments can only use types inside the allowed set."
             )

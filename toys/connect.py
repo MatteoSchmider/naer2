@@ -57,13 +57,14 @@ class Pattern:
     def links(self, A=None, B=None, seed=0) -> Links:
         """A, B: the populations; None: as large as the links need them. A neuron -1: no link."""
         type, got = self.tensor.type, Evaluator(A, B, seed)(self.tensor, torch.int32)
-        n, k = got.shape
+        n, k = shape = got.shape
         if type == PAIR:
             place = (got if got.dtype == torch.bool else Evaluator(A, B, ~seed)(COIN) < got).flatten().nonzero()[:, 0]
             s, t = place // k, place % k
         elif type == LINK:
             place = (got >= 0).all(1).nonzero()[:, 0]
             s, t = got[place].long().unbind(1)
+            shape = torch.Size((n, 1))  # (a link a row: both ends are one place)
         elif type in (SOURCE, TARGET):
             place = (got >= 0).flatten().nonzero()[:, 0]
             s, t = place // k, got.flatten()[place].long()
@@ -71,7 +72,7 @@ class Pattern:
                 s, t = t, s
         else:
             raise TypeError("a pattern asks for a source, a target, both, or a link")
-        return Links(s, t, place, got.shape, A, B)
+        return Links(s, t, place, shape, A, B)
 
 
 def coin(s: source, t: target):
