@@ -1,4 +1,4 @@
-"""The network's description: its syntax, and what can stay as it was given.  python -m pytest toys/test_network.py"""
+"""The network's description: its syntax, and what can stay as it was given.  python -m pytest toys/typed_network/test_network.py"""
 
 import math
 import random

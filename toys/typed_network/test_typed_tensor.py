@@ -1,4 +1,4 @@
-"""Patterns and edge values, both typed tensors: implicit or explicit.  python -m pytest toys/test_typed_tensor.py"""
+"""Patterns and edge values, both typed tensors: implicit or explicit.  python -m pytest toys/typed_network/test_typed_tensor.py"""
 
 import math
 import random

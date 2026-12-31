@@ -1,4 +1,4 @@
-"""PD14 as typed tensors: its size, its numbers, no draw made.  PYTHONPATH=. python toys/pd14.py"""
+"""PD14 as typed tensors: its size, its numbers, no draw made.  PYTHONPATH=. python toys/typed_network/pd14.py"""
 
 import math
 import random

@@ -1,5 +1,5 @@
 """Brunel's network (test/networks/Brunel) with STDP from E to E: every tensor in it, whether the build converts it,
-where and why.  PYTHONPATH=. python toys/brunel_stdp.py"""
+where and why.  PYTHONPATH=. python toys/typed_network/brunel_stdp.py"""
 
 import math
 import random
