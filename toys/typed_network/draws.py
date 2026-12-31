@@ -13,3 +13,11 @@ class normal:
         x = random.gauss(self.mean, self.std)
         x = self.min if x < self.min else x
         return self.max if x > self.max else x
+
+
+class uniform:
+    def __init__(self, low, high):
+        self.low, self.high = low, high
+
+    def __call__(self):
+        return self.low + (self.high - self.low) * random.random()

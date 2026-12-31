@@ -5,11 +5,10 @@ import random
 
 import network as n2
 from draws import normal
-from network import names
 from test.networks.PD14 import net
 from test.networks.PD14.neuron import PD14_neuron
 from test.networks.PD14.poisson import PD14_poisson
-from typed_tensor import ImplicitTypedTensor, link, sources, targets
+from typed_tensor import link, sources, targets
 
 
 @n2.node
@@ -55,17 +54,8 @@ def build(desc=net.description):
     return populations["T"].network
 
 
-def show(*owners):
-    for owner in owners:
-        print(owner)
-        for u in owner.uses():
-            kind = "implicit" if isinstance(u.tensor, ImplicitTypedTensor) else "explicit"
-            then = "stays" if u.stays else f"stored, a row a {names(u.each)}"
-            print(f"    {u.name:10} {kind}, {names(u.tensor.type):7} {then}{' (assigned)' if u.assigned else ''}")
-
-
 if __name__ == "__main__":
     network = build()
     print(len(network.populations), "populations,", len(network.connections), "connections")
     first, last = network.connections[0], network.connections[-1]
-    show(first.A, last.A, first)
+    n2.show(first.A, last.A, first)

@@ -7,6 +7,7 @@ from typing import Any
 import pytest
 import torch
 
+import brunel_stdp
 import network as n2
 import pd14
 from connect import EdgeValue, Neurons, Pattern
@@ -35,13 +36,19 @@ class neuron:
         self.potential += e.weight
 
 
-@n2.edge
-class stdp:
-    def __init__(self, weight, rate=0.01):
-        self.weight, self.rate = weight, rate
+@n2.node
+class spiking(neuron):
+    """What stdp asks of its target: last, trace."""
 
-    def forward(self, t: time, post: target):
-        self.weight += self.rate * post.potential
+    def __init__(self, tau_minus=20.0):
+        super().__init__()
+        self.tau_minus, self.last, self.trace = tau_minus, 0.0, 0.0
+
+    def send(self, t: time):
+        if self.potential > self.threshold:
+            self.potential = -65.0
+            self.trace = self.trace * math.exp((self.last - t) / self.tau_minus) + 1
+            self.last = t
 
 
 def ring(s: source, n: targets):
@@ -65,9 +72,9 @@ def uses(owner):
 
 
 def test_the_syntax():
-    A, B = neuron() * 10, neuron() * 20
+    A, B = neuron() * 10, spiking() * 20
     s, t = torch.tensor([0, 1]), torch.tensor([3, 4])
-    for c in (A >> ring >> B, A >> stdp(0.1) @ ring >> B, A >> stdp(0.1) >> ring >> B, A >> (s, t) >> B,
+    for c in (A >> ring >> B, A >> n2.stdp(0.1) @ ring >> B, A >> n2.stdp(0.1) >> ring >> B, A >> (s, t) >> B,
               A >> torch.ones(10, 20, dtype=torch.bool) >> B, A >> ring >> B | 1.5):
         assert (c.A, c.B) == (A, B)
     assert c.delay.data.item() == 1.5 and c.delay.type == ALL
@@ -81,16 +88,16 @@ def test_the_syntax():
     (torch.ones(10), LINK, False, False)])
 def test_what_stays(weight, type, plain, plastic):
     """The same value, read or assigned by a hook."""
-    A = neuron() * 10
-    c, d = A >> ring >> A, A >> stdp(weight) @ ring >> A
+    A = spiking() * 10
+    c, d = A >> ring >> A, A >> n2.stdp(weight) @ ring >> A
     c.weight = weight
     c, d = uses(c)["weight"], uses(d)["weight"]
     assert c.tensor.type == d.tensor.type == type and (c.stays, d.stays) == (plain, plastic) and d.each == LINK
 
 
 def test_what_stays_elsewhere():
-    A = neuron() * 10
-    given = lambda pattern: A >> stdp(0.1) @ pattern >> A
+    A = spiking() * 10
+    given = lambda pattern: A >> n2.stdp(0.1) @ pattern >> A
     stays = lambda pattern: uses(given(pattern))["pattern"].stays
     assert stays(ring) and not stays(fixed_indegree) and not stays(near)
     c = A >> ring >> A
@@ -99,14 +106,15 @@ def test_what_stays_elsewhere():
     A.threshold = torch.linspace(-50, -40, 10)
     A.potential = -60.0
     assert A.threshold.type == NODE and uses(A)["threshold"].stays
-    assert uses(A)["potential"] == ("potential", A.potential, NODE, NODE, True) and not uses(A)["potential"].stays
+    u = uses(A)["potential"]
+    assert (u.assigned_by, u.each, u.stays) == (("send", "receive"), NODE, False)
 
 
 def test_the_mistakes():
     A = neuron() * 10
     c = A >> ring >> A
     with pytest.raises(AttributeError, match="never given"):
-        c.uses()
+        list(c.uses())
     with pytest.raises(AttributeError, match="has no wieght, only delay, weight"):
         c.wieght = 0.1
     with pytest.raises(AttributeError, match="has no treshold"):
@@ -195,3 +203,32 @@ def test_hooks_without_any_are_as_before():
         with pytest.raises(TypeError, match="Required parameter 'x'"):
             Hook("hook", unnamed).verify(allowed)
     assert Hook("hook", unnamed).verify({time, Any}).parameter_type_to_name == {time: "t", Any: "x"}
+
+
+# ------------------------------------------------------------ STDP
+
+
+def test_stdp_described():
+    A = spiking() * 10
+    c = A >> n2.stdp(normal(0.3, 0.05, min=0.0)) @ ring >> A
+    assert {u.name for u in c.uses() if u.assigned_by} == {"weight", "last", "trace"}
+    assert all(u.stays == (not u.assigned_by) for u in c.uses())
+    with pytest.raises(AttributeError, match="stdp's forward reads (last|trace) of neuron"):
+        A >> n2.stdp(0.3) @ ring >> neuron() * 10
+
+
+def test_brunel_with_stdp():
+    """Every tensor the build converts, where."""
+    network, P = brunel_stdp.build()
+    converted = lambda owner: {u.name: (u.given, u.where) for u in owner.uses() if not u.stays}
+    state = "the nodes' state"
+    assert converted(P["E"]) == {
+        "V": ("implicit node", state),
+        **dict.fromkeys(("last_time", "t_ref_end", "last", "trace"), ("explicit all", state))}
+    assert converted(P["P"]) == {"next_spike": ("explicit all", state)}
+    plastic, *static = network.connections
+    pattern = {"pattern": ("implicit target", "the topology")}
+    block = "the links' block"
+    assert converted(plastic) == {**pattern, "weight": ("implicit link", block), "last": ("explicit all", block),
+                                  "trace": ("explicit all", block)}
+    assert len(static) == 5 and all(converted(c) == pattern for c in static)
