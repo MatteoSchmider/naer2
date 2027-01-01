@@ -6,7 +6,7 @@ import random
 import torch
 
 from hook import Hook, as_typed_tensor
-from typed_tensor import NODE
+from typed_tensor import NODE, Scope
 
 
 class neuron:
@@ -26,6 +26,10 @@ if __name__ == "__main__":
     update = Hook("update", neuron.update, NODE).verify()
     given = {"a number": 20.0, "a tensor": torch.linspace(10, 30, 100), "a function": uniform(10.0, 30.0)}
     for tau in given:
-        kernels = {"\n    ".join(update.transpile({"self.tau": as_typed_tensor(given[tau], NODE),
-                                                   "self.V": as_typed_tensor(given[V], NODE)})) for V in given}
+        kernels = set()
+        for V in given:
+            tensors = {"self.tau": as_typed_tensor(given[tau], NODE), "self.V": as_typed_tensor(given[V], NODE)}
+            scope = Scope("update", tensors, {NODE: "offs"}, [])
+            update.transpile(scope)
+            kernels.add("\n    ".join(scope.lines))
         print(f"tau {tau}, V any of them: {len(kernels)} kernel\n    {kernels.pop()}\n")

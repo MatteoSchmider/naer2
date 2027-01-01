@@ -22,6 +22,9 @@ hours, **M** a day or two, **L** a project of its own.
 - **[S] The register retry on NVIDIA**: `compile_options` was rewritten for every device without an NVIDIA card at
   hand. On the next instance: `test/test_register_cap.py`, then Brunel 100k (expected: 128 registers, ~480 us).
 - **[S] `tools/pd14_occupancy.py`** prints an empty table.
+- **[S] A hook's local variable named as an attribute** is mixed up with it, without an error: `V = self.V * 2`, then
+  `self.W = V + self.V` becomes `u_W = u_V + u_V` (`HookTranspiler`: `self_prefix` and `local_prefix` are both `u_`).
+  The `transpile` in `toys/chain/hook.py` keeps them apart.
 - **[?] PD14 crashes the 780M now and then** (launch failure or hang, a GPU reset). A lead, not
   confirmed: at least one died before its fused kernel was compiled, and torch's `argsort` / `unique` are known to
   fail that way in topology builds on ROCm (tools/README.md).

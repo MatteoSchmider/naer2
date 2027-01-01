@@ -15,7 +15,7 @@ import torch
 from naer2.receives import edge, time
 from naer2.transpiler.context import TranspilerContext
 from naer2.transpiler.hook_transpiler import HookTranspiler, local_names
-from typed_tensor import ALL, ANY, LINK, ExplicitTypedTensor, TypedTensor, sources, targets
+from typed_tensor import ALL, ANY, LINK, ExplicitTypedTensor, Scope, TypedTensor, sources, targets
 
 
 class TensorFinder(ast.NodeVisitor):
@@ -26,7 +26,10 @@ class TensorFinder(ast.NodeVisitor):
         self.types, self.own, self.found = types, own, {}
 
     def _use(self, name, type, assigned):
-        self.found.setdefault(name, TypedTensor(type)).assigned |= assigned
+        if assigned:
+            self.found[name] = ExplicitTypedTensor(None, type, assigned=True)
+        else:
+            self.found.setdefault(name, TypedTensor(type))
 
     def visit_Attribute(self, node):
         if isinstance(node.value, ast.Name) and node.value.id in self.types:
@@ -40,7 +43,7 @@ class TensorFinder(ast.NodeVisitor):
 
     def visit_Return(self, node):
         if node.value:
-            self._use("return", self.own, True)
+            self.found["return"] = TypedTensor(self.own, assigned=True)
         self.generic_visit(node)
 
 
@@ -73,7 +76,7 @@ class Hook:
         self.own = own
         if not isinstance(name, str):
             raise ValueError("Hook name must be a string")
-        self.name: str = name
+        self.label: str = name
         if not isinstance(function, Callable):
             raise ValueError("Hook function must be a Callable")
         self.function: Callable = function
@@ -98,7 +101,7 @@ class Hook:
             if param.name == "self":
                 if index != 0:
                     raise TypeError(
-                        f"{self.name} must have 'self' as the first parameter."
+                        f"{self.label} must have 'self' as the first parameter."
                     )
                 else:
                     self_adjust = 1
@@ -119,7 +122,7 @@ class Hook:
         # All annotations must be from the allowed set
         if allowed_types is not None and set(type_to_name.keys()) - allowed_types:
             raise TypeError(
-                f"{self.name} arguments can only use types inside the allowed set."
+                f"{self.label} arguments can only use types inside the allowed set."
             )
 
         # Required parameters (no default) must be annotated.
@@ -129,7 +132,7 @@ class Hook:
         for param in params[self_adjust:]:
             if param.annotation == Parameter.empty and param.default == Parameter.empty:
                 raise TypeError(
-                    f"Required parameter '{param.name}' of '{self.name}' must be "
+                    f"Required parameter '{param.name}' of '{self.label}' must be "
                     f"annotated with an allowed type."
                 )
 
@@ -137,7 +140,7 @@ class Hook:
         annotated = [p for p in params[self_adjust:] if p.annotation != Parameter.empty]
         if len(type_to_name) != len(annotated):
             raise TypeError(
-                f"Annotated parameters of '{self.name}' must each use a unique type "
+                f"Annotated parameters of '{self.label}' must each use a unique type "
                 f"(found duplicate annotations)."
             )
 
@@ -155,23 +158,21 @@ class Hook:
             finder.visit(statement)
         return finder.found
 
-    def transpile(self, tensors, returned=None) -> list[str]:
-        """Its lines in a kernel: its tensors read, its body, what it assigns stored. tensors: by the signature's names.
-        returned: the name of what it returns, and of its own part in the kernel."""
-        names = {x: f"{returned or self.name}_{x}" for x in local_names(self)} | {"return": returned}
-        reads, stores = [], {}
-        for x, asked in self.signature.items():
-            if x == "return":
-                continue
-            name = "_".join([*([returned] if returned else []), *x.split(".")])
-            names[x], lines = (asked if asked.assigned else tensors[x]).read(name)  # (assigned: as it is asked for)
-            reads += lines
-            if asked.assigned:
-                stores[name] = f"tl.store(p_{name} + offs, {name}, mask=mask)"
+    def transpile(self, scope):
+        """Into the scope's lines: its tensors loaded, its body in their names, those it assigns stored."""
+        asked = self.signature
+        tensors = {x: asked[x] if asked[x].assigned else scope.tensors[x] for x in asked}
+        names = {x: scope.inside(x).name for x in local_names(self)}
+        names |= {x: tensor.name(scope.inside(x)) for x, tensor in tensors.items()}
+        for x, tensor in tensors.items():
+            tensor.load(scope.inside(x))
         renamed = copy.copy(self)
         renamed.ast = Rename(names).visit(copy.deepcopy(self.ast))
-        body = HookTranspiler(renamed, TranspilerContext({}, stores)).emit()
-        return [*reads, *map(ast.unparse, body), *stores.values()]
+        there = {names[x]: None for x in tensors if x != "return"}  # (a branch's assignment keeps the others' value)
+        scope.lines += map(ast.unparse, HookTranspiler(renamed, TranspilerContext({}, there)).emit())
+        for x, tensor in tensors.items():
+            if tensor.assigned:
+                tensor.store(scope.inside(x))
 
 
 class ImplicitTypedTensor(Hook, TypedTensor):
@@ -184,10 +185,12 @@ class ImplicitTypedTensor(Hook, TypedTensor):
         self.owner, self.assigned = owner, False
         self.type = self.own = frozenset(self.parameter_type_to_name) - {sources, targets, Any} or any
 
-    def read(self, name):
-        """Computed: a hook over its owner's tensors."""
+    def name(self, scope):
+        return f"{scope.name}_return"
+
+    def load(self, scope):
         own = {f"self.{x}": as_typed_tensor(value, self.type) for x, value in vars(self.owner).items()}
-        return name, self.transpile(own, name)
+        self.transpile(Scope(scope.name, own, scope.rows, scope.lines))
 
 
 @functools.singledispatch
