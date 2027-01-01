@@ -1,4 +1,5 @@
-"""naer2's Hook (naer2/types/hook.py), with additions: verify knows typing.Any, signature, transpile."""
+"""naer2's Hook (naer2/types/hook.py), with additions: verify knows typing.Any, self.update() in a hook is
+update's own statements, signature, transpile."""
 
 import ast
 import copy
@@ -15,6 +16,7 @@ import torch
 from naer2.receives import edge, time
 from naer2.transpiler.context import TranspilerContext
 from naer2.transpiler.hook_transpiler import HookTranspiler, local_names
+from naer2.transpiler.transformers import IfTransformer
 from typed_tensor import ALL, ANY, LINK, ExplicitTypedTensor, Scope, TypedTensor, sources, targets
 
 
@@ -70,10 +72,28 @@ class Rename(ast.NodeTransformer):
         return ast.parse(f"{self.names['return']} = {ast.unparse(value)}").body + [ast.Return()]
 
 
+class Inline(ast.NodeTransformer):
+    """self.update() -> update's own statements, its variables with its name in front."""
+
+    def __init__(self, owner):
+        self.owner = owner
+
+    def visit_Expr(self, node):
+        match node.value:
+            case ast.Call(func=ast.Attribute(value=ast.Name(id="self"), attr=name), args=args):
+                hook = Hook(name, getattr(self.owner, name), owner=self.owner).verify()
+                given = {p.arg: ast.unparse(x) for p, x in zip(hook.ast.args.args[1:], args, strict=True)}
+                names = Rename({x: f"{name}_{x}" for x in local_names(hook)} | given)
+                # a return in it ends it, not the hook that calls it
+                return [names.visit(s) for s in IfTransformer()._absorb_returns(hook.ast.body)]
+        return node
+
+
 class Hook:
-    def __init__(self, name: str, function: Callable, own=ANY):
-        """own: what self is, a node or a link -- the type of its attributes."""
-        self.own = own
+    def __init__(self, name: str, function: Callable, own=ANY, owner=None):
+        """own: what self is, a node or a link -- the type of its attributes. owner: self or its class, for the hooks
+        this one calls."""
+        self.own, self.owner = own, owner
         if not isinstance(name, str):
             raise ValueError("Hook name must be a string")
         self.label: str = name
@@ -87,7 +107,7 @@ class Hook:
             raise ValueError("Can't parse " + function + ", its source is invalid")
         if not isinstance(parsed_ast.body[0], ast.FunctionDef):
             raise ValueError("Can't parse " + function + ", its source is invalid")
-        self.ast: ast.FunctionDef = parsed_ast.body[0]
+        self.ast: ast.FunctionDef = Inline(owner).visit(parsed_ast.body[0])
 
     def verify(self, allowed_types: Set[Type] | None = None) -> Self:
         """allowed_types: None for no restriction. Where Any is allowed, a required parameter without an annotation is
@@ -173,9 +193,9 @@ class ImplicitTypedTensor(Hook, TypedTensor):
 
     def __init__(self, function, owner=None, any=ANY):
         """owner: the object whose method it is, the function's self. any: its type where it asks for none."""
-        super().__init__(function.__qualname__, function)
+        super().__init__(function.__qualname__, function, owner=owner)
         self.verify()  # (whoever uses it knows which types it has)
-        self.owner, self.assigned = owner, False
+        self.assigned = False
         self.type = self.own = frozenset(self.parameter_type_to_name) - {sources, targets, Any} or any
 
     def name(self, scope, x):
@@ -183,7 +203,7 @@ class ImplicitTypedTensor(Hook, TypedTensor):
 
     def load(self, scope, x):
         own = {f"self.{y}": as_typed_tensor(value, self.type) for y, value in vars(self.owner).items()}
-        return Scope([self], own, scope.rows, scope.path(x)).lines()
+        return Scope(self, own, scope.rows, scope.path(x)).lines()
 
 
 @functools.singledispatch

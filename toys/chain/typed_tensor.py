@@ -20,18 +20,13 @@ SOURCE, TARGET, PAIR = frozenset({source}), frozenset({target}), frozenset({sour
 
 
 class Scope:
-    """Hooks that run one after the other, over the same tensors. They only compute: what of the tensors has to be there
-    before, and kept after, is put around them here. tensors: as given, by their names in the hooks; rows: {type:
-    index}; name: of the scope, in front of every name in it."""
+    """Where a hook is transpiled. It only computes: what of its tensors has to be there before, and kept after, is put
+    around it here. tensors: as given, by their names in the hook; rows: {type: index}; name: of the scope, in front of
+    every name in it."""
 
-    def __init__(self, hooks, tensors, rows, name=""):
-        self.hooks, self.rows, self.name, self.tensors = hooks, rows, name, {}
-        for hook in hooks:
-            for x, asked in hook.signature.items():
-                if asked.assigned:  # (by any hook: for all of them it is what it is assigned, not what was given)
-                    self.tensors[x] = asked
-                else:
-                    self.tensors.setdefault(x, tensors.get(x))
+    def __init__(self, hook, tensors, rows, name=""):
+        self.hook, self.rows, self.name = hook, rows, name
+        self.tensors = {x: asked if asked.assigned else tensors[x] for x, asked in hook.signature.items()}
 
     def path(self, x):
         return re.sub(r"\W", "_", f"{self.name}_{x}" if self.name else x)
@@ -39,9 +34,8 @@ class Scope:
     def lines(self):
         """Of the kernel."""
         loads = [line for x, tensor in self.tensors.items() for line in tensor.load(self, x)]
-        compute = [line for hook in self.hooks for line in hook.transpile(self)]
         stores = [line for x, tensor in self.tensors.items() if tensor.assigned for line in tensor.store(self, x)]
-        return loads + compute + stores
+        return loads + self.hook.transpile(self) + stores
 
 
 class TypedTensor:
