@@ -57,6 +57,17 @@ class TypedTensor:
         return []
 
 
+class NumberTypedTensor(TypedTensor):
+    """One for all: it stands for itself."""
+
+    def __init__(self, value):
+        super().__init__(ALL)
+        self.value = value
+
+    def name(self, scope, x):
+        return repr(self.value)
+
+
 class ExplicitTypedTensor(TypedTensor):
     """data None: not known yet, but it will be there."""
 
@@ -64,12 +75,9 @@ class ExplicitTypedTensor(TypedTensor):
         super().__init__(type, assigned)
         self.data = data
 
-    def name(self, scope, x):
-        return repr(self.data.item()) if self.type == ALL else scope.path(x)
-
     def load(self, scope, x):
         name = scope.path(x)
-        return [] if self.type == ALL else [f"{name} = tl.load(p_{name} + {scope.rows[self.type]}, mask=mask)"]
+        return [f"{name} = tl.load(p_{name} + {scope.rows[self.type]}, mask=mask)"]
 
     def store(self, scope, x):
         name = scope.path(x)

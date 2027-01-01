@@ -31,7 +31,7 @@ class uniform:
 
 
 if __name__ == "__main__":
-    hook = Hook("update_send", neuron.update_send, NODE, neuron).verify()
+    hook = Hook(neuron.update_send, NODE, neuron)
     given = {"V": 0.0, "tau": uniform(10.0, 30.0), "threshold": torch.full((100,), 20.0), "reset": 0.0}
     tensors = {f"self.{x}": as_typed_tensor(value, NODE) for x, value in given.items()}
     print("\n".join(Scope(hook, tensors, {NODE: "offs"}).lines()))

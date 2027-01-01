@@ -1,5 +1,5 @@
-"""naer2's Hook (naer2/types/hook.py), with additions: verify knows typing.Any, self.update() in a hook is
-update's own statements, signature, transpile."""
+"""naer2's Hook (naer2/types/hook.py), over typed tensors: it knows which it uses (signature) and computes with them
+(transpile). self.update() in a hook is update's own statements, a parameter without annotation is typing.Any."""
 
 import ast
 import copy
@@ -9,7 +9,7 @@ import numbers
 import types
 from inspect import Parameter, signature
 from textwrap import dedent
-from typing import Any, Callable, Self, Set, Type
+from typing import Any, Callable, Set, Type
 
 import torch
 
@@ -17,41 +17,54 @@ from naer2.receives import edge, time
 from naer2.transpiler.context import TranspilerContext
 from naer2.transpiler.hook_transpiler import HookTranspiler, local_names
 from naer2.transpiler.transformers import IfTransformer
-from typed_tensor import ALL, ANY, LINK, ExplicitTypedTensor, Scope, TypedTensor, sources, targets
+from typed_tensor import (ALL, ANY, LINK, ExplicitTypedTensor, NumberTypedTensor, Scope, TypedTensor, sources,
+                          targets)
+
+
+class Plain(ast.NodeTransformer):
+    """A hook as plain statements: self.update() is update's own, its variables with its name in front, and return x is
+    an assignment to return."""
+
+    def __init__(self, owner):
+        self.owner = owner
+
+    def visit_Expr(self, node):
+        match node.value:
+            case ast.Call(func=ast.Attribute(value=ast.Name(id="self"), attr=name), args=args):
+                hook = Hook(getattr(self.owner, name), owner=self.owner)
+                given = {p.arg: ast.unparse(x) for p, x in zip(hook.ast.args.args[1:], args, strict=True)}
+                names = Rename({x: f"{name}_{x}" for x in local_names(hook)} | given)
+                # a return in it ends it, not the hook that calls it
+                return [names.visit(s) for s in IfTransformer()._absorb_returns(hook.ast.body)]
+        return node
+
+    def visit_Return(self, node):
+        return [ast.Assign([ast.Name("return", ast.Store())], node.value), ast.Return()] if node.value else node
 
 
 class TensorFinder(ast.NodeVisitor):
-    """Everything a function uses of its parameters, as empty typed tensors by name: self.V, edge.weight, t -- and
-    return, a tensor it assigns, where it returns a value. types: {parameter: the type of what it gives}."""
+    """What a hook uses of its parameters, as empty typed tensors by name: self.V, edge.weight, t, return. An attribute
+    it assigns is explicit, a name of its own only a name. types: {parameter: the type of what it gives}."""
 
-    def __init__(self, types, own):
-        self.types, self.own, self.found = types, own, {}
-
-    def _use(self, name, type, assigned):
-        if assigned:
-            self.found[name] = ExplicitTypedTensor(None, type, assigned=True)
-        else:
-            self.found.setdefault(name, TypedTensor(type))
+    def __init__(self, types):
+        self.types, self.found = types, {}
 
     def visit_Attribute(self, node):
-        if isinstance(node.value, ast.Name) and node.value.id in self.types:
-            self._use(ast.unparse(node), self.types[node.value.id], isinstance(node.ctx, ast.Store))
-        else:
+        x, type = ast.unparse(node), self.types.get(ast.unparse(node.value))
+        if type is None:
             self.generic_visit(node)
+        elif isinstance(node.ctx, ast.Store):
+            self.found[x] = ExplicitTypedTensor(None, type, assigned=True)
+        else:
+            self.found.setdefault(x, TypedTensor(type))
 
     def visit_Name(self, node):
         if node.id in self.types:
-            self._use(node.id, self.types[node.id], isinstance(node.ctx, ast.Store))
-
-    def visit_Return(self, node):
-        if node.value:
-            self.found["return"] = TypedTensor(self.own, assigned=True)
-        self.generic_visit(node)
+            self.found.setdefault(node.id, TypedTensor(self.types[node.id], isinstance(node.ctx, ast.Store)))
 
 
 class Rename(ast.NodeTransformer):
-    """A hook's tensors and own names as they are in the kernel. names: {self.V, edge.weight, t, ...: expression};
-    return: the name of what it returns."""
+    """names: {self.V, edge.weight, t, a variable, ...: what stands for it}."""
 
     def __init__(self, names):
         self.names = names
@@ -65,53 +78,21 @@ class Rename(ast.NodeTransformer):
 
     visit_Attribute = visit_Name = _renamed
 
-    def visit_Return(self, node):
-        if node.value is None:
-            return node
-        value = self.visit(node.value)
-        return ast.parse(f"{self.names['return']} = {ast.unparse(value)}").body + [ast.Return()]
-
-
-class Inline(ast.NodeTransformer):
-    """self.update() -> update's own statements, its variables with its name in front."""
-
-    def __init__(self, owner):
-        self.owner = owner
-
-    def visit_Expr(self, node):
-        match node.value:
-            case ast.Call(func=ast.Attribute(value=ast.Name(id="self"), attr=name), args=args):
-                hook = Hook(name, getattr(self.owner, name), owner=self.owner).verify()
-                given = {p.arg: ast.unparse(x) for p, x in zip(hook.ast.args.args[1:], args, strict=True)}
-                names = Rename({x: f"{name}_{x}" for x in local_names(hook)} | given)
-                # a return in it ends it, not the hook that calls it
-                return [names.visit(s) for s in IfTransformer()._absorb_returns(hook.ast.body)]
-        return node
-
 
 class Hook:
-    def __init__(self, name: str, function: Callable, own=ANY, owner=None):
+    def __init__(self, function: Callable, own=ANY, owner=None, allowed_types: Set[Type] | None = None):
         """own: what self is, a node or a link -- the type of its attributes. owner: self or its class, for the hooks
-        this one calls."""
-        self.own, self.owner = own, owner
-        if not isinstance(name, str):
-            raise ValueError("Hook name must be a string")
-        self.label: str = name
-        if not isinstance(function, Callable):
-            raise ValueError("Hook function must be a Callable")
-        self.function: Callable = function
-        parsed_ast = ast.parse(dedent(inspect.getsource(function)))
-        if not isinstance(parsed_ast, ast.Module):
-            raise ValueError("Can't parse " + function + ", its source is invalid")
-        if len(parsed_ast.body) != 1:
-            raise ValueError("Can't parse " + function + ", its source is invalid")
-        if not isinstance(parsed_ast.body[0], ast.FunctionDef):
-            raise ValueError("Can't parse " + function + ", its source is invalid")
-        self.ast: ast.FunctionDef = Inline(owner).visit(parsed_ast.body[0])
+        this one calls. allowed_types: of its parameters; None: any."""
+        self.function, self.own, self.owner = function, own, owner
+        parsed = ast.parse(dedent(inspect.getsource(function))).body
+        if len(parsed) != 1 or not isinstance(parsed[0], ast.FunctionDef):
+            raise ValueError(f"Can't parse {function}: it has to be one def")
+        self.ast: ast.FunctionDef = Plain(owner).visit(parsed[0])
+        self.parameter_type_to_name: dict[Type, str] = self._verified(allowed_types)
 
-    def verify(self, allowed_types: Set[Type] | None = None) -> Self:
-        """allowed_types: None for no restriction. Where Any is allowed, a required parameter without an annotation is
-        one."""
+    def _verified(self, allowed_types) -> dict[Type, str]:
+        """{type: its parameter}. Where Any is allowed, a required parameter without an annotation is one."""
+        label = self.function.__qualname__
         sig = signature(self.function)
         params = list(sig.parameters.values())
 
@@ -121,7 +102,7 @@ class Hook:
             if param.name == "self":
                 if index != 0:
                     raise TypeError(
-                        f"{self.label} must have 'self' as the first parameter."
+                        f"{label} must have 'self' as the first parameter."
                     )
                 else:
                     self_adjust = 1
@@ -142,7 +123,7 @@ class Hook:
         # All annotations must be from the allowed set
         if allowed_types is not None and set(type_to_name.keys()) - allowed_types:
             raise TypeError(
-                f"{self.label} arguments can only use types inside the allowed set."
+                f"{label} arguments can only use types inside the allowed set."
             )
 
         # Required parameters (no default) must be annotated.
@@ -152,7 +133,7 @@ class Hook:
         for param in params[self_adjust:]:
             if param.annotation == Parameter.empty and param.default == Parameter.empty:
                 raise TypeError(
-                    f"Required parameter '{param.name}' of '{self.label}' must be "
+                    f"Required parameter '{param.name}' of '{label}' must be "
                     f"annotated with an allowed type."
                 )
 
@@ -160,20 +141,18 @@ class Hook:
         annotated = [p for p in params[self_adjust:] if p.annotation != Parameter.empty]
         if len(type_to_name) != len(annotated):
             raise TypeError(
-                f"Annotated parameters of '{self.label}' must each use a unique type "
+                f"Annotated parameters of '{label}' must each use a unique type "
                 f"(found duplicate annotations)."
             )
 
-        # We now have a valid hook with the function and a map to get the parameter names
-        self.parameter_type_to_name: dict[Type, str] = type_to_name
-        return self
+        return type_to_name
 
-    @property
+    @functools.cached_property
     def signature(self) -> dict[str, TypedTensor]:
         """Every tensor it uses, empty: what it asks for, whatever is given."""
         of = {edge: LINK, time: ALL, sources: ALL, targets: ALL, Any: self.own}
         types = {name: of.get(t, frozenset({t})) for t, name in self.parameter_type_to_name.items()}
-        finder = TensorFinder({"self": self.own, **types}, self.own)
+        finder = TensorFinder({"self": self.own, "return": self.own, **types})
         for statement in self.ast.body:
             finder.visit(statement)
         return finder.found
@@ -193,8 +172,7 @@ class ImplicitTypedTensor(Hook, TypedTensor):
 
     def __init__(self, function, owner=None, any=ANY):
         """owner: the object whose method it is, the function's self. any: its type where it asks for none."""
-        super().__init__(function.__qualname__, function, owner=owner)
-        self.verify()  # (whoever uses it knows which types it has)
+        super().__init__(function, owner=owner)
         self.assigned = False
         self.type = self.own = frozenset(self.parameter_type_to_name) - {sources, targets, Any} or any
 
@@ -216,4 +194,4 @@ def as_typed_tensor(x, type) -> TypedTensor:
 as_typed_tensor.register(TypedTensor, lambda x, type: x)
 as_typed_tensor.register(types.FunctionType, lambda x, type: ImplicitTypedTensor(x, None, type))
 as_typed_tensor.register(torch.Tensor, lambda x, type: ExplicitTypedTensor(x, type))
-as_typed_tensor.register(numbers.Real, lambda x, type: ExplicitTypedTensor(torch.tensor([float(x)]), ALL))
+as_typed_tensor.register(numbers.Real, lambda x, type: NumberTypedTensor(float(x)))
