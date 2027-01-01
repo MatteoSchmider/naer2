@@ -24,8 +24,15 @@ class TypedTensor:
     def __init__(self, type, assigned=False):
         self.type, self.assigned = type, assigned
 
+    def read(self, name):
+        """(Its value on a kernel's lanes, an expression, the lines that takes): loaded, by this name."""
+        return name, [f"{name} = tl.load(p_{name} + offs, mask=mask)"]
+
 
 class ExplicitTypedTensor(TypedTensor):
     def __init__(self, data, type):
         super().__init__(type)
         self.data = data
+
+    def read(self, name):
+        return (repr(self.data.item()), []) if self.type == ALL else super().read(name)

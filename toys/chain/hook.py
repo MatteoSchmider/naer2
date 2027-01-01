@@ -1,6 +1,7 @@
-"""naer2's Hook (naer2/types/hook.py), with two additions: verify knows typing.Any, and signature."""
+"""naer2's Hook (naer2/types/hook.py), with additions: verify knows typing.Any, signature, transpile."""
 
 import ast
+import copy
 import functools
 import inspect
 import numbers
@@ -12,6 +13,8 @@ from typing import Any, Callable, Self, Set, Type
 import torch
 
 from naer2.receives import edge, time
+from naer2.transpiler.context import TranspilerContext
+from naer2.transpiler.hook_transpiler import HookTranspiler, local_names
 from typed_tensor import ALL, ANY, LINK, ExplicitTypedTensor, TypedTensor, sources, targets
 
 
@@ -39,6 +42,29 @@ class TensorFinder(ast.NodeVisitor):
         if node.value:
             self._use("return", self.own, True)
         self.generic_visit(node)
+
+
+class Rename(ast.NodeTransformer):
+    """A hook's tensors and own names as they are in the kernel. names: {self.V, edge.weight, t, ...: expression};
+    return: the name of what it returns."""
+
+    def __init__(self, names):
+        self.names = names
+
+    def _renamed(self, node):
+        if ast.unparse(node) not in self.names:
+            return self.generic_visit(node)
+        new = ast.parse(self.names[ast.unparse(node)], mode="eval").body
+        new.ctx = node.ctx
+        return new
+
+    visit_Attribute = visit_Name = _renamed
+
+    def visit_Return(self, node):
+        if node.value is None:
+            return node
+        value = self.visit(node.value)
+        return ast.parse(f"{self.names['return']} = {ast.unparse(value)}").body + [ast.Return()]
 
 
 class Hook:
@@ -129,6 +155,24 @@ class Hook:
             finder.visit(statement)
         return finder.found
 
+    def transpile(self, tensors, returned=None) -> list[str]:
+        """Its lines in a kernel: its tensors read, its body, what it assigns stored. tensors: by the signature's names.
+        returned: the name of what it returns, and of its own part in the kernel."""
+        names = {x: f"{returned or self.name}_{x}" for x in local_names(self)} | {"return": returned}
+        reads, stores = [], {}
+        for x, asked in self.signature.items():
+            if x == "return":
+                continue
+            name = "_".join([*([returned] if returned else []), *x.split(".")])
+            names[x], lines = (asked if asked.assigned else tensors[x]).read(name)  # (assigned: as it is asked for)
+            reads += lines
+            if asked.assigned:
+                stores[name] = f"tl.store(p_{name} + offs, {name}, mask=mask)"
+        renamed = copy.copy(self)
+        renamed.ast = Rename(names).visit(copy.deepcopy(self.ast))
+        body = HookTranspiler(renamed, TranspilerContext({}, stores)).emit()
+        return [*reads, *map(ast.unparse, body), *stores.values()]
+
 
 class ImplicitTypedTensor(Hook, TypedTensor):
     """A hook that returns: the function that gives any row of a tensor."""
@@ -139,6 +183,11 @@ class ImplicitTypedTensor(Hook, TypedTensor):
         self.verify()  # (whoever uses it knows which types it has)
         self.owner, self.assigned = owner, False
         self.type = self.own = frozenset(self.parameter_type_to_name) - {sources, targets, Any} or any
+
+    def read(self, name):
+        """Computed: a hook over its owner's tensors."""
+        own = {f"self.{x}": as_typed_tensor(value, self.type) for x, value in vars(self.owner).items()}
+        return name, self.transpile(own, name)
 
 
 @functools.singledispatch
