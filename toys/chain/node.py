@@ -1,4 +1,4 @@
-"""One hook, written for scalars, over typed tensors: they and the hook say everything its kernel needs."""
+"""Hooks, written for scalars, over typed tensors: they say everything their kernel needs."""
 
 import math
 import random
@@ -13,6 +13,10 @@ class neuron:
     def update(self):
         self.V = self.V * math.exp(-0.1 / self.tau)
 
+    def send(self):
+        if self.V > self.threshold:
+            self.V = self.reset
+
 
 class uniform:
     def __init__(self, low, high):
@@ -23,13 +27,7 @@ class uniform:
 
 
 if __name__ == "__main__":
-    update = Hook("update", neuron.update, NODE).verify()
-    given = {"a number": 20.0, "a tensor": torch.linspace(10, 30, 100), "a function": uniform(10.0, 30.0)}
-    for tau in given:
-        kernels = set()
-        for V in given:
-            tensors = {"self.tau": as_typed_tensor(given[tau], NODE), "self.V": as_typed_tensor(given[V], NODE)}
-            scope = Scope("update", tensors, {NODE: "offs"}, [])
-            update.transpile(scope)
-            kernels.add("\n    ".join(scope.lines))
-        print(f"tau {tau}, V any of them: {len(kernels)} kernel\n    {kernels.pop()}\n")
+    hooks = [Hook(name, getattr(neuron, name), NODE).verify() for name in ("update", "send")]
+    given = {"V": 0.0, "tau": uniform(10.0, 30.0), "threshold": torch.full((100,), 20.0), "reset": 0.0}
+    tensors = {f"self.{x}": as_typed_tensor(value, NODE) for x, value in given.items()}
+    print("\n".join(Scope(hooks, tensors, {NODE: "offs"}).lines()))

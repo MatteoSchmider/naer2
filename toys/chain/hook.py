@@ -158,21 +158,14 @@ class Hook:
             finder.visit(statement)
         return finder.found
 
-    def transpile(self, scope):
-        """Into the scope's lines: its tensors loaded, its body in their names, those it assigns stored."""
-        asked = self.signature
-        tensors = {x: asked[x] if asked[x].assigned else scope.tensors[x] for x in asked}
-        names = {x: scope.inside(x).name for x in local_names(self)}
-        names |= {x: tensor.name(scope.inside(x)) for x, tensor in tensors.items()}
-        for x, tensor in tensors.items():
-            tensor.load(scope.inside(x))
+    def transpile(self, scope) -> list[str]:
+        """Its computation, in the scope's names."""
+        names = {x: scope.tensors[x].name(scope, x) for x in self.signature}
+        kept = {name: None for x, name in names.items() if x != "return"}  # (on the lanes a branch doesn't assign)
+        own = {x: scope.path(f"{self.function.__name__}_{x}") for x in local_names(self)}
         renamed = copy.copy(self)
-        renamed.ast = Rename(names).visit(copy.deepcopy(self.ast))
-        there = {names[x]: None for x in tensors if x != "return"}  # (a branch's assignment keeps the others' value)
-        scope.lines += map(ast.unparse, HookTranspiler(renamed, TranspilerContext({}, there)).emit())
-        for x, tensor in tensors.items():
-            if tensor.assigned:
-                tensor.store(scope.inside(x))
+        renamed.ast = Rename(own | names).visit(copy.deepcopy(self.ast))
+        return [ast.unparse(s) for s in HookTranspiler(renamed, TranspilerContext({}, kept)).emit()]
 
 
 class ImplicitTypedTensor(Hook, TypedTensor):
@@ -185,12 +178,12 @@ class ImplicitTypedTensor(Hook, TypedTensor):
         self.owner, self.assigned = owner, False
         self.type = self.own = frozenset(self.parameter_type_to_name) - {sources, targets, Any} or any
 
-    def name(self, scope):
-        return f"{scope.name}_return"
+    def name(self, scope, x):
+        return f"{scope.path(x)}_return"
 
-    def load(self, scope):
-        own = {f"self.{x}": as_typed_tensor(value, self.type) for x, value in vars(self.owner).items()}
-        self.transpile(Scope(scope.name, own, scope.rows, scope.lines))
+    def load(self, scope, x):
+        own = {f"self.{y}": as_typed_tensor(value, self.type) for y, value in vars(self.owner).items()}
+        return Scope([self], own, scope.rows, scope.path(x)).lines()
 
 
 @functools.singledispatch
